@@ -16,12 +16,31 @@ class Frames(unittest.TestCase):
                 P.read_frame(c)
 
     def test_no_writes(self):
-        for f in (bytes([0xA5, 0x5A, 0xB0, 0x03, 0x02, 0x00, 0x10, 0x16]),   # запись усиления
+        for f in (bytes([0xA5, 0x5A, 0xB6, 0x03, 0x02, 0x00, 0x10, 0x16]),   # ползунок Line In
+                  bytes([0xA5, 0x5A, 0x90, 0x03, 0x00, 0x00, 0x00, 0x16]),   # детектор тишины (только чтение)
                   bytes([0xA5, 0x5A, 0x01, 0x03, 0x01, 0x01, 0x00, 0x16]),   # sys_reset
                   bytes([0xA5, 0x5A, 0xFC, 0x04, 0x01, 1, 2, 3, 0x16]),       # RGB-Plus FC/04
                   bytes([0xA5, 0x5A, 0xFC, 0x01, 0x02, 0x16]),
-                  bytes([0xA5, 0x5A, 0x07, 0x01, 0x00, 0x16])):
-            with self.assertRaises(P.ProtocolError):
+                  bytes([0xA5, 0x5A, 0x07, 0x01, 0x00, 0x16]),
+                  bytes([0xA5, 0x5A, 0xAC, 0x03, 0xFF, 0x00, 0x10, 0x16]),   # bulk idx=0xFF
+                  bytes([0xA5, 0x5A, 0x9E, 0x05, 0x04, 0, 0, 0, 0, 0x16]),   # DRC threshold: нужно LEN=7, не 5
+                  bytes([0xA5, 0x5A, 0x9E, 0x07, 0x03, 0, 0, 0, 0, 0, 0, 0x16]),  # DRC q: нужно LEN=5, не 7
+                  bytes([0xA5, 0x5A, 0xAC, 0x05, 0x02, 0, 0x10, 0, 0x10, 0x16])):  # LEN=5 запрещён вне DRC
+            with self.assertRaises(P.ProtocolError, msg=f.hex(" ")):
+                P.check_frame(f)
+
+    def test_drc_group_frames_allowed(self):
+        # q (idx=3): 2 слова int16 LE -> LEN=5
+        q_frame = bytes([0xA5, 0x5A, 0x9E, 0x05, 0x03, 0x00, 0x04, 0x00, 0x04, 0x16])
+        self.assertEqual(P.check_frame(q_frame), q_frame)
+        # threshold (idx=4): 3 слова int16 LE -> LEN=7 (−24 дБ = -2400 = 0xF6A0)
+        thr = (-2400).to_bytes(2, "little", signed=True)
+        thr_frame = bytes([0xA5, 0x5A, 0x9F, 0x07, 0x04]) + thr * 3 + b"\x16"
+        self.assertEqual(P.check_frame(thr_frame), thr_frame)
+        # Недопустимые длины (1, 2, 4, 6, 8) всегда отклоняются
+        for ln in (1, 2, 4, 6, 8):
+            f = bytes([0xA5, 0x5A, 0x9E, ln, 0x03]) + bytes(ln - 1) + b"\x16"
+            with self.assertRaises(P.ProtocolError, msg=f"LEN={ln}"):
                 P.check_frame(f)
 
     def test_names_index(self):
@@ -38,6 +57,19 @@ class Frames(unittest.TestCase):
         self.assertIsNone(P.reply_body(r, 0x08))          # чужой (устаревший) ответ не принимается
         n = bytes([0xA5, 0x5A, 0x80, 0x03, 0x07, 0x41, 0x42, 0x16])
         self.assertIsNone(P.reply_body(n, 0x80, echo=8))  # эхо индекса не то — это прошлое имя
+        self.assertIsNone(P.reply_body(r[:6], 0x07))      # обрезан до конца тела/0x16
+        bad_end = bytes([0xA5, 0x5A, 0x07, 0x03, 0xFF, 0x01, 0x00, 0x17])
+        self.assertIsNone(P.reply_body(bad_end, 0x07))    # неверный стоп-байт
+
+    def test_frame_bad_ctrl(self):
+        for bad in (-1, 256, True, False, "a", None):
+            with self.assertRaises(P.ProtocolError, msg=repr(bad)):
+                P.frame(bad)
+
+    def test_truncated_hid_descriptor(self):
+        for desc in (b"\xfe", b"\xfe\x04\x00\x01", b"\x05", b"\x07\x01\x02"):
+            with self.assertRaises(P.ProtocolError, msg=desc.hex(" ")):
+                P.parse_hid(desc)
 
     def test_real_descriptor(self):
         self.assertEqual(len(DESC4), 36)

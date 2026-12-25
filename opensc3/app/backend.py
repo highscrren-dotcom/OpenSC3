@@ -31,12 +31,17 @@ from __future__ import annotations
 
 import logging
 import math
+import queue
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 from PySide6.QtCore import (
     Property,
+    QCoreApplication,
+    QEventLoop,
     QMetaObject,
     QObject,
     QSocketNotifier,
@@ -47,19 +52,25 @@ from PySide6.QtCore import (
     Slot,
 )
 
+from opensc3 import config as C
+from opensc3 import factory as F
+from opensc3 import ipc
+from opensc3 import profiles as PR
+from opensc3 import protocol as P
 from opensc3 import reader as R
 from opensc3 import write as W
 from opensc3.model import AppState, AudioState, Link, Live, Sc3State
 from opensc3.write import TRIM_DB
 
-from . import poll, view
-from .core import WRITE_KEY, Core, OpenFailed
+from . import i18n, poll, view
+from .core import SC3_BUSY, WRITE_KEY, Core, OpenFailed, RealCore
 
 log = logging.getLogger("opensc3.app")
 
 LIVE_INTERVAL = 3.0     # статус эфира из OBS
 PROBE_FALLBACK = 3.0    # если hotplug.Watcher не завёлся: проверка присутствия (sysfs, не USB) раз в 3 с
 AUDIO_INTERVAL = 2.0    # mute источника и поиск узлов SC3 в PipeWire
+PW_RESCAN_COOLDOWN = 4.0  # пауза между повторными поисками узлов при потере mute в PipeWire
 METER_HZ = 25           # полоса 9 + 9
 NOTE_HOLD_MS = 5000     # сколько видна разовая причина отказа («рано: …»)
 
@@ -69,8 +80,48 @@ WHY_START, WHY_CONNECT, WHY_SHOW, WHY_USER = "start", "connect", "show", "user"
 
 WRITE_OFF = "Запись в SC3 выключена — включите в настройках"
 TRIM_WHAT = "window mic.trim"   # `what` в журнале записи: так `sc3 undo` называет сеанс окна
-PODCAST, UNDO, FACTORY = "podcast", "undo", "factory"   # действия меню профиля
-JOB_TITLE = {PODCAST: "Подкаст", UNDO: "Возврат"}
+PATCH_TITLE = "Параметры DSP"
+PODCAST, CLEAN, UNDO, FACTORY = "podcast", "clean", "undo", "factory"   # встроенные действия меню профиля
+JOB_TITLE = {PODCAST: "Подкаст", CLEAN: "Без обработки", FACTORY: "Как с завода", UNDO: "Возврат"}
+BUILTIN_VOICES = ("male", "female", "robot", "monster", "baby", "elder")
+
+
+def _unwrap_qt(value):
+    return value.toVariant() if hasattr(value, "toVariant") else value
+
+
+def _pct(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return -1
+    return max(0, min(100, round(value)))
+
+
+def _section_addrs(section: str) -> tuple[int, ...]:
+    if section not in R.SECTION_NODES:
+        return ()
+    out: list[int] = []
+    for addr in R.SECTION_NODES[section]:
+        if addr in P.NEVER:
+            continue
+        if addr in P.SYSTEM or (P.NODE_MIN <= addr <= P.NODE_MAX and addr not in P.WRITE_NEVER):
+            out.append(addr)
+    return tuple(out)
+
+
+def _normalize_changes(changes) -> list[tuple[str, object]]:
+    raw = _unwrap_qt(changes)
+    if isinstance(raw, Mapping):
+        pairs = [(str(k), v) for k, v in raw.items()]
+    elif isinstance(raw, (list, tuple)):
+        pairs = []
+        for entry in raw:
+            entry = _unwrap_qt(entry)
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2 or not isinstance(entry[0], str):
+                raise ValueError("элементы должны быть парами [key, value]")
+            pairs.append((entry[0], entry[1]))
+    else:
+        raise TypeError("ожидался словарь или список пар [key, value]")
+    return pairs
 
 
 class WriteStopped(Exception):
@@ -105,11 +156,17 @@ class ControlWorker(QObject):
     trimDone = Signal(float, object, str)  # просили (дБ), прочитано назад (дБ | None), что не так («» — ничего)
     jobDone = Signal(str, str, bool)      # профиль/возврат: заголовок, итог для шапки, удалось ли
     writeProgress = Signal(str, int, int)  # заголовок («Подкаст», «Подкаст — откат»), сделано, всего (0 — неизвестно)
+    blockRead = Signal(int, object)        # системный блок (0x06/0x07/0x08/…), тело ответа bytes
+    dspMetrics = Signal(object)            # dict из view.dsp_metrics
 
     def __init__(self, core: Core, live_interval: float, full_set_first: bool = True,
-                 write_enabled: bool = False) -> None:
+                 write_enabled: bool = False, write_tier: str | None = None,
+                 cpu_ceiling_pct: float = 92.0, ram_ceiling_pct: float = 88.0) -> None:
         super().__init__()
         self._core = core
+        self._time_scale = float(getattr(core, "time_scale", 1.0))
+        self._mono = getattr(core, "clock", time.monotonic)
+        self._sleep = getattr(core, "sleep", time.sleep)
         self._live_interval = live_interval
         self._full_set_first = full_set_first
         self._guard = None
@@ -127,23 +184,59 @@ class ControlWorker(QObject):
         self._k = 0
         self._fails = 0
         self._blocked = ""   # почему опрос выключен до переподключения SC3
-        # запись из окна: ручка-поправка MIC
-        self._write_enabled = write_enabled
+        self._blocked_link: Link | None = None
+        self._section_queue: list[tuple[str, int]] = []
+        # запись из окна: ручка-поправка MIC, патч параметров, профиль, возврат
+        if write_tier is None:
+            self._write_tier = "dsp_safe" if write_enabled else "off"
+        else:
+            self._write_tier = write_tier if write_tier in C.WRITE_TIERS else "off"
+        self._write_enabled = self._write_tier != "off"
+        self._cpu_ceiling_pct = float(cpu_ceiling_pct)
+        self._ram_ceiling_pct = float(ram_ceiling_pct)
+        self._lock = threading.Lock()
         self._trim_want: float | None = None   # последнее значение ручки, ждёт слота (значения сливаются)
         self._trim_since = -math.inf            # просьбы до этой неудачи — мимо: ручка уже вернулась к прочитанному
+        self._patch_want: dict[str, object] = {}   # слияние правок параметров по ключу до ближайшего слота
+        self._patch_since = -math.inf
         self._job: str | None = None             # профиль или возврат из меню, ждёт слота
+        self._pending_jobs: dict[str, PR.Profile] = {}  # снимок профиля для потока записи (без гонки с UI)
         self._stop = threading.Event()           # «Стоп» из окна: ставится из потока интерфейса (request_stop)
+        self._stop_req = False                   # отмена ещё до начала сеанса (не затирается при входе в _apply_plan)
+        self._in_apply = False
+        self._shutting_down = False
         self._stopping = False                   # этот сеанс уже останавливается — откат не прерывать
 
     def _every(self, seconds: float, slot) -> None:
         t = QTimer(self)
-        t.setInterval(int(seconds * 1000))
+        t.setInterval(max(1, round(seconds * 1000 / self._time_scale)))
         t.timeout.connect(slot)
         t.start()
         self._timers.append(t)
 
+    def _cleanup_timers(self) -> None:
+        for t in self._timers:
+            t.stop()
+            t.deleteLater()
+        self._timers.clear()
+        if self._slot_timer is not None:
+            self._slot_timer.stop()
+            self._slot_timer.deleteLater()
+            self._slot_timer = None
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier.deleteLater()
+            self._notifier = None
+        if self._watcher is not None:
+            close = getattr(self._watcher, "close", None)
+            if close is not None:
+                close()
+            self._watcher = None
+
     @Slot()
     def init(self) -> None:
+        self._cleanup_timers()
+        self._shutting_down = False
         self._guard = self._core.guard()
         self._slot_timer = QTimer(self)
         self._slot_timer.setSingleShot(True)
@@ -162,14 +255,19 @@ class ControlWorker(QObject):
 
     @Slot()
     def shutdown(self) -> None:
+        with self._lock:
+            self._shutting_down = True
+            self._stop_req = True
+            self._stop.set()
         self._stop_poll("")
-        for t in self._timers:
-            t.stop()
-        if self._notifier is not None:
-            self._notifier.setEnabled(False)
-        close = getattr(self._watcher, "close", None)
-        if close is not None:
-            close()
+        self._cleanup_timers()
+
+    @Slot()
+    def _shutdown_and_quit(self) -> None:
+        self.shutdown()
+        self.deleteLater()
+        if (t := QThread.currentThread()) is not None:
+            t.quit()
 
     def _on_hotplug(self, *_args) -> None:
         try:
@@ -188,6 +286,9 @@ class ControlWorker(QObject):
         self._link = link
         if link is not Link.CONNECTED:
             self._blocked = ""  # «до переподключения»: SC3 пропал — следующее подключение снова можно опрашивать
+            self._blocked_link = None
+            with self._lock:
+                self._section_queue.clear()
         self.probed.emit(link, detail)
         self._update_poll()
 
@@ -247,7 +348,12 @@ class ControlWorker(QObject):
         if self._session is not None:
             self._plan.refresh()
         elif self._blocked:
-            self.pollChanged.emit(False, self._blocked)
+            if self._blocked_link is Link.ERROR:
+                self._blocked = ""
+                self._blocked_link = None
+                self._update_poll(user=True)
+            else:
+                self.pollChanged.emit(False, self._blocked)
         else:
             self._update_poll(user=True)
 
@@ -290,9 +396,11 @@ class ControlWorker(QObject):
         try:
             session = self._core.open_sc3()
         except OpenFailed as e:
-            self._guard.mark()
+            if e.note != SC3_BUSY:
+                self._guard.mark()
             if e.link is not None:  # чужая сборка или verify не прошёл — до переподключения
                 self._blocked = e.note
+                self._blocked_link = e.link
                 self.readDone.emit(Sc3State(link=e.link), e.note)
             self.pollChanged.emit(False, e.note)
             return
@@ -303,24 +411,25 @@ class ControlWorker(QObject):
         if full:
             self._guard.mark()
         self._session, self._plan = session, poll.Plan(full, dsp=True)
-        self._t0 = self._last = time.monotonic()
+        self._t0 = self._last = self._mono()
         self._k, self._fails = 0, 0
+        written, sid = self._journal_info()
         self.polled.emit({"link": Link.CONNECTED, "firmware": "V22", "read_at": time.time(),
-                          "written": self._journal_written()})
+                          "written": written, "written_sid": sid, "poll_start": True})
         self.pollChanged.emit(True, "")
         self._schedule()
 
     def _schedule(self) -> None:
-        self._k, self._at = poll.next_slot(self._t0, self._k, time.monotonic(), self._last)
+        self._k, self._at = poll.next_slot(self._t0, self._k, self._mono(), self._last)
         self._arm()
 
     def _arm(self) -> None:
-        self._slot_timer.start(max(0, math.ceil((self._at - time.monotonic()) * 1000)))
+        self._slot_timer.start(max(0, math.ceil((self._at - self._mono()) * 1000 / self._time_scale)))
 
     def _slot(self) -> None:
         if self._session is None:
             return
-        if time.monotonic() < self._at:  # таймер пришёл чуть раньше слота
+        if self._mono() < self._at:  # таймер пришёл чуть раньше слота
             self._arm()
             return
         note = self._guard.check_poll(self._live)
@@ -331,14 +440,25 @@ class ControlWorker(QObject):
                 self._at = self._last + poll.POLL_INTERVAL
                 self._arm()
             return
-        if (self._job is not None or self._trim_want is not None) and self._plan.ready_to_write():
-            self._run_job()  # слот — записи (узлы прочитаны, пресет кнопки перечитан)
+        with self._lock:
+            pending = self._job is not None or bool(self._patch_want) or self._trim_want is not None
+            cancelled = self._stop_req or self._stop.is_set()
+        if pending and (cancelled or self._plan.ready_to_write()):
+            self._run_job()  # слот — записи (узлы прочитаны, пресет кнопки перечитан) или отмена до записи
             if self._session is not None:
                 self._schedule()
             return
+        if not self._plan.queue:
+            with self._lock:
+                sec_item = self._section_queue.pop(0) if self._section_queue else None
+            if sec_item is not None:
+                self._handle_section_slot(*sec_item)
+                if self._session is not None:
+                    self._schedule()
+                return
         ctrl = self._plan.next()
         self._guard.mark_poll()
-        self._last = time.monotonic()
+        self._last = self._mono()
         try:
             body = self._session.read(ctrl)
         except Exception as e:  # noqa: BLE001 — транспорт порвался (SET_REPORT): та же неудача, что молчание
@@ -346,8 +466,10 @@ class ControlWorker(QObject):
             body = None
         update = None
         if body is not None:
+            if ctrl == R.QUERY:
+                self.dspMetrics.emit(view.dsp_metrics(body))
             try:
-                update = self._plan.parse(ctrl, body)
+                update = self._plan.parse(ctrl, body, now=self._mono())
             except poll.BadReply as e:
                 log.info("опрос: %s", e)
         if update is None:
@@ -355,6 +477,7 @@ class ControlWorker(QObject):
             self._fails += 1
             if self._fails >= poll.MAX_FAILS:
                 self._blocked = f"{poll.MAX_FAILS} неудачи чтения подряд — опрос SC3 выключен до переподключения"
+                self._blocked_link = Link.ERROR
                 self._stop_poll(self._blocked)
                 self.readDone.emit(Sc3State(link=Link.ERROR, firmware="V22"), self._blocked)
                 return
@@ -365,9 +488,55 @@ class ControlWorker(QObject):
                 self.polled.emit(update)
         self._schedule()
 
+    def _handle_section_slot(self, section: str, ctrl: int) -> None:
+        """Один ленивый слот для узлов секции ящика или системных блоков (не входит в POLL_CYCLE)."""
+        self._guard.mark_poll()
+        self._last = self._mono()
+        if self._plan is not None:
+            self._plan.delay_mute(poll.POLL_INTERVAL)
+        ok = False
+        try:
+            if ctrl in P.SYSTEM:
+                body = self._session.read(ctrl)
+                if body is not None:
+                    ok = True
+                    self.blockRead.emit(ctrl, body)
+                    if ctrl == R.QUERY:
+                        self.dspMetrics.emit(view.dsp_metrics(body))
+            else:
+                vals = self._session.node(ctrl)
+                if vals is not None and len(vals) >= R.NEED.get(ctrl, 0):
+                    ok = True
+                    tvals = tuple(vals)
+                    if self._plan is not None:
+                        self._plan.nodes[ctrl] = tvals
+                    update: dict = {"nodes": {ctrl: tvals}, "read_at": time.time()}
+                    if ctrl == R.MIC_TRIM:
+                        update["mic_trim"] = R.mic_trim(vals)
+                    elif ctrl == R.PITCH:
+                        update["voice"] = R.voice(vals)
+                    elif ctrl == R.AUTOTUNE:
+                        update["electric_key"] = R.electric_key(vals)
+                    self.polled.emit(update)
+        except Exception as e:  # noqa: BLE001
+            log.info("секция %s %#04x: %s", section, ctrl, e)
+            ok = False
+        if not ok:
+            self._fails += 1
+            if self._fails >= poll.MAX_FAILS:
+                self._blocked = f"{poll.MAX_FAILS} неудачи чтения подряд — опрос SC3 выключен до переподключения"
+                self._blocked_link = Link.ERROR
+                self._stop_poll(self._blocked)
+                self.readDone.emit(Sc3State(link=Link.ERROR, firmware="V22"), self._blocked)
+                return
+        else:
+            self._fails = 0
+
     def _stop_poll(self, note: str) -> None:
         if self._session is None:
             return
+        with self._lock:
+            self._section_queue.clear()
         self._drop_writes(note or self._poll_unwanted() or "опрос SC3 остановлен")
         if self._slot_timer is not None:
             self._slot_timer.stop()
@@ -384,40 +553,132 @@ class ControlWorker(QObject):
     @Slot(bool)
     def set_write_enabled(self, enabled: bool) -> None:
         """Предохранитель записи (меню окна). Выключили — ждущие просьбы не пишутся."""
-        self._write_enabled = enabled
-        if not enabled:
+        self._write_enabled = bool(enabled)
+        if not self._write_enabled:
+            self._write_tier = "off"
             self._drop_writes("запись в SC3 выключена")
+        elif self._write_tier == "off":
+            self._write_tier = "dsp_safe"
+
+    @Slot(str)
+    def set_write_tier(self, tier: str) -> None:
+        """Уровень допуска записи: off | dsp_safe | dsp_full."""
+        if tier not in C.WRITE_TIERS:
+            return
+        self._write_tier = tier
+        self._write_enabled = tier != "off"
+        if tier == "off":
+            self._drop_writes("запись в SC3 выключена")
+
+    @Slot(float, float)
+    def set_budget_ceilings(self, cpu_pct: float, ram_pct: float) -> None:
+        self._cpu_ceiling_pct = float(cpu_pct)
+        self._ram_ceiling_pct = float(ram_pct)
+
+    @Slot(str)
+    def want_section(self, section: str) -> None:
+        """Поставить в ленивую очередь узлы и системные блоки секции ящика (по 1 чтению на слот)."""
+        addrs = _section_addrs(section)
+        if not addrs:
+            return
+        with self._lock:
+            existing = set(self._section_queue)
+            for addr in addrs:
+                pair = (section, addr)
+                if pair not in existing:
+                    self._section_queue.append(pair)
+                    existing.add(pair)
+
+    def _queue_profile_snapshot(self, slug: str, profile: PR.Profile) -> None:
+        with self._lock:
+            self._pending_jobs[slug] = profile
+
+    def _job_title(self, job: str) -> str:
+        with self._lock:
+            prof = self._pending_jobs.get(job)
+        if prof is not None:
+            return prof.title
+        if job in PR.PROFILES:
+            return PR.PROFILES[job].title
+        return JOB_TITLE.get(job, job)
+
+    def begin_write(self) -> None:
+        """Новая явная просьба записи из окна (только когда сеанс не идёт)."""
+        with self._lock:
+            if not self._in_apply and not self._shutting_down:
+                self._stop.clear()
+                self._stop_req = False
+
+    def is_rolling_back(self) -> bool:
+        with self._lock:
+            return self._in_apply and self._stopping
 
     def request_stop(self) -> None:
         """«Стоп» — ЗОВЁТСЯ ИЗ ПОТОКА ИНТЕРФЕЙСА напрямую, не сигналом: сеанс записи держит этот поток, и сигнал дошёл
-        бы только после него. `threading.Event` потокобезопасен; сеанс увидит флаг перед следующим кадром."""
-        self._stop.set()
+        бы только после него. `threading.Event` потокобезопасен; сеанс увидит флаг перед следующим кадром, а
+        ждущая просьба — до начала записи."""
+        with self._lock:
+            self._stop_req = True
+            self._stop.set()
+            self._trim_want = None
+            self._patch_want.clear()
 
     @Slot(float, float)
     def want_trim(self, db: float, asked_at: float) -> None:
         """Ручка-поправка MIC: значение ждёт ближайшего слота опроса; новое заменяет старое (пишется последнее).
-        `asked_at` — time.monotonic() просьбы: просьбы, отправленные до неудачи записи, уже не нужны."""
+        `asked_at` — монотонные часы просьбы: просьбы, отправленные до неудачи записи, уже не нужны."""
         if asked_at < self._trim_since:
             return
         if why := self._write_unwanted():
             self.trimDone.emit(db, None, f"поправка MIC не записана: {why}")
             return
-        self._trim_want = db
+        with self._lock:
+            if self._stop_req or self._stop.is_set():
+                self.trimDone.emit(db, None, "поправка MIC не записана: остановлено до начала записи")
+                return
+            self._trim_want = db
+
+    @Slot(object, float)
+    def want_patch(self, pairs: object, asked_at: float) -> None:
+        """Слияние произвольных правок параметров по ключу до ближайшего слота опроса."""
+        if asked_at < self._patch_since:
+            return
+        if why := self._write_unwanted():
+            self.jobDone.emit(PATCH_TITLE, f"{PATCH_TITLE}: не записано — {why}", False)
+            return
+        with self._lock:
+            if self._stop_req or self._stop.is_set():
+                self.jobDone.emit(PATCH_TITLE, f"{PATCH_TITLE}: остановлено до начала записи", False)
+                return
+            for key, val in pairs:
+                self._patch_want.pop(key, None)
+                self._patch_want[key] = val
+                if key == "mic.trim":
+                    self._trim_want = None
 
     @Slot(str)
     def want_job(self, job: str) -> None:
-        """Меню профиля: `podcast` — записать «Подкаст», `undo` — вернуть последний сеанс журнала (как `sc3 undo`)."""
-        title = JOB_TITLE[job]
+        """Меню профиля: профиль (`podcast`, `clean`, `factory`, пользовательский) или `undo`."""
+        title = self._job_title(job)
         if why := self._write_unwanted():
+            with self._lock:
+                self._pending_jobs.pop(job, None)
             self.jobDone.emit(title, f"{title}: не записано — {why}", False)
         elif self._job is not None:
             self.jobDone.emit(title, f"{title}: уже ждёт слота", False)
         else:
-            self._job = job
+            with self._lock:
+                if self._stop_req or self._stop.is_set():
+                    self._pending_jobs.pop(job, None)
+                    self.jobDone.emit(title, f"{title}: остановлено до начала записи", False)
+                    return
+                self._trim_want = None   # ждущая поправка MIC не должна перезаписать выбранный профиль
+                self._patch_want.clear()
+                self._job = job
 
     def _write_unwanted(self) -> str:
         """«» — писать можно (предохранитель включён, SC3 опрашивается, эфира нет); иначе — почему нет."""
-        if not self._write_enabled:
+        if not self._write_enabled or self._write_tier == "off":
             return WRITE_OFF
         if self._session is None:
             return self._poll_unwanted() or "SC3 сейчас не опрашивается"
@@ -430,49 +691,104 @@ class ControlWorker(QObject):
         if self._trim_want is not None:
             db, self._trim_want = self._trim_want, None
             self.trimDone.emit(db, None, f"поправка MIC не записана: {why}")
+        with self._lock:
+            had_patch = bool(self._patch_want)
+            self._patch_want.clear()
+        if had_patch:
+            self.jobDone.emit(PATCH_TITLE, f"{PATCH_TITLE}: не записано — {why}", False)
         if self._job is not None:
-            title, self._job = JOB_TITLE[self._job], None
+            job, self._job = self._job, None
+            title = self._job_title(job)
+            with self._lock:
+                self._pending_jobs.pop(job, None)
             self.jobDone.emit(title, f"{title}: не записано — {why}", False)
 
-    def _journal_written(self) -> dict[str, int]:
-        """Что оставил последний сеанс журнала записи (для подписи профиля): чтение файла — здесь, не в интерфейсе."""
+    def _journal_info(self) -> tuple[dict[str, int], str | None]:
+        """Что оставил последний сеанс журнала записи и его id (для подписи профиля): чтение файла — здесь."""
         path = self._core.journal_path()
+        if path is None:
+            return {}, None
         try:
-            return poll.journal_written(W.last_session(path)) if path is not None else {}
+            rows = W.last_session(path)
+            written = poll.journal_written(rows)
+            return written, (rows[0]["session"] if written else None)
         except Exception as e:  # noqa: BLE001 — журнал не прочитался: подпись просто будет осторожнее
             log.info("журнал записи: %s", e)
-            return {}
+            return {}, None
 
     def _run_job(self) -> None:
-        """Слот — записи: сначала профиль или возврат из меню, иначе ручка MIC. План — здесь, запись — `_apply_plan`."""
-        from opensc3 import profiles as PR
+        """Слот — записи: профиль/возврат, затем объединённый патч параметров, иначе ручка MIC.
+        План — здесь, запись — `_apply_plan`."""
+        with self._lock:
+            cancelled = self._stop_req or self._stop.is_set()
         if self._job is None:
+            with self._lock:
+                patch_items = list(self._patch_want.items())
+                self._patch_want.clear()
+            if patch_items:
+                if cancelled:
+                    self.jobDone.emit(PATCH_TITLE, f"{PATCH_TITLE}: остановлено до начала записи", False)
+                    return
+                try:
+                    plan = W.plan_write(patch_items, allowed_tier=self._write_tier)
+                except W.WriteError as e:
+                    self._patch_since = self._mono()
+                    self.jobDone.emit(PATCH_TITLE, f"{PATCH_TITLE}: не записано — {e}", False)
+                    return
+                extra = tuple(dict.fromkeys(w.param.addr for w in plan.targets if w.param.addr not in R.DSP_NODES))
+                t_start = self._mono()
+                self._apply_plan(plan, "window params.patch", title=PATCH_TITLE, extra_addrs=extra, is_patch=True)
+                if self._plan is not None:
+                    self._plan.delay_mute(self._mono() - t_start)
+                return
             db, self._trim_want = self._trim_want, None
-            self._apply_plan(W.plan_write([("mic.trim", db)]), TRIM_WHAT, trim=db)
+            if cancelled:
+                self.trimDone.emit(db, None, "поправка MIC не записана: остановлено до начала записи")
+                return
+            try:
+                plan = W.plan_write([("mic.trim", db)], allowed_tier=self._write_tier)
+            except W.WriteError as e:
+                self.trimDone.emit(db, None, f"поправка MIC не записана: {e}")
+                return
+            t_start = self._mono()
+            self._apply_plan(plan, TRIM_WHAT, trim=db)
+            if self._plan is not None:
+                self._plan.delay_mute(self._mono() - t_start)
             return
         job, self._job = self._job, None
-        title = JOB_TITLE[job]
+        with self._lock:
+            snap_prof = self._pending_jobs.pop(job, None)
+        title = snap_prof.title if snap_prof is not None else self._job_title(job)
+        if cancelled:
+            self.jobDone.emit(title, f"{title}: остановлено до начала записи", False)
+            return
         try:
-            if job == UNDO:   # тот же путь, что `sc3 undo --write`
+            if job == UNDO:   # тот же путь, что `sc3 undo --write` (включая скобочные on=1)
                 path = self._core.journal_path()
-                rows = W.last_session(path) if path is not None else []
-                writes = W.undo_writes(rows)
-                if not writes:
+                prepared = W.prepare_undo(path) if path is not None else None
+                if prepared is None:
                     self.jobDone.emit(title, "Возвращать нечего: журнал пуст или последний сеанс ничего не изменил",
                                       True)
                     return
-                sid = rows[0]["session"]
-                plan, what, undoes = W.plan_write(writes), f"window undo {sid}", sid
+                sid, writes = prepared
+                plan, what, undoes = W.plan_write(writes, allowed_tier=self._write_tier), f"window undo {sid}", sid
             else:
-                prof = PR.PROFILES[job]
-                plan, what, undoes = W.plan_write(prof.items), f"window profile {prof.name}", None
+                prof = snap_prof if snap_prof is not None else PR.PROFILES.get(job)
+                if prof is None:
+                    raise W.WriteError(f"профиль не найден: {job!r}")
+                plan = W.plan_write(prof.items, allowed_tier=self._write_tier)
+                what, undoes = f"window profile {prof.name}", None
         except W.WriteError as e:
             self.jobDone.emit(title, f"{title}: не записано — {e}", False)
             return
-        self._apply_plan(plan, what, undoes=undoes, title=title)
+        extra = tuple(dict.fromkeys(w.param.addr for w in plan.targets if w.param.addr not in R.DSP_NODES))
+        t_start = self._mono()
+        self._apply_plan(plan, what, undoes=undoes, title=title, extra_addrs=extra)
+        if self._plan is not None:
+            self._plan.delay_mute(self._mono() - t_start)
 
     def _apply_plan(self, plan, what: str, *, undoes: str | None = None, title: str = "",
-                    trim: float | None = None) -> None:
+                    trim: float | None = None, extra_addrs: tuple[int, ...] = (), is_patch: bool = False) -> None:
         """ЕДИНСТВЕННОЕ место окна, где зовётся `write.apply` (сторож: tests/test_safety.py, класс Window): ручка MIC
         (`trim`), профиль и возврат (`title`). Тот же путь, что у `sc3 set|profile apply|undo --write`: белый список,
         эфир (OBS спрашивается заново перед сеансом и перед каждым кадром — `_live_before_acp`), verify и типы узлов,
@@ -486,14 +802,36 @@ class ControlWorker(QObject):
             else:
                 self.jobDone.emit(title, f"{title}: не записано — {why}", False)
             return
+        with self._lock:
+            if self._stop.is_set() or self._stop_req:
+                if trim is not None:
+                    self.trimDone.emit(trim, None, "поправка MIC не записана: остановлено до начала записи")
+                else:
+                    self.jobDone.emit(title, f"{title}: остановлено до начала записи", False)
+                return
+            self._in_apply = True
+            self._stopping = False
         session = self._session
         total = self._frames(plan) if title else 0
 
-        def step(op: str, n: int, written: int, param, back: int | None) -> None:
+        def step(op: str, n: int, written: int, param, back) -> None:
+            if op == "rollback":
+                with self._lock:
+                    self._stopping = True
+            if not title:
+                return
             if back is not None and param.addr in self._plan.nodes:   # прочитано назад — это чтение узла
                 vals = list(self._plan.nodes[param.addr])
-                if param.idx < len(vals):
+                updated = False
+                if isinstance(param, W.GroupParam) and isinstance(back, tuple):
+                    end = param.offset + param.count
+                    if end <= len(vals):
+                        vals[param.offset:end] = list(back)
+                        updated = True
+                elif isinstance(back, int) and param.idx < len(vals):
                     vals[param.idx] = back
+                    updated = True
+                if updated:
                     self._plan.nodes[param.addr] = tuple(vals)
                     update = {"nodes": {param.addr: tuple(vals)}}
                     if param.addr == R.MIC_TRIM:
@@ -504,17 +842,16 @@ class ControlWorker(QObject):
             else:
                 self.writeProgress.emit(title, n, max(total, n))
 
-        journal = ProgressJournal(self._core.journal_path(), what=what, undoes=undoes,
-                                  step=step if title else (lambda *_: None))
-        self._stop.clear()
-        self._stopping = False
+        journal = ProgressJournal(self._core.journal_path(), what=what, undoes=undoes, step=step)
         if title:
             self.writeProgress.emit(title, 0, total)
         session.pace = self._pace
         res, err = None, None
         try:
             res = W.apply(session, plan, live=self._live_before_acp, guard=poll.WriteGuard(self._guard),
-                          journal=journal)
+                          journal=journal, clock=self._mono, sleep=self._sleep,
+                          allowed_tier=self._write_tier, cpu_ceiling_pct=self._cpu_ceiling_pct,
+                          ram_ceiling_pct=self._ram_ceiling_pct, batch_verify=True)
         except (WriteStopped, W.WriteRefused, W.WriteError) as e:
             err = e
         except Exception as e:  # noqa: BLE001 — сбой транспорта и прочее: показать, поток жив
@@ -522,16 +859,20 @@ class ControlWorker(QObject):
             err = e
         finally:
             session.pace = None
+            with self._lock:
+                self._in_apply = False
+                self._stopping = False
         if trim is not None:
             self._trim_result(trim, res, err)
         else:
-            self._job_result(title, total, res, err, journal)
+            self._job_result(title, total, res, err, journal, undoes=undoes,
+                             extra_addrs=extra_addrs, is_patch=is_patch)
         self._update_poll()  # эфир, увиденный перед кадром, закрывает SC3 сразу, а не на тике статуса
 
     def _frames(self, plan) -> int:
         """Сколько кадров займёт план по прочитанным узлам (для «12 из 24»); 0 — не знаем."""
         try:
-            return len(W.plan_write(plan.targets, self._plan.nodes_state()).writes)
+            return len(W.plan_write(plan.targets, self._plan.nodes_state(), allowed_tier=self._write_tier).writes)
         except W.WriteError:
             return 0
 
@@ -551,22 +892,38 @@ class ControlWorker(QObject):
             return
         # не записано: ждущие значения — мимо, поправку — перечитать (ручка вернётся к прочитанному)
         self._trim_want = None
-        self._trim_since = time.monotonic()
+        self._trim_since = self._mono()
         if not isinstance(err, W.WriteRefused) and self._plan is not None:
             self._plan.retry(R.MIC_TRIM)
         self.trimDone.emit(db, None, f"поправка MIC не записана: {err}")
 
-    def _job_result(self, title: str, total: int, res, err, journal: W.Journal) -> None:
+    def _job_result(self, title: str, total: int, res, err, journal: W.Journal, *, undoes: str | None = None,
+                    extra_addrs: tuple[int, ...] = (), is_patch: bool = False) -> None:
         """Итог профиля или возврата — в шапку; узлы — перечитать по одному на слот (ящик и подпись профиля)."""
         if self._plan is not None:
             self._plan.reread(R.DSP_NODES)
+        if extra_addrs:
+            with self._lock:
+                existing = set(self._section_queue)
+                for addr in extra_addrs:
+                    pair = ("refresh", addr)
+                    if pair not in existing:
+                        self._section_queue.append(pair)
+                        existing.add(pair)
         if err is None:
+            if undoes is not None and not res.skipped:
+                written, sid = self._journal_info()
+                self.polled.emit({"undo_sid": undoes, "written": written, "written_sid": sid})
             n = len(res.done)
             note = f"{title}: записано кадров — {n}" if n else f"{title}: писать нечего — в SC3 уже так"
             if res.skipped:
                 note += "; пропущено (меняли с панели): " + ", ".join(w.param.key for w in res.skipped)
             self.jobDone.emit(title, note, True)
             return
+        if is_patch:
+            with self._lock:
+                self._patch_want.clear()
+            self._patch_since = self._mono()
         wrote = sum(1 for e in journal.entries if e.get("op") == "write")
         if isinstance(err, WriteStopped):
             back = sum(1 for e in journal.entries if e.get("op") == "rollback" and e.get("ok"))
@@ -586,22 +943,28 @@ class ControlWorker(QObject):
         прямо перед обращением к SC3 (правило 3), а не до паузы. Здесь же — «Стоп»: один раз за сеанс, чтобы
         откат (он тоже спрашивает эфир) шёл до конца."""
         self._wait_slot()
-        if self._stop.is_set() and not self._stopping:
-            self._stopping = True
+        with self._lock:
+            stop_now = self._stop.is_set() and not self._stopping
+            if stop_now:
+                self._stopping = True
+        if stop_now:
             raise WriteStopped("остановлено из окна")
         return self._live_status()[0]
 
     def _wait_slot(self) -> None:
-        left = self._last + poll.POLL_INTERVAL - time.monotonic()
+        left = self._last + poll.POLL_INTERVAL - self._mono()
         if left > 0:
-            time.sleep(left)
+            if self._stopping:
+                self._sleep(left)
+            else:
+                self._stop.wait(left / self._time_scale)
 
     def _pace(self) -> None:
         """`Sc3.pace` на время сеанса записи: обращение к SC3 — не раньше 0,5 с после прошлого (чтения опроса или
         обращения записи), слот отмечается в гварде так же, как чтение опроса."""
         self._wait_slot()
         self._guard.mark_poll()
-        self._last = time.monotonic()
+        self._last = self._mono()
 
 
 class AudioWorker(QObject):
@@ -611,18 +974,39 @@ class AudioWorker(QObject):
     muteSeen = Signal(object)             # bool | None
     muteFailed = Signal(str)
     peaksSeen = Signal(object, object)    # dBFS в ПК, из ПК (None — нет данных)
+    doubleProcessingSeen = Signal(bool)   # найден ли внешний фильтр PipeWire из config.pipewire
 
-    def __init__(self, core: Core) -> None:
+    def __init__(self, core: Core, companion_node: str = "", warn_double: bool = True) -> None:
         super().__init__()
         self._core = core
         self._nodes = None
         self._meter = None
         self._meter_wanted = False
+        self._companion_node = companion_node
+        self._warn_double = bool(warn_double)
+        self._filter_present = False
+        if isinstance(core, RealCore):
+            from opensc3 import pipewire
+            self._find_filter = pipewire.find_node_by_name
+        else:
+            self._find_filter = getattr(core, "find_node_by_name", None)
         self._slow: QTimer | None = None
         self._fast: QTimer | None = None
+        self._shutting_down = False
+        self._last_rescan = -math.inf
+
+    def _cleanup_timers(self) -> None:
+        for attr in ("_slow", "_fast"):
+            t = getattr(self, attr)
+            if t is not None:
+                t.stop()
+                t.deleteLater()
+                setattr(self, attr, None)
 
     @Slot()
     def init(self) -> None:
+        self._cleanup_timers()
+        self._shutting_down = False
         self._slow = QTimer(self)
         self._slow.setInterval(int(AUDIO_INTERVAL * 1000))
         self._slow.timeout.connect(self._tick)
@@ -634,12 +1018,20 @@ class AudioWorker(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        for t in (self._slow, self._fast):
-            if t is not None:
-                t.stop()
+        self._shutting_down = True
+        self._cleanup_timers()
         self._stop_meter()
 
+    @Slot()
+    def _shutdown_and_quit(self) -> None:
+        self.shutdown()
+        self.deleteLater()
+        if (t := QThread.currentThread()) is not None:
+            t.quit()
+
     def _scan(self) -> None:
+        if self._shutting_down:
+            return
         try:
             nodes = self._core.find_sc3()
         except Exception as e:  # noqa: BLE001
@@ -650,22 +1042,49 @@ class AudioWorker(QObject):
             self.nodesSeen.emit(nodes is not None)
             self._restart_meter()
         self._read_mute()
+        self._check_filter_node()
 
-    def _read_mute(self) -> None:
+    def _check_filter_node(self) -> None:
+        present = False
+        if self._warn_double and self._companion_node and self._find_filter is not None:
+            try:
+                present = bool(self._find_filter(self._companion_node))
+            except Exception as e:  # noqa: BLE001
+                log.warning("PipeWire фильтр: %s", e)
+                present = False
+        if present != self._filter_present:
+            self._filter_present = present
+            self.doubleProcessingSeen.emit(present)
+
+    @Slot(str, bool)
+    def set_filter_config(self, node_name: str, warn: bool) -> None:
+        self._companion_node = str(node_name)
+        self._warn_double = bool(warn)
+        self._check_filter_node()
+
+    def _read_mute(self) -> bool | None:
         if self._nodes is None:
             self.muteSeen.emit(None)
-            return
+            return None
         try:
-            self.muteSeen.emit(self._core.get_mute(self._nodes))
+            mute = self._core.get_mute(self._nodes)
         except Exception as e:  # noqa: BLE001
             log.warning("PipeWire mute: %s", e)
-            self.muteSeen.emit(None)
+            mute = None
+        self.muteSeen.emit(mute)
+        return mute
 
     def _tick(self) -> None:
+        if self._shutting_down:
+            return
         if self._nodes is None:
             self._scan()        # SC3 ещё не появился в PipeWire
-        else:
-            self._read_mute()   # mute могли поменять снаружи (апплет звука KDE)
+        elif self._read_mute() is None:   # PipeWire мог перезапуститься (старые id умерли)
+            now = time.monotonic()
+            if now - self._last_rescan >= PW_RESCAN_COOLDOWN:
+                self._last_rescan = now
+                self._scan()
+        self._check_filter_node()
 
     @Slot()
     def rescan(self) -> None:
@@ -731,6 +1150,11 @@ class Backend(QObject):
     """Объект `sc3` для QML (той же формы, что design/panel/scenes/DemoState.qml) и источник состояния трея."""
 
     stateChanged = Signal()
+    panelChanged = Signal()
+    dspChanged = Signal()
+    profileChanged = Signal()
+    writeChanged = Signal()
+    settingsChanged = Signal()
     levelsChanged = Signal()
     clockChanged = Signal()
     appStateChanged = Signal(object)      # AppState — трею и всем, кто живёт в Python
@@ -741,60 +1165,105 @@ class Backend(QObject):
     _muteRequest = Signal(bool)
     _meterRequest = Signal(bool)
     _rescanRequest = Signal()
-    _trimRequest = Signal(float, float)   # дБ, time.monotonic() просьбы
+    _audioCfgRequest = Signal(str, bool)
+    _trimRequest = Signal(float, float)   # дБ, монотонные часы просьбы
+    _patchRequest = Signal(object, float)  # list[(key, val)], монотонные часы просьбы
     _writeEnabledRequest = Signal(bool)
-    _jobRequest = Signal(str)             # PODCAST | UNDO
+    _writeTierRequest = Signal(str)
+    _budgetRequest = Signal(float, float)
+    _jobRequest = Signal(str)             # slug профиля или UNDO
+    _sectionRequest = Signal(str)         # секция ящика для ленивого чтения
+    # IPC-режим (sc3d): сигналы из фоновых потоков в главный поток Qt
+    _ipcHello = Signal(object)
+    _ipcEvent = Signal(str, object)
+    _ipcConnected = Signal(bool)
+    _ipcActionError = Signal(str)
+    _ipcProfiles = Signal(object)
+    _ipcConfig = Signal(object)
+    _ipcNote = Signal(str)
 
     # --- свойства для QML: SC3
-    link = _prop("link", str, stateChanged)
-    connected = _prop("connected", bool, stateChanged)
-    firmware = _prop("firmware", str, stateChanged)
-    faderMic = _prop("faderMic", float, stateChanged)
-    faderLineIn = _prop("faderLineIn", float, stateChanged)
-    faderHeadphone = _prop("faderHeadphone", float, stateChanged)
-    faderLineOut = _prop("faderLineOut", float, stateChanged)
-    muteMic = _prop("muteMic", bool, stateChanged)
-    muteLineIn = _prop("muteLineIn", bool, stateChanged)
-    muteLineOut = _prop("muteLineOut", bool, stateChanged)
-    micMonitor = _prop("micMonitor", bool, stateChanged)
-    phantom = _prop("phantom", bool, stateChanged)
-    electricKey = _prop("electricKey", str, stateChanged)
-    voice = _prop("voice", str, stateChanged)
-    customLit = _prop("customLit", str, stateChanged)
-    trimMic = _prop("trimMic", float, stateChanged)            # просьба ручки, пока не подтверждена; потом — чтение
-    trimMicPending = _prop("trimMicPending", bool, stateChanged)  # значение ручки ещё пишется
-    trimLineIn = _prop("trimLineIn", float, stateChanged)
-    writeEnabled = _prop("writeEnabled", bool, stateChanged)   # предохранитель «Разрешить запись в SC3»
-    unknown = _prop("unknown", "QVariantMap", stateChanged)
-    guess = _prop("guess", "QVariantMap", stateChanged)   # клавиша горит по догадке (Channel.muted_guess)
-    dsp = _prop("dsp", "QVariantMap", stateChanged)
-    lastPoll = _prop("lastPoll", str, stateChanged)
-    acpNote = _prop("acpNote", str, stateChanged)
-    busy = _prop("busy", bool, stateChanged)
-    polling = _prop("polling", bool, stateChanged)     # идёт лёгкий опрос: данные в реальном времени
+    link = _prop("link", str, panelChanged)
+    connected = _prop("connected", bool, panelChanged)
+    firmware = _prop("firmware", str, panelChanged)
+    faderMic = _prop("faderMic", float, panelChanged)
+    faderLineIn = _prop("faderLineIn", float, panelChanged)
+    faderHeadphone = _prop("faderHeadphone", float, panelChanged)
+    faderLineOut = _prop("faderLineOut", float, panelChanged)
+    muteMic = _prop("muteMic", bool, panelChanged)
+    muteLineIn = _prop("muteLineIn", bool, panelChanged)
+    muteLineOut = _prop("muteLineOut", bool, panelChanged)
+    micMonitor = _prop("micMonitor", bool, panelChanged)
+    phantom = _prop("phantom", bool, panelChanged)
+    electricKey = _prop("electricKey", str, panelChanged)
+    voice = _prop("voice", str, panelChanged)
+    customLit = _prop("customLit", str, panelChanged)
+    trimMic = _prop("trimMic", float, panelChanged)            # просьба ручки, пока не подтверждена; потом — чтение
+    trimMicPending = _prop("trimMicPending", bool, panelChanged)  # значение ручки ещё пишется
+    trimLineIn = _prop("trimLineIn", float, panelChanged)
+    writeEnabled = _prop("writeEnabled", bool, settingsChanged)   # предохранитель «Разрешить запись в SC3»
+    writeTier = _prop("writeTier", str, settingsChanged)          # off | dsp_safe | dsp_full
+    lang = _prop("lang", str, settingsChanged)                    # ru | en
+    config = _prop("config", "QVariantMap", settingsChanged)
+    unknown = _prop("unknown", "QVariantMap", panelChanged)
+    guess = _prop("guess", "QVariantMap", panelChanged)   # клавиша горит по догадке (Channel.muted_guess)
+    dsp = _prop("dsp", "QVariantMap", dspChanged)
+    dspLoadPct = _prop("dspLoadPct", int, dspChanged)
+    dspRamPct = _prop("dspRamPct", int, dspChanged)
+    lastPoll = _prop("lastPoll", str, panelChanged)
+    acpNote = _prop("acpNote", str, panelChanged)
+    busy = _prop("busy", bool, panelChanged)
+    polling = _prop("polling", bool, panelChanged)     # идёт лёгкий опрос: данные в реальном времени
+    doubleProcessingWarning = _prop("doubleProcessingWarning", bool, panelChanged)
+    daemonConnected = _prop("daemonConnected", bool, panelChanged)
     # PipeWire
-    audioPresent = _prop("audioPresent", bool, stateChanged)
-    pipewireMute = _prop("pipewireMute", bool, stateChanged)
+    audioPresent = _prop("audioPresent", bool, panelChanged)
+    pipewireMute = _prop("pipewireMute", bool, panelChanged)
     levelIn = _prop("levelIn", float, levelsChanged)
     levelOut = _prop("levelOut", float, levelsChanged)
     # OBS
-    live = _prop("live", str, stateChanged)
-    onAir = _prop("onAir", bool, stateChanged)
-    frozen = _prop("frozen", bool, stateChanged)
+    live = _prop("live", str, panelChanged)
+    onAir = _prop("onAir", bool, panelChanged)
+    frozen = _prop("frozen", bool, panelChanged)
     onAirTime = _prop("onAirTime", str, clockChanged)
-    # профили
-    profile = _prop("profile", str, stateChanged)            # подпись: «Подкаст» | «заводской» | «свой» | «»
-    profiles = _prop("profiles", "QVariantList", stateChanged)  # меню профиля: [{name, note, action, enabled, active}]
-    profileHint = _prop("profileHint", str, stateChanged)    # почему пункты меню неактивны («» — активны)
+    # профили и голоса
+    profile = _prop("profile", str, profileChanged)            # подпись: «Подкаст» | «заводской» | «свой» | «»
+    profiles = _prop("profiles", "QVariantList", profileChanged)  # меню профиля: [{name, note, action, enabled, active}]
+    voices = _prop("voices", "QVariantList", profileChanged)
+    profileErrors = _prop("profileErrors", "QVariantMap", profileChanged)
+    factoryAvailable = _prop("factoryAvailable", bool, profileChanged)
+    abActive = _prop("abActive", bool, profileChanged)
+    profileHint = _prop("profileHint", str, profileChanged)    # почему пункты меню неактивны («» — активны)
     # идущая запись профиля/возврата: «Подкаст: 12 из 24» и «Стоп»
-    writeTitle = _prop("writeTitle", str, stateChanged)      # «» — записи нет
-    writeDone = _prop("writeDone", int, stateChanged)
-    writeTotal = _prop("writeTotal", int, stateChanged)     # 0 — сколько всего, неизвестно
+    writeTitle = _prop("writeTitle", str, writeChanged)      # «» — записи нет
+    writeDone = _prop("writeDone", int, writeChanged)
+    writeTotal = _prop("writeTotal", int, writeChanged)     # 0 — сколько всего, неизвестно
+
+    _DSP_KEYS = frozenset({"dsp", "dspLoadPct", "dspRamPct"})
+    _PROFILE_KEYS = frozenset({
+        "profile", "profiles", "profileHint", "factoryAvailable", "voices", "profileErrors", "abActive",
+    })
+    _WRITE_KEYS = frozenset({"writeTitle", "writeDone", "writeTotal"})
+    _SETTINGS_KEYS = frozenset({"writeEnabled", "writeTier", "lang", "config"})
+    _LEVEL_KEYS = frozenset({"levelIn", "levelOut"})
+    _CLOCK_KEYS = frozenset({"onAirTime"})
+    _PANEL_KEYS = frozenset({
+        "link", "connected", "firmware", "faderMic", "faderLineIn", "faderHeadphone", "faderLineOut",
+        "muteMic", "muteLineIn", "muteLineOut", "micMonitor", "phantom", "electricKey", "voice", "customLit",
+        "trimMic", "trimMicPending", "trimLineIn", "unknown", "guess", "lastPoll", "acpNote", "busy", "polling",
+        "audioPresent", "pipewireMute", "live", "onAir", "frozen", "doubleProcessingWarning", "daemonConnected",
+    })
 
     def __init__(self, core: Core, parent: QObject | None = None, *, live_interval: float = LIVE_INTERVAL,
-                 full_set_first: bool = True) -> None:
+                 full_set_first: bool = True, use_daemon: bool | None = None,
+                 socket_path: Path | None = None) -> None:
         super().__init__(parent)
         self._core = core
+        self._is_real = isinstance(core, RealCore)
+        self._live_interval = live_interval
+        self._full_set_first = full_set_first
+        self._socket_path = ipc.default_socket_path() if socket_path is None else Path(socket_path)
+        self._mono = getattr(core, "clock", time.monotonic)
         self._continuous = bool(core.continuous_polling)
         self._visible = False
         self._polling = False
@@ -803,23 +1272,109 @@ class Backend(QObject):
         self._busy = False
         self._read_pending = False
         self._note_is_live = False
+        self._sticky_note = ""              # предупреждение о частичной записи в эфире — держим до сброса/записи
         self._levels = (0.0, 0.0)
-        self._levels_t = time.monotonic()
+        self._levels_t = self._mono()
         self._settings = core.settings()
-        self._write_enabled = bool(self._settings.value(WRITE_KEY, False, type=bool))
+        # Изолированные хранилища в памяти для подделки/тестов (никаких записей в ~/.config/opensc3/)
+        self._mem_cfg = C.Config()
+        self._mem_profiles: dict[str, PR.Profile] = {}
+        self._mem_voices: dict[str, PR.Profile] = {}
+        self._mem_baseline: dict | None = None
+        self._cfg = self._load_cfg()
+        self._lang = self._cfg.ui.language
+        self._write_tier = self._cfg.safety.write_tier
+        self._write_enabled = self._write_tier != "off"
         self._trim_target: float | None = None   # значение ручки MIC, ещё не подтверждённое чтением назад
         self._progress: tuple[str, int, int] = ("", 0, 0)   # запись профиля: заголовок, сделано, всего
+        self._blocks: dict[int, bytes] = {}      # лениво прочитанные блоки 0x06/0x07/0x08 (и 0x02 в IPC)
+        self._dsp_load_pct = -1
+        self._dsp_ram_pct = -1
+        self._filter_present = False
+        self._daemon_double_processing = False
+        self._daemon_profile_label = ""
+        self._daemon_connected = False
+        self._active_profile_slug = ""
+        self._pending_profile_slug = ""
+        self._active_voice_slug = ""
+        self._ab_active = False
+        # Кэш профилей, голосов, ошибок и заводского снимка (никакого дискового I/O на тиках опроса!)
+        self._factory_profile: PR.Profile | None = None
+        self._factory_available = False
+        self._user_profiles: dict[str, PR.Profile] = {}
+        self._user_voices: dict[str, PR.Profile] = {}
+        self._daemon_profiles: list[PR.Profile] | None = None
+        self._profile_errors: dict[str, str] = {}
+        self._reload_profiles()
         # подпись профиля (poll.profile_label): чей набор в SC3 — пресета панели или записанный
         self._base_mode = poll.BASE_CONNECT
         self._base: dict | None = None        # узлы пресета (BASE_KNOWN)
         self._base_new: dict = {}             # собираются после нажатия кнопки (BASE_PRESET)
+        self._fresh_nodes: set[int] = set()   # узлы, прочитанные в текущей сессии опроса
         self._written: dict | None = None     # что оставил последний сеанс журнала (от рабочего потока)
+        self._written_sid: str | None = None  # id того сеанса журнала
+        # Режим IPC sc3d: авто-включение только для RealCore при доступном сокете
+        if use_daemon is None:
+            self._use_daemon = self._probe_daemon() if self._is_real else False
+        else:
+            self._use_daemon = bool(use_daemon)
+        self._ipc_stop = threading.Event()
+        self._ipc_resub = threading.Event()
+        self._ipc_stream: ipc.EventStream | None = None
+        self._ipc_event_thread: threading.Thread | None = None
+        self._ipc_cmd_thread: threading.Thread | None = None
+        self._ipc_cmd_queue: queue.Queue = queue.Queue()
+        self._ipc_stream_lock = threading.Lock()
+        self._daemon_patch_buf: dict[str, object] = {}
+        self._daemon_patch_timer = QTimer(self)
+        self._daemon_patch_timer.setSingleShot(True)
+        self._daemon_patch_timer.setInterval(0)
+        self._daemon_patch_timer.timeout.connect(self._flush_daemon_patch)
+        self._ipcHello.connect(self._on_ipc_hello)
+        self._ipcEvent.connect(self._on_ipc_event)
+        self._ipcConnected.connect(self._on_ipc_connected)
+        self._ipcActionError.connect(lambda msg: self._set_note(msg, live=False))
+        self._ipcProfiles.connect(self._apply_ipc_profiles)
+        self._ipcConfig.connect(self._apply_cfg_from_daemon)
+        self._ipcNote.connect(lambda msg: self._set_note(msg, live=False))
+
         self._props = self._compute()
         self._started = False
+        self._control_thread: QThread | None = None
+        self._control: ControlWorker | None = None
+        self._audio_thread: QThread | None = None
+        self._audio: AudioWorker | None = None
+        if not self._use_daemon:
+            self._build_workers()
 
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self._on_clock)
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(NOTE_HOLD_MS)
+        self._note_timer.timeout.connect(self._clear_transient_note)
+
+    def _probe_daemon(self) -> bool:
+        try:
+            with ipc.IpcClient(self._socket_path, timeout=0.5) as client:
+                res = client.ping(timeout=0.5)
+                return bool(res and res.get("ok"))
+        except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError):
+            return False
+
+    def _build_workers(self) -> None:
         self._control_thread = QThread(self)
         self._control_thread.setObjectName("sc3-control")
-        self._control = ControlWorker(core, live_interval, full_set_first, self._write_enabled)
+        self._control = ControlWorker(
+            self._core,
+            self._live_interval,
+            self._full_set_first,
+            self._write_enabled,
+            write_tier=self._write_tier,
+            cpu_ceiling_pct=self._cfg.safety.cpu_ceiling_pct,
+            ram_ceiling_pct=self._cfg.safety.ram_ceiling_pct,
+        )
         self._control.moveToThread(self._control_thread)
         self._control_thread.started.connect(self._control.init)
         self._control.probed.connect(self._on_probed)
@@ -832,33 +1387,37 @@ class Backend(QObject):
         self._control.trimDone.connect(self._on_trim_done)
         self._control.jobDone.connect(self._on_job_done)
         self._control.writeProgress.connect(self._on_write_progress)
+        self._control.blockRead.connect(self._on_block_read)
+        self._control.dspMetrics.connect(self._on_dsp_metrics)
         self._readRequest.connect(self._control.read)
         self._visibleRequest.connect(self._control.set_visible)
         self._pollRefresh.connect(self._control.refresh_poll)
         self._trimRequest.connect(self._control.want_trim)
+        self._patchRequest.connect(self._control.want_patch)
         self._writeEnabledRequest.connect(self._control.set_write_enabled)
+        self._writeTierRequest.connect(self._control.set_write_tier)
+        self._budgetRequest.connect(self._control.set_budget_ceilings)
         self._jobRequest.connect(self._control.want_job)
+        self._sectionRequest.connect(self._control.want_section)
 
         self._audio_thread = QThread(self)
         self._audio_thread.setObjectName("sc3-audio")
-        self._audio = AudioWorker(core)
+        self._audio = AudioWorker(
+            self._core,
+            companion_node=self._cfg.pipewire.companion_filter_node,
+            warn_double=self._cfg.pipewire.warn_double_processing,
+        )
         self._audio.moveToThread(self._audio_thread)
         self._audio_thread.started.connect(self._audio.init)
         self._audio.nodesSeen.connect(self._on_nodes)
         self._audio.muteSeen.connect(self._on_mute)
         self._audio.muteFailed.connect(self._on_mute_failed)
         self._audio.peaksSeen.connect(self._on_peaks)
+        self._audio.doubleProcessingSeen.connect(self._on_filter_node)
         self._muteRequest.connect(self._audio.set_mute)
         self._meterRequest.connect(self._audio.set_meter)
         self._rescanRequest.connect(self._audio.rescan)
-
-        self._clock = QTimer(self)
-        self._clock.setInterval(1000)
-        self._clock.timeout.connect(self._on_clock)
-        self._note_timer = QTimer(self)
-        self._note_timer.setSingleShot(True)
-        self._note_timer.setInterval(NOTE_HOLD_MS)
-        self._note_timer.timeout.connect(self._clear_transient_note)
+        self._audioCfgRequest.connect(self._audio.set_filter_config)
 
     # --- жизнь ----------------------------------------------------------------------------------------
 
@@ -867,12 +1426,30 @@ class Backend(QObject):
         return self._state
 
     def start(self) -> None:
-        """Запустить потоки; первый набор чтений — «при старте» (если гвард разрешит)."""
+        """Запустить потоки (либо клиент IPC sc3d, либо встроенные воркеры)."""
         if self._started:
             return
         self._started = True
+        if self._use_daemon:
+            self._ipc_stop.clear()
+            self._ipc_resub.clear()
+            self._ipc_cmd_queue = queue.Queue()
+            self._ipc_event_thread = threading.Thread(
+                target=self._ipc_event_loop, name="sc3-ipc-events", daemon=True,
+            )
+            self._ipc_cmd_thread = threading.Thread(
+                target=self._ipc_cmd_loop, name="sc3-ipc-cmd", daemon=True,
+            )
+            self._ipc_event_thread.start()
+            self._ipc_cmd_thread.start()
+            self._clock.start()
+            return
+        if self._control is None or self._audio is None:
+            self._build_workers()
         self._control_thread.start()
         self._audio_thread.start()
+        self._visibleRequest.emit(self._visible)
+        self._meterRequest.emit(self._visible)
         self._clock.start()
         if not self._polls():  # видимое окно опрашивает само, полный набор пачкой ему не нужен
             self._request_read(WHY_START)
@@ -882,33 +1459,436 @@ class Backend(QObject):
         return self._continuous and self._visible
 
     def stop(self) -> None:
-        """Остановить потоки (выход из приложения). Ждёт текущий вызов ядра — не дольше пары секунд; идущая запись
-        профиля сперва останавливается с откатом (как «Стоп»), и выход ждёт отката."""
-        self._control.request_stop()
+        """Остановить потоки (выход из приложения) без вечной блокировки UI и SIGABRT: асинхронный `shutdown`,
+        ожидание завершения с потолком (дольше — если идёт откат), очистка воркеров в их потоках."""
+        self._daemon_patch_timer.stop()
+        self._daemon_patch_buf.clear()
         self._clock.stop()
         self._note_timer.stop()
-        for worker, thread in ((self._control, self._control_thread), (self._audio, self._audio_thread)):
+        if self._use_daemon:
+            self._ipc_stop.set()
+            self._ipc_resub.set()
+            with self._ipc_stream_lock:
+                stream, self._ipc_stream = self._ipc_stream, None
+            if stream is not None:
+                stream.close()
+            self._ipc_cmd_queue.put(None)
+            for thread in (self._ipc_event_thread, self._ipc_cmd_thread):
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=2.0)
+            self._ipc_event_thread = None
+            self._ipc_cmd_thread = None
+            self._daemon_connected = False
+            self._polling = False
+            self._started = False
+            return
+        rolling = self._control is not None and (self._control.is_rolling_back() or bool(self._progress[0]))
+        if self._control is not None:
+            self._control.request_stop()
+        pairs = ((self._control, self._control_thread), (self._audio, self._audio_thread))
+        for worker, thread in pairs:
+            if worker is not None and thread is not None and thread.isRunning():
+                QMetaObject.invokeMethod(worker, "_shutdown_and_quit", Qt.ConnectionType.QueuedConnection)
+        deadline = time.monotonic() + (20.0 if rolling else 3.0)
+        for _worker, thread in pairs:
+            if thread is None:
+                continue
+            while thread.isRunning() and time.monotonic() < deadline:
+                if thread.wait(20):
+                    break
+                if QCoreApplication.instance() is not None:
+                    QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents, 10)
             if thread.isRunning():
-                QMetaObject.invokeMethod(worker, "shutdown", Qt.ConnectionType.BlockingQueuedConnection)
-                thread.quit()
-                if not thread.wait(3000):
-                    log.warning("поток %s не остановился", thread.objectName())
+                log.warning("поток %s не остановился", thread.objectName())
+                thread.setParent(None)  # не допустить SIGABRT при уничтожении QThread
+        # Если потоки остановились — ссылки очищаются (повторный start() создаст свежие воркеры без дублей).
+        if self._control_thread is None or not self._control_thread.isRunning():
+            self._control = None
+            self._control_thread = None
+        if self._audio_thread is None or not self._audio_thread.isRunning():
+            self._audio = None
+            self._audio_thread = None
+        self._polling = False
         self._started = False
 
     def set_window_visible(self, visible: bool) -> None:
         """Окно показали/спрятали: уровни и опрос SC3 нужны только видимому окну (скрыли — SC3 закрывается)."""
+        visible = bool(visible)
+        if visible == self._visible and self._use_daemon:
+            return
         self._visible = visible
+        if self._use_daemon:
+            self._ipc_resub.set()
+            with self._ipc_stream_lock:
+                stream = self._ipc_stream
+            if stream is not None:
+                stream.close()
+            if not visible:
+                self._levels = (0.0, 0.0)
+                self._props["levelIn"], self._props["levelOut"] = (0.0, 0.0)
+                self.levelsChanged.emit()
+            return
         self._meterRequest.emit(visible)
         self._visibleRequest.emit(visible)
         if visible and not self._continuous:
             self._request_read(WHY_SHOW)
 
+    # --- хранилища config / profiles / factory (диск на RealCore, память на FakeCore) -----------------
+
+    def _load_cfg(self) -> C.Config:
+        if hasattr(self._core, "config_override"):
+            return self._core.config_override
+        if self._is_real:
+            return C.load_config()
+        return self._mem_cfg
+
+    def _save_cfg(self, cfg: C.Config) -> None:
+        if hasattr(self._core, "config_override"):
+            self._core.config_override = cfg
+        elif self._is_real:
+            C.save_config(cfg)
+        else:
+            self._mem_cfg = cfg
+
+    def _profile_store(self, kind: str = "profile") -> dict[str, PR.Profile]:
+        attr = "voice_store" if kind == "voice" else "profile_store"
+        if hasattr(self._core, attr):
+            return getattr(self._core, attr)
+        return self._mem_voices if kind == "voice" else self._mem_profiles
+
+    def _load_baseline(self) -> dict | None:
+        if hasattr(self._core, "baseline_override"):
+            return self._core.baseline_override
+        if self._is_real:
+            return F.load_baseline()
+        return self._mem_baseline
+
+    def _save_baseline(self, nodes: Mapping[int, object]) -> None:
+        if hasattr(self._core, "baseline_override"):
+            clean = F._sanitize_int_nodes(nodes)
+            self._core.baseline_override = {
+                "firmware": P.V22_VERSION.hex(),
+                "source": "gui_capture",
+                "nodes": clean,
+            }
+        elif self._is_real:
+            F.save_baseline(nodes, firmware=P.V22_VERSION.hex(), source="gui_capture")
+        else:
+            clean = F._sanitize_int_nodes(nodes)
+            self._mem_baseline = {
+                "firmware": P.V22_VERSION.hex(),
+                "source": "gui_capture",
+                "nodes": clean,
+            }
+
+    def _reload_profiles(self) -> None:
+        tier = "dsp_full" if self._write_tier == "dsp_full" else "dsp_safe"
+        if self._is_real and not hasattr(self._core, "profile_store"):
+            baseline = self._load_baseline()
+            self._factory_profile = F.factory_profile(baseline, tier=tier)
+            self._factory_available = self._factory_profile is not None
+            all_profs = PR.list_profiles(kind="profile", factory_profile=self._factory_profile)
+            self._user_profiles = {p.name: p for p in all_profs if not p.builtin and p.name not in PR.RESERVED_NAMES}
+            all_voices = PR.list_profiles(kind="voice")
+            self._user_voices = {v.name: v for v in all_voices if not v.builtin}
+            self._profile_errors = PR.list_profile_errors(kind="profile")
+        else:
+            baseline = self._load_baseline()
+            self._factory_profile = F.factory_profile(baseline, tier=tier)
+            self._factory_available = self._factory_profile is not None
+            self._user_profiles = dict(self._profile_store("profile"))
+            self._user_voices = dict(self._profile_store("voice"))
+            self._profile_errors = dict(getattr(self._core, "profile_errors_override", {}) or {})
+
+    def _lookup_profile(self, slug: str) -> PR.Profile | None:
+        if self._daemon_profiles is not None:
+            for p in self._daemon_profiles:
+                if p.name == slug:
+                    return p
+        if slug in PR.PROFILES:
+            return PR.PROFILES[slug]
+        if slug == FACTORY:
+            return self._factory_profile
+        return self._user_profiles.get(slug)
+
+    # --- IPC-режим (sc3d) -----------------------------------------------------------------------------
+
+    def _desired_topics(self) -> list[str]:
+        return list(ipc.ALL_TOPICS) if self._visible else list(ipc.DEFAULT_TOPICS)
+
+    def _ipc_enqueue(self, method: str, params: dict | None = None, *, on_ok=None, error_prefix: str = "") -> None:
+        self._ipc_cmd_queue.put((method, dict(params or {}), on_ok, error_prefix))
+
+    def _ipc_cmd_loop(self) -> None:
+        with ipc.IpcClient(self._socket_path, timeout=2.0) as client:
+            while not self._ipc_stop.is_set():
+                try:
+                    item = self._ipc_cmd_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                method, params, on_ok, err_prefix = item
+                try:
+                    res = client.call(method, params)
+                except (ipc.IpcError, ipc.IpcUnavailable, OSError, TimeoutError) as exc:
+                    msg = f"{err_prefix}: {exc}" if err_prefix else str(exc)
+                    self._ipcActionError.emit(msg)
+                    continue
+                if on_ok is not None:
+                    on_ok(res)
+
+    def _ipc_event_loop(self) -> None:
+        while not self._ipc_stop.is_set():
+            topics = self._desired_topics()
+            self._ipc_resub.clear()
+            try:
+                with ipc.IpcClient(self._socket_path, timeout=2.0) as client:
+                    hello = client.call("session.hello", {"topics": topics})
+                    profs = client.call("profile.list")
+                    snap = client.call("state.snapshot")
+                self._ipcConnected.emit(True)
+                self._ipcHello.emit({**(hello or {}), "profiles_resp": profs, "snapshot": snap})
+                stream = ipc.EventStream(self._socket_path, topics=topics, timeout=0.2)
+                with self._ipc_stream_lock:
+                    self._ipc_stream = stream
+                try:
+                    while not self._ipc_stop.is_set() and not self._ipc_resub.is_set():
+                        ev = stream.next(timeout=0.2)
+                        if ev is None:
+                            continue
+                        self._ipcEvent.emit(str(ev.get("event", "")), ev.get("data"))
+                finally:
+                    with self._ipc_stream_lock:
+                        if self._ipc_stream is stream:
+                            self._ipc_stream = None
+                    stream.close()
+            except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError) as exc:
+                if self._ipc_stop.is_set():
+                    break
+                if self._ipc_resub.is_set():
+                    continue
+                log.info("sc3d IPC: %s", exc)
+                self._ipcConnected.emit(False)
+                self._ipc_stop.wait(1.0)
+
+    def _on_ipc_connected(self, connected: bool) -> None:
+        if connected == self._daemon_connected:
+            return
+        self._daemon_connected = connected
+        if not connected:
+            self._polling = False
+        self._publish()
+
+    def _on_ipc_hello(self, payload: object) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        if isinstance(payload.get("config"), Mapping):
+            self._apply_cfg_from_daemon(payload["config"])
+        if isinstance(payload.get("profiles_resp"), Mapping):
+            self._apply_ipc_profiles(payload["profiles_resp"])
+        snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), Mapping) else payload
+        self._apply_ipc_snapshot(snap)
+
+    def _apply_ipc_profiles(self, resp: object) -> None:
+        if not isinstance(resp, Mapping):
+            return
+        profs: list[PR.Profile] = []
+        for entry in resp.get("profiles") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("name", ""))
+            if not name:
+                continue
+            raw_items = entry.get("items") or []
+            parsed_items = tuple(
+                (str(pair[0]), pair[1])
+                for pair in raw_items
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+            )
+            profs.append(PR.Profile(
+                name=name,
+                title=str(entry.get("title", name)),
+                items=parsed_items,
+                notes=tuple(str(n) for n in (entry.get("notes") or ())),
+                draft=bool(entry.get("draft", False)),
+                description=str(entry.get("description", "")),
+                tier=str(entry.get("tier", "dsp_safe")),
+                builtin=bool(entry.get("builtin", False)),
+            ))
+        self._daemon_profiles = profs
+        self._profile_errors = dict(resp.get("errors") or {})
+        self._factory_available = bool(resp.get("has_factory", False))
+        self._factory_profile = next((p for p in profs if p.name == FACTORY), None)
+        self._user_profiles = {p.name: p for p in profs if not p.builtin and p.name not in PR.RESERVED_NAMES}
+        self._publish()
+
+    def _apply_ipc_snapshot(self, data: Mapping) -> None:
+        raw_state = data.get("state")
+        if not isinstance(raw_state, Mapping):
+            return
+        try:
+            st = ipc.deserialize_state(raw_state)
+        except (ValueError, TypeError) as exc:
+            log.warning("IPC state: %s", exc)
+            return
+        self._probe_link = st.sc3.link
+        self._daemon_double_processing = bool(data.get("double_processing", False))
+        self._daemon_profile_label = str(data.get("profile_label", "") or "")
+        if st.profile:
+            self._active_profile_slug = st.profile
+        raw_blocks = data.get("section_blocks")
+        if isinstance(raw_blocks, Mapping):
+            new_blocks = dict(self._blocks)
+            for k, entry in raw_blocks.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                hex_str = entry.get("hex")
+                if not isinstance(hex_str, str):
+                    continue
+                try:
+                    addr = int(str(k), 16) if str(k).lower().startswith("0x") else int(str(k))
+                    new_blocks[addr] = bytes.fromhex(hex_str)
+                except ValueError:
+                    continue
+            self._blocks = new_blocks
+        if 0x02 in self._blocks:
+            metrics = view.dsp_metrics(self._blocks[0x02])
+            self._dsp_load_pct = _pct(metrics.get("cpuPct"))
+            self._dsp_ram_pct = _pct(metrics.get("ramPct"))
+        elif st.sc3.dsp_load is not None:
+            self._dsp_load_pct = _pct(st.sc3.dsp_load * 100.0)
+        elif st.sc3.link is not Link.CONNECTED:
+            self._dsp_load_pct = -1
+            self._dsp_ram_pct = -1
+            self._blocks = {}
+        circuit_open = bool(data.get("circuit_open", False))
+        self._polling = (st.sc3.link is Link.CONNECTED and st.live is Live.OFF and not circuit_open)
+        aj = data.get("active_job")
+        if isinstance(aj, Mapping):
+            title = str(aj.get("title", "") or aj.get("what", ""))
+            total = int(aj.get("total", 0))
+            if title and not self._progress[0]:
+                self._progress = (title, 0, total)
+        elif aj is None and self._progress[0]:
+            self._progress = ("", 0, 0)
+        if self._sticky_note:
+            st = replace(st, acp_note=self._sticky_note)
+        self._state = st
+        self._publish()
+
+    def _on_ipc_event(self, event_name: str, data: object) -> None:
+        if not isinstance(data, Mapping):
+            return
+        if event_name == "state":
+            self._apply_ipc_snapshot(data)
+        elif event_name == "levels":
+            self._on_peaks(data.get("to_pc_db"), data.get("from_pc_db"))
+        elif event_name == "write.progress":
+            title = str(data.get("title", ""))
+            done = int(data.get("done", 0))
+            total = int(data.get("total", 0))
+            if title:
+                self._progress = (title, done, total)
+                self._publish()
+        elif event_name == "write.done":
+            self._progress = ("", 0, 0)
+            self._trim_target = None
+            status = str(data.get("status", ""))
+            title = str(data.get("title", "") or data.get("what", ""))
+            err = str(data.get("error", ""))
+            done_count = int(data.get("done_count", 0))
+            if status == "ok":
+                self._sticky_note = ""
+                if data.get("profile"):
+                    self._active_profile_slug = str(data["profile"])
+                elif data.get("undoes"):
+                    self._active_profile_slug = ""
+                note = (f"{title}: записано кадров — {done_count}" if done_count
+                        else f"{title}: писать нечего — в SC3 уже так")
+            elif status == "cancelled":
+                note = f"{title}: остановлено — {err}" if err else f"{title}: остановлено"
+            else:
+                note = f"{title}: не записано — {err}" if err else f"{title}: ошибка"
+            if status != "ok" and "вернуть после эфира" in note:
+                self._sticky_note = note
+                self._note_is_live = False
+                self._note_timer.stop()
+                self._state = replace(self._state, acp_note=note)
+                self._publish()
+            else:
+                self._set_note(note, live=False)
+            if self._daemon_patch_buf and not self._daemon_patch_timer.isActive():
+                self._daemon_patch_timer.start()
+        elif event_name == "config":
+            self._apply_cfg_from_daemon(data)
+        elif event_name == "notice":
+            msg = str(data.get("message", ""))
+            if msg:
+                self._set_note(msg, live=False)
+
+    def _apply_cfg_from_daemon(self, raw_cfg: object) -> None:
+        if not isinstance(raw_cfg, Mapping):
+            return
+        new_cfg = C._config_from_mapping(raw_cfg, strict=False)
+        self._apply_new_config(new_cfg, sync_workers=False)
+
+    def _apply_new_config(self, new_cfg: C.Config, *, sync_workers: bool) -> None:
+        old_lang = self._lang
+        old_tier = self._write_tier
+        self._cfg = new_cfg
+        self._lang = new_cfg.ui.language
+        self._write_tier = new_cfg.safety.write_tier
+        self._write_enabled = self._write_tier != "off"
+        if self._write_tier != old_tier:
+            self._settings.setValue(WRITE_KEY, self._write_enabled)
+            sync = getattr(self._settings, "sync", None)
+            if sync is not None:
+                sync()
+            if not self._use_daemon:
+                self._reload_profiles()
+            if self._write_tier == "off":
+                self._trim_target = None
+                self._daemon_patch_buf.clear()
+                self._daemon_patch_timer.stop()
+                if self._control is not None:
+                    self._control.request_stop()
+        if sync_workers:
+            self._writeTierRequest.emit(self._write_tier)
+            self._writeEnabledRequest.emit(self._write_enabled)
+            self._budgetRequest.emit(float(new_cfg.safety.cpu_ceiling_pct), float(new_cfg.safety.ram_ceiling_pct))
+            self._audioCfgRequest.emit(
+                new_cfg.pipewire.companion_filter_node, new_cfg.pipewire.warn_double_processing,
+            )
+        self._publish()
+        if self._lang != old_lang:
+            self.profileChanged.emit()
+            self.panelChanged.emit()
+            self.dspChanged.emit()
+
+    def _flush_daemon_patch(self) -> None:
+        if not self._use_daemon or not self._daemon_patch_buf or self._progress[0]:
+            return
+        items = [[k, v] for k, v in self._daemon_patch_buf.items()]
+        self._daemon_patch_buf.clear()
+        self._ipc_enqueue("params.patch", {"items": items}, error_prefix=PATCH_TITLE)
+
     # --- для QML и трея -------------------------------------------------------------------------------
+
+    @Slot(str, result=str)
+    def tr(self, key: str) -> str:
+        """Локализация строки интерфейса по словарю opensc3.app.i18n (RU/EN)."""
+        return i18n.tr(key, self._lang)
 
     @Slot()
     def refresh(self) -> None:
         """Кнопка «Обновить»: в опросе — узлы голосов и ELECTRIC в ближайшие слоты; иначе — один набор чтений,
         если гвард разрешит."""
+        if self._use_daemon:
+            self._ipc_enqueue("device.refresh")
+            self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            return
+        self._reload_profiles()
         if self._polls():
             self._pollRefresh.emit()
         else:
@@ -921,7 +1901,10 @@ class Backend(QObject):
     @Slot(bool)
     def setMicMute(self, muted: bool) -> None:
         if self._mute_route() == "pipewire":
-            self._muteRequest.emit(muted)
+            if self._use_daemon:
+                self._ipc_enqueue("audio.set_mute", {"muted": bool(muted)}, error_prefix="PipeWire")
+            else:
+                self._muteRequest.emit(muted)
 
     def _mute_route(self) -> str:
         """ЕДИНСТВЕННОЕ место, где решается, чем глушить микрофон (решение 8).
@@ -933,24 +1916,98 @@ class Backend(QObject):
         """
         return "pipewire"
 
-    # --- запись: предохранитель и ручка-поправка MIC ---------------------------------------------------
+    # --- запись: предохранитель, уровни допуска, конфигурация, ручка MIC, патч параметров -------------
+
+    @Slot(str)
+    def setWriteTier(self, tier: str) -> None:
+        """Уровень допуска записи: off | dsp_safe | dsp_full."""
+        if tier not in C.WRITE_TIERS:
+            self._set_note(f"Недопустимый уровень записи: {tier}", live=False)
+            return
+        if tier == self._write_tier:
+            return
+        if self._use_daemon and tier == "off":
+            self._daemon_patch_buf.clear()
+            self._daemon_patch_timer.stop()
+            self._trim_target = None
+            self._ipc_enqueue("write.cancel")
+        self.updateConfig({"safety.write_tier": tier})
 
     @Slot(bool)
     def setWriteEnabled(self, enabled: bool) -> None:
-        """Предохранитель «Разрешить запись в SC3» (меню-шестерёнка в шапке): по умолчанию выключен, хранится в
-        настройках окна. Выключили — ждущее значение ручки не пишется."""
-        enabled = bool(enabled)
-        if enabled == self._write_enabled:
+        """Обратная совместимость: False → off, True → dsp_safe (если было off)."""
+        if not bool(enabled):
+            self.setWriteTier("off")
+        elif self._write_tier == "off":
+            self.setWriteTier("dsp_safe")
+
+    @Slot("QVariant")
+    def updateConfig(self, patch) -> None:
+        """Обновить config.toml (или отправить config.update в sc3d; в памяти на FakeCore)."""
+        raw = _unwrap_qt(patch)
+        if not isinstance(raw, Mapping):
+            self._set_note("Некорректный формат настроек", live=False)
             return
-        self._write_enabled = enabled
-        self._settings.setValue(WRITE_KEY, enabled)
-        sync = getattr(self._settings, "sync", None)
-        if sync is not None:
-            sync()
-        self._writeEnabledRequest.emit(enabled)
-        if not enabled:
-            self._trim_target = None
-        self._publish()
+        clean_patch = dict(raw)
+        if self._use_daemon:
+            self._ipc_enqueue("config.update", {"patch": clean_patch}, on_ok=self._ipcConfig.emit)
+            return
+        try:
+            new_cfg = C.update_config(self._cfg, clean_patch)
+            self._save_cfg(new_cfg)
+        except (OSError, ValueError, TypeError) as exc:
+            self._set_note(f"Настройки не сохранены: {exc}", live=False)
+            return
+        self._apply_new_config(new_cfg, sync_workers=True)
+
+    @Slot(str)
+    def setLanguage(self, lang: str) -> None:
+        """Переключение языка меню (ru | en)."""
+        if lang in ("ru", "en"):
+            self.updateConfig({"ui.language": lang})
+
+    @Slot(str)
+    def requestSectionNodes(self, section: str) -> None:
+        """Ленивое чтение узлов и блоков секции ящика (mic | voice | electric | routing)."""
+        if section not in R.SECTION_NODES:
+            self._set_note(f"Неизвестная секция: {section}", live=False)
+            return
+        if self._use_daemon:
+            self._ipc_enqueue("device.read_section", {"section": section})
+            return
+        self._sectionRequest.emit(section)
+
+    @Slot("QVariant")
+    def patchParams(self, changes) -> None:
+        """Записать произвольный набор параметров `[key, value]` или `{key: value}` со слиянием повторов."""
+        try:
+            pairs = _normalize_changes(changes)
+        except (TypeError, ValueError) as exc:
+            self._set_note(f"Некорректные параметры: {exc}", live=False)
+            return
+        if not pairs:
+            return
+        if why := self._write_refusal():
+            self._set_note(why, live=False)
+            return
+        try:
+            W.plan_write(pairs, allowed_tier=self._write_tier)
+        except W.WriteError as exc:
+            self._set_note(f"{PATCH_TITLE}: {exc}", live=False)
+            return
+        if self._use_daemon:
+            for k, v in pairs:
+                self._daemon_patch_buf.pop(k, None)
+                self._daemon_patch_buf[k] = v
+            if not self._progress[0] and not self._daemon_patch_timer.isActive():
+                self._daemon_patch_timer.start()
+            return
+        if self._progress[0] and self._progress[0] != PATCH_TITLE:
+            self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
+            return
+        if self._control is not None:
+            self._control.begin_write()
+        self._patchRequest.emit(pairs, self._mono())
 
     @Slot(float)
     def setMicTrim(self, db: float) -> None:
@@ -963,13 +2020,21 @@ class Backend(QObject):
             return
         db = poll.trim_step(float(db), *TRIM_DB)
         self._trim_target = db
-        self._trimRequest.emit(db, time.monotonic())
+        if self._use_daemon:
+            self._ipc_enqueue("params.patch", {"items": [["mic.trim", db]]}, error_prefix="поправка MIC")
+            self._publish()
+            return
+        if self._control is not None:
+            self._control.begin_write()
+        self._trimRequest.emit(db, self._mono())
         self._publish()
 
     def _write_refusal(self) -> str:
         """«» — писать в SC3 сейчас можно; иначе — почему нет (то же решает рабочий поток и сам write.apply)."""
         st = self._state
-        if not self._write_enabled:
+        if self._use_daemon and not self._daemon_connected:
+            return i18n.tr("header.daemon_offline", self._lang)
+        if not self._write_enabled or self._write_tier == "off":
             return WRITE_OFF
         if st.live is not Live.OFF:
             return "идёт эфир — изменения выключены" if st.live is Live.ON else "эфир не определён — изменения выключены"
@@ -989,32 +2054,203 @@ class Backend(QObject):
             return "поправка MIC ещё не прочитана"
         return ""
 
-    # --- профиль: меню, прогресс, подпись --------------------------------------------------------------
+    # --- профиль: меню, CRUD, A/B, factory, прогресс, подпись -----------------------------------------
+
+    @Slot(str)
+    def applyProfile(self, slug: str) -> None:
+        """Применить профиль (`podcast`, `clean`, `factory`, пользовательский) или `undo`."""
+        slug = str(slug or "")
+        if not slug:
+            return
+        if self._use_daemon:
+            if why := self._write_refusal():
+                self._set_note(why, live=False)
+                return
+            if self._progress[0]:
+                self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
+                return
+            if slug == UNDO:
+                self._ipc_enqueue("write.undo", error_prefix="Возврат")
+            else:
+                self._ipc_enqueue("profile.apply", {"name": slug}, error_prefix=slug)
+            return
+        if slug == UNDO:
+            title = JOB_TITLE[UNDO]
+            prof = None
+        else:
+            prof = self._lookup_profile(slug)
+            if prof is None:
+                msg = (i18n.tr("profile.factory_missing", self._lang) if slug == FACTORY
+                       else f"Профиль не найден: {slug}")
+                self._set_note(msg, live=False)
+                return
+            title = prof.title
+        if why := self._write_refusal():
+            self._set_note(why, live=False)
+            return
+        if prof is not None and W.TIERS.get(prof.tier, 99) > W.TIERS.get(self._write_tier, 0):
+            self._set_note(i18n.tr("tier.blocked", self._lang, tier=prof.tier), live=False)
+            return
+        if self._progress[0]:
+            self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
+            return
+        self._trim_target = None
+        self._pending_profile_slug = "" if slug == UNDO else slug
+        self._progress = (title, 0, 0)
+        if self._control is not None:
+            if prof is not None:
+                self._control._queue_profile_snapshot(slug, prof)
+            self._control.begin_write()
+        self._jobRequest.emit(slug)
+        self._publish()
 
     @Slot(str)
     def profileAction(self, action: str) -> None:
-        """Пункт меню профиля: «Подкаст — применить» (`podcast`), «Вернуть как было» (`undo`, как `sc3 undo`).
-        За тем же предохранителем; пишет рабочий поток в ближайшем слоте, прогресс — в шапке."""
-        if action == FACTORY:
-            self._set_note("«Как с завода» — позже", live=False)
+        """Совместимость: делегирует в applyProfile."""
+        self.applyProfile(action)
+
+    @Slot(str, str)
+    def saveProfile(self, slug: str, title: str) -> None:
+        """Сохранить текущие узлы DSP как пользовательский профиль (в памяти на FakeCore)."""
+        try:
+            clean_slug = PR.validate_slug(slug, allow_reserved=False)
+            clean_title = PR._check_clean_text(title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+            if not clean_title:
+                raise ValueError("поле 'title' не должно быть пустым")
+        except (ValueError, TypeError) as exc:
+            self._set_note(str(exc), live=False)
             return
-        if action not in JOB_TITLE:
+        if self._use_daemon:
+            def _after_save(_res) -> None:
+                self._ipcNote.emit(f"Профиль «{clean_title}» сохранён")
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.save",
+                {"name": clean_slug, "title": clean_title},
+                on_ok=_after_save,
+                error_prefix="Сохранение профиля",
+            )
             return
+        if not self._state.sc3.nodes:
+            self._set_note("Нет прочитанных узлов SC3 для сохранения профиля", live=False)
+            return
+        try:
+            nodes = {a: list(v) for a, v in self._state.sc3.nodes.items()}
+            prof = PR.snapshot_to_profile(clean_slug, clean_title, nodes, tier="dsp_safe")
+            if not prof.items:
+                raise ValueError("нет параметров для сохранения профиля")
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.save_profile(prof, kind="profile", validate=True)
+            else:
+                self._profile_store("profile")[clean_slug] = prof
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        self._reload_profiles()
+        self._set_note(f"Профиль «{clean_title}» сохранён", live=False)
+
+    @Slot(str)
+    def deleteProfile(self, slug: str) -> None:
+        """Удалить пользовательский профиль (встроенные защищены)."""
+        try:
+            clean_slug = PR.validate_slug(slug, allow_reserved=False)
+        except ValueError as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._use_daemon:
+            def _after_del(_res) -> None:
+                self._ipcNote.emit(f"Профиль «{clean_slug}» удалён")
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.delete",
+                {"name": clean_slug},
+                on_ok=_after_del,
+                error_prefix="Удаление профиля",
+            )
+            return
+        try:
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.delete_profile(clean_slug, kind="profile")
+            else:
+                store = self._profile_store("profile")
+                if clean_slug not in store:
+                    raise FileNotFoundError(f"профиль не найден: {clean_slug!r}")
+                del store[clean_slug]
+        except (OSError, ValueError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._active_profile_slug == clean_slug:
+            self._active_profile_slug = ""
+        self._reload_profiles()
+        self._set_note(f"Профиль «{clean_slug}» удалён", live=False)
+
+    @Slot()
+    def abToggle(self) -> None:
+        """Переключить A/B между config.profiles.active (или podcast) и config.profiles.ab_slot_b (fallback clean)."""
+        slot_a = self._cfg.profiles.active or PODCAST
+        raw_b = self._cfg.profiles.ab_slot_b or FACTORY
+        fallback_clean = (raw_b == FACTORY and not self._factory_available)
+        slot_b = CLEAN if fallback_clean else raw_b
+        next_active = not self._ab_active
+        target = slot_b if next_active else slot_a
         if why := self._write_refusal():
             self._set_note(why, live=False)
             return
         if self._progress[0]:
             self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
             return
-        self._progress = (JOB_TITLE[action], 0, 0)
-        self._jobRequest.emit(action)
-        self._publish()
+        if self._use_daemon:
+            if next_active and fallback_clean:
+                self._ipc_enqueue("profile.apply", {"name": CLEAN}, error_prefix="A/B")
+            else:
+                self._ipc_enqueue("profile.ab_toggle", {}, error_prefix="A/B")
+            self._ab_active = next_active
+            self._publish()
+            return
+        self.applyProfile(target)
+        if self._progress[0]:
+            self._ab_active = next_active
+            self._publish()
+
+    @Slot()
+    def captureFactory(self) -> None:
+        """Сохранить локальный заводской снимок (только числовые адреса и int16; в памяти на FakeCore)."""
+        if self._use_daemon:
+            def _after_cap(_res) -> None:
+                self._ipcNote.emit("Заводской снимок сохранён")
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "factory.capture",
+                {"source": "gui_capture"},
+                on_ok=_after_cap,
+                error_prefix="Заводской снимок",
+            )
+            return
+        st = self._state.sc3
+        if st.link is not Link.CONNECTED or not st.nodes:
+            self._set_note("Нет прочитанных узлов SC3 для снимка", live=False)
+            return
+        try:
+            self._save_baseline(st.nodes)
+        except (OSError, ValueError, TypeError) as exc:
+            self._set_note(f"Заводской снимок не сохранён: {exc}", live=False)
+            return
+        self._reload_profiles()
+        self._set_note("Заводской снимок сохранён", live=False)
 
     @Slot()
     def stopWrite(self) -> None:
         """«Стоп»: сеанс записи останавливается перед следующим кадром и откатывает записанное в этом сеансе."""
+        if self._use_daemon:
+            self._daemon_patch_buf.clear()
+            self._daemon_patch_timer.stop()
+            self._ipc_enqueue("write.cancel")
+            if self._progress[0]:
+                self._set_note(f"{self._progress[0]}: останавливаю и возвращаю записанное…", live=False)
+            return
         if self._progress[0]:
-            self._control.request_stop()  # напрямую: поток записи занят сеансом и сигнал не прочтёт
+            if self._control is not None:
+                self._control.request_stop()  # напрямую: поток записи занят сеансом и сигнал не прочтёт
             self._set_note(f"{self._progress[0]}: останавливаю и возвращаю записанное…", live=False)
 
     def _on_write_progress(self, title: str, done: int, total: int) -> None:
@@ -1024,43 +2260,174 @@ class Backend(QObject):
 
     def _on_job_done(self, title: str, note: str, ok: bool) -> None:
         self._progress = ("", 0, 0)
+        pending = self._pending_profile_slug
+        self._pending_profile_slug = ""
+        if ok and pending:
+            self._active_profile_slug = pending
+        elif ok and title == JOB_TITLE[UNDO]:
+            self._active_profile_slug = ""
+        if not ok and "вернуть после эфира" in note:
+            self._sticky_note = note
+            self._note_is_live = False
+            self._note_timer.stop()
+            self._state = replace(self._state, acp_note=note)
+            self._publish()
+            return
+        if ok:
+            self._sticky_note = ""
         if note:
             self._set_note(note, live=False)
         else:
             self._publish()
 
+    @Slot()
+    def clearNote(self) -> None:
+        """Явно снять закреплённое предупреждение (например, после эфира)."""
+        self._sticky_note = ""
+        if not self._note_is_live and self._state.acp_note:
+            self._state = replace(self._state, acp_note="")
+            self._publish()
+
     def _profile_rows(self, label: str) -> list[dict]:
-        can = not self._write_refusal() and not self._progress[0]
-        return [
-            {"name": "Подкаст — применить", "note": "EQ голоса, шумодав, поправка MIC +6 дБ", "action": PODCAST,
-             "enabled": can, "active": label == poll.PODCAST_LABEL},
-            {"name": "Вернуть как было", "note": "отменить последнюю запись — как sc3 undo", "action": UNDO,
-             "enabled": can, "active": False},
-            {"name": "Как с завода", "note": "позже", "action": FACTORY, "enabled": False, "active": False},
+        lang = self._lang
+        can_base = not self._write_refusal() and not self._progress[0]
+        tier_lvl = W.TIERS.get(self._write_tier, 0)
+
+        def _row(prof: PR.Profile, name: str, note: str) -> dict:
+            tier_ok = W.TIERS.get(prof.tier, 99) <= tier_lvl
+            if prof.name == PODCAST:
+                active = (label == poll.PODCAST_LABEL or self._active_profile_slug == PODCAST)
+            else:
+                active = (self._active_profile_slug == prof.name)
+            return {
+                "name": name,
+                "note": note,
+                "action": prof.name,
+                "enabled": bool(can_base and tier_ok),
+                "active": bool(active),
+                "builtin": bool(prof.builtin),
+                "tier": prof.tier,
+            }
+
+        rows = [
+            _row(PR.PODCAST, i18n.tr("profile.podcast", lang), i18n.tr("profile.podcast.note", lang)),
+            _row(PR.CLEAN, i18n.tr("profile.clean", lang), i18n.tr("profile.clean.note", lang)),
         ]
+        if self._factory_available and self._factory_profile is not None:
+            rows.append(
+                _row(self._factory_profile, i18n.tr("profile.factory", lang), i18n.tr("profile.factory.note", lang))
+            )
+        for prof in sorted(self._user_profiles.values(), key=lambda p: p.name):
+            note = prof.description or (prof.notes[0] if prof.notes else i18n.tr("profile.user", lang))
+            rows.append(_row(prof, prof.title, note))
+        rows.append({
+            "name": i18n.tr("profile.undo", lang),
+            "note": i18n.tr("profile.undo.note", lang),
+            "action": UNDO,
+            "enabled": bool(can_base),
+            "active": False,
+            "builtin": True,
+            "tier": "dsp_safe",
+        })
+        return rows
+
+    def _voice_rows(self) -> list[dict]:
+        lang = self._lang
+        can_base = not self._write_refusal() and not self._progress[0]
+        tier_lvl = W.TIERS.get(self._write_tier, 0)
+        can_full = bool(can_base and tier_lvl >= W.TIERS["dsp_full"])
+        rows: list[dict] = []
+        for slug in BUILTIN_VOICES:
+            title = i18n.tr(f"voice.preset.{slug}", lang)
+            rows.append({
+                "name": slug,
+                "title": title,
+                "note": i18n.tr("voice.factory", lang),
+                "action": slug,
+                "enabled": can_full,
+                "active": self._state.sc3.voice == slug,
+                "builtin": True,
+            })
+        for v in sorted(self._user_voices.values(), key=lambda p: p.name):
+            tier_ok = W.TIERS.get(v.tier, 99) <= tier_lvl
+            rows.append({
+                "name": v.name,
+                "title": v.title,
+                "note": v.description or (v.notes[0] if v.notes else i18n.tr("voice.custom", lang)),
+                "action": v.name,
+                "enabled": bool(can_base and tier_ok),
+                "active": self._active_voice_slug == v.name,
+                "builtin": False,
+            })
+        return rows
+
+    def _dsp_processing_active(self) -> bool:
+        if self._active_profile_slug not in ("", CLEAN, FACTORY):
+            return True
+        vals = self._state.sc3.nodes.get(W.VOICE_EQ)
+        if not vals or len(vals) < 53 or not vals[0]:
+            return False
+        return any(vals[3 + 5 * slot] for slot in range(10))
+
+    def _on_block_read(self, ctrl: int, body: object) -> None:
+        if not isinstance(body, (bytes, bytearray)):
+            return
+        self._blocks[ctrl] = bytes(body)
+        self._publish()
+
+    def _on_dsp_metrics(self, metrics: object) -> None:
+        if not isinstance(metrics, Mapping):
+            return
+        cpu = _pct(metrics.get("cpuPct"))
+        ram = _pct(metrics.get("ramPct"))
+        if cpu != self._dsp_load_pct or ram != self._dsp_ram_pct:
+            self._dsp_load_pct = cpu
+            self._dsp_ram_pct = ram
+            self._publish()
+
+    def _on_filter_node(self, present: bool) -> None:
+        present = bool(present)
+        if present != self._filter_present:
+            self._filter_present = present
+            self._publish()
 
     def _base_update(self, update: dict) -> None:
         """Подпись профиля: «заводской» — пока в SC3 пресет панели. Пресет узнаётся по набору, прочитанному сразу
-        после нажатия кнопки голоса/ELECTRIC (`preset_changed` → `preset`), а после подключения — по журналу: если
+        после нажатия кнопки голоса/ELECTRIC (`preset_changed` → `preset`), а при старте опроса — по журналу: если
         в SC3 ровно то, что оставил последний сеанс записи, набор свой, иначе это пресет."""
+        if update.get("poll_start"):
+            self._base_mode, self._base, self._base_new = poll.BASE_CONNECT, None, {}
+            self._fresh_nodes.clear()
+            self._written = None
+            self._written_sid = None
+        if "nodes" in update:
+            self._fresh_nodes.update(update["nodes"].keys())
+        if update.get("undo_sid") and self._base_mode == poll.BASE_WRITTEN and (
+                self._written_sid is None or update["undo_sid"] == self._written_sid):
+            self._base_mode, self._base = poll.BASE_KNOWN, dict(self._state.sc3.nodes)
         if "written" in update:
             self._written = update["written"]
+        if "written_sid" in update:
+            self._written_sid = update["written_sid"]
         if update.get("preset_changed"):
             self._base_mode, self._base, self._base_new = poll.BASE_PRESET, None, {}
+            self._active_profile_slug = ""
         if "preset" in update and self._base_mode == poll.BASE_PRESET:
             self._base_new.update(update["preset"])
             if all(c in self._base_new for c in R.DSP_NODES):
                 self._base_mode, self._base = poll.BASE_KNOWN, dict(self._base_new)
         nodes = self._state.sc3.nodes
-        if self._base_mode == poll.BASE_CONNECT and self._written is not None and all(c in nodes for c in R.DSP_NODES):
+        if (self._base_mode == poll.BASE_CONNECT and self._written is not None
+                and all(c in self._fresh_nodes for c in R.DSP_NODES) and all(c in nodes for c in R.DSP_NODES)):
             if poll.written_matches(self._written, nodes):
                 self._base_mode, self._base = poll.BASE_WRITTEN, None
             else:
                 self._base_mode, self._base = poll.BASE_KNOWN, dict(nodes)
 
     def _on_trim_done(self, want: float, got: float | None, note: str) -> None:
-        if note:  # не записано: ручка — к прочитанному значению, причина — в шапке
-            self._trim_target = None
+        if note:  # не записано: ручка — к прочитанному значению (если её не крутили дальше), причина — в шапке
+            if self._trim_target == want:
+                self._trim_target = None
             self._set_note(note, live=False)
         elif self._trim_target == want:  # подтверждено чтением назад (новую просьбу ещё ждём — её не трогаем)
             self._trim_target = None
@@ -1114,7 +2481,7 @@ class Backend(QObject):
         self._publish()
 
     def _clear_transient_note(self) -> None:
-        if not self._note_is_live and self._state.acp_note:
+        if not self._note_is_live and not self._sticky_note and self._state.acp_note:
             self._state = replace(self._state, acp_note="")
             self._publish()
 
@@ -1129,7 +2496,7 @@ class Backend(QObject):
 
     def _on_poll_changed(self, active: bool, note: str) -> None:
         self._polling = active
-        if active and not self._note_is_live:
+        if active and not self._note_is_live and not self._sticky_note:
             self._state = replace(self._state, acp_note="")
             self._note_timer.stop()
         elif note:  # «занят», «3 неудачи…» — видно, пока причина не уйдёт
@@ -1144,10 +2511,17 @@ class Backend(QObject):
         prev = self._probe_link
         self._probe_link = link
         if link is not prev:  # (пере)подключили или выдернули: после питания в SC3 снова пресет — решать заново
-            self._base_mode, self._base, self._base_new, self._written = poll.BASE_CONNECT, None, {}, None
+            self._base_mode, self._base, self._base_new = poll.BASE_CONNECT, None, {}
+            self._fresh_nodes.clear()
+            self._written, self._written_sid = None, None
         if link is not Link.CONNECTED:
             # Нет на шине или нет прав: прежние значения уже не про это устройство.
             self._trim_target = None
+            self._sticky_note = ""
+            self._active_profile_slug = ""
+            self._blocks = {}
+            self._dsp_load_pct = -1
+            self._dsp_ram_pct = -1
             self._state = replace(self._state, sc3=Sc3State(link=link))
             self._publish()
         elif prev is not Link.CONNECTED:
@@ -1163,7 +2537,11 @@ class Backend(QObject):
 
     def _on_live(self, live: Live, since: float | None, note: str) -> None:
         st = replace(self._state, live=live, live_since=since if live is Live.ON else None)
-        if live is not Live.OFF:
+        if self._sticky_note:
+            st = replace(st, acp_note=self._sticky_note)
+            self._note_is_live = False
+            self._note_timer.stop()
+        elif live is not Live.OFF:
             st = replace(st, acp_note=note)
             self._note_is_live = True
             self._note_timer.stop()
@@ -1193,7 +2571,7 @@ class Backend(QObject):
         self._set_note(why, live=False)
 
     def _on_peaks(self, to_pc: float | None, from_pc: float | None) -> None:
-        now = time.monotonic()
+        now = self._mono()
         dt, self._levels_t = now - self._levels_t, now
         self._state = replace(self._state, audio=replace(self._state.audio, to_pc_db=to_pc, from_pc_db=from_pc))
         if to_pc is None and from_pc is None:
@@ -1210,27 +2588,60 @@ class Backend(QObject):
 
     def _compute(self) -> dict:
         props = view.qml_state(self._state, time.time())
+        props["dsp"] = view.drawer_dsp(self._state.sc3, blocks=self._blocks)
         props["busy"] = self._busy
         props["polling"] = self._polling
         props["levelIn"], props["levelOut"] = self._levels
         props["writeEnabled"] = self._write_enabled
+        props["writeTier"] = self._write_tier
+        props["lang"] = self._lang
+        props["config"] = C.to_dict(self._cfg)
+        props["dspLoadPct"] = self._dsp_load_pct
+        props["dspRamPct"] = self._dsp_ram_pct
+        props["doubleProcessingWarning"] = (
+            self._daemon_double_processing if self._use_daemon
+            else bool(self._filter_present and self._dsp_processing_active())
+        )
+        props["daemonConnected"] = self._daemon_connected
+        props["factoryAvailable"] = self._factory_available
+        props["profileErrors"] = dict(self._profile_errors)
+        props["abActive"] = self._ab_active
         props["trimMicPending"] = self._trim_target is not None
         if self._trim_target is not None:
             props["trimMic"] = self._trim_target
-        label = poll.profile_label(self._state.sc3.nodes, self._base_mode, self._base)
+        if self._use_daemon:
+            label = self._daemon_profile_label or (self._state.profile or "")
+        else:
+            label = poll.profile_label(self._state.sc3.nodes, self._base_mode, self._base)
         props["profile"] = label
         props["profiles"] = self._profile_rows(label)
+        props["voices"] = self._voice_rows()
         props["profileHint"] = "" if self._progress[0] else self._write_refusal()
         props["writeTitle"], props["writeDone"], props["writeTotal"] = self._progress
         return props
 
     def _publish(self) -> None:
         props = self._compute()
-        clock_changed = props["onAirTime"] != self._props.get("onAirTime")
-        if props != self._props:
+        label = props["profile"] or None
+        if label != self._state.profile:
+            self._state = replace(self._state, profile=label)
+        changed = {k for k, v in props.items() if v != self._props.get(k)}
+        if changed:
             self._props = props
+            if changed & self._PANEL_KEYS:
+                self.panelChanged.emit()
+            if changed & self._DSP_KEYS:
+                self.dspChanged.emit()
+            if changed & self._PROFILE_KEYS:
+                self.profileChanged.emit()
+            if changed & self._WRITE_KEYS:
+                self.writeChanged.emit()
+            if changed & self._SETTINGS_KEYS:
+                self.settingsChanged.emit()
+            if changed & self._LEVEL_KEYS:
+                self.levelsChanged.emit()
             self.stateChanged.emit()
-        if clock_changed:
+        if changed & self._CLOCK_KEYS:
             self.clockChanged.emit()
         self.appStateChanged.emit(self._state)
 

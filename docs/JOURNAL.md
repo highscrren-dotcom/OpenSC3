@@ -5,6 +5,31 @@
 
 ---
 
+## 2026-12-25 (s1dPC) — Полный аудит, стабилизация, `sc3d`, интерактивный UI и оценка прошивки
+
+Аудит 5 параллельными субагентами (`docs/AUDIT.md`), затем реализация Треков 1–3 без единого обращения к физическому SC3, без `sudo` и без коммитов.
+
+**Сделано.**
+- **Трек 1 (стабилизация, безопасность, упаковка, тесты):** исправлены fail-open в `obs.py` (`outputReconnecting`, пустой ответ, `NaN`/`bool`, Flatpak/XDG, `ObsSession`), потеря «Стоп»/выхода в «ждёт слота», предохранитель при активной записи, двойной `_rollback()`, `BlockingQueuedConnection` при выходе, `Journal` (`0o600`/`O_NOFOLLOW`/`fsync`/безопасный `close()`), `last_session()` после откаченного сеанса и прерванный `undo` со скобками EQ/gate, `Pacer.wait()`/`mark()`, `reply_body`/`parse_hid`/`ALLOWED_CTL`, `install.py` (path traversal, `"!"`-хеш, симлинки, `mkstemp`), `guard.py` (без `/tmp`, `flock`), `pipewire.py` (валидация `id`, зомби/FD, авто-пересканирование), `hotplug.py`, `cli.py`, оба бага подписи профиля, конфликт отложенного `mic.trim` и профиля, геометрия `Main`/`Header`/`Fader`/`Notice`/`TrimKnob`/`EqGraph`. Обновлены `PKGBUILD`/`.SRCINFO`/`pyproject.toml` (`MIT` + `OFL-1.1`, `pipewire-audio`, `qt6-svg`, `hicolor-icon-theme`, `checkdepends`), `data/opensc3.desktop`, `udev/70-fifine-sc3.rules`, `.gitignore`; санитаризированы §6.3–§6.4 `docs/RESEARCH.md`. Усилен `tests/test_safety.py`. Прогон Трека 1 ускорен со 175,34 с до 31,42 с (345 тестов).
+- **Трек 2 (полная настраиваемость):** добавлены `config.py` (TOML, `write_tier = "off"` по умолчанию), `factory.py` (без имён Fifine), расширен `profiles.py` (`CLEAN`, CRUD профилей/голосов, импорт/экспорт); двухуровневый белый список ACP (`dsp_safe` + `dsp_full`: 29 узлов, DRC `LEN=5/7`, взаимное исключение автотюна/голосов, CPU/RAM-сторож `0x02`, `batch_verify`, `reader.SECTION_NODES`); демон `sc3d` (`ipc.py`, `daemon.py`, `sc3d.service`, `DaemonSafety`, маршрутизация CLI + `--direct`, `install --daemon`); интерактивные QML-ящики (`MicDrawer`, `VoiceDrawer`, `ElectricDrawer`, `RoutingDrawer`), `ProfileManagerDialog`, `SettingsDialog`, динамический трей и словарь RU/EN (`i18n.py`, 346 ключей).
+- **Трек 3 (прошивка и доки):** написан read-only `research/fw-inspect.py` (проверен локальный V22: `CRC16/XMODEM 0x4531`, `CODE 0x0..0x134418`, `CONST/MVUB 0x135000..0x1a5f31`); в `DECISIONS.md` добавлены решения 12 (отклонение переписывания с нуля, предупреждение про внутреннюю SiP-флеш BP1048B2) и 13 (`sc3d` + уровни записи + CPU-сторож). Синхронизированы `PLAN.md`, `WRITE.md`, `GOTCHAS.md`, `README.md`, `README.ru.md`, `research/README.md`, `STATE.md`.
+- **Полировка и живые проверки (Части A–C):**
+  - в `opensc3/ipc.py` убрано предупреждение Python 3.14 `_SelectorTransport.__del__`;
+  - в `opensc3/daemon.py` и `packaging/systemd/sc3d.service` добавлены `Type=notify` (`READY=1`/`STOPPING=1`), гарантированное чтение `R.QUERY` при `dsp_load=None`, `dsp_metrics` и синхронизация `state.profile` — `sc3 daemon status` отвечает сразу после `systemctl --user restart`;
+  - владелец обновил `/etc/udev/rules.d/70-fifine-sc3.rules` и поставил `nds32le-elf-binutils` 2.45.1 — `sc3 doctor` зелёный (0 проблем);
+  - через `sc3d` проверено живое чтение (`V22`, `CPU 74 %`, `RAM 59 %`, `0x82`/`0xa2`/`0xac`, 0 ошибок USB в `journalctl -k`), сохранён эталон `~/.local/share/opensc3/factory-v22.json` (`0600`, без имён Fifine), проверен offscreen-снимок `1200x938`;
+  - read-only дизассемблированием V22 (локально в `firmware/plain.bin` и `firmware/v22-re-notes.md`, вне git; декодер `dank0i/sc3` прочитан целиком до запуска) подтверждено: `0xAC`/`0xAD`/`0xB0` идут в USB-захват, а `0xAE`/`0x9F`/`0xA6` работают только на вторичной DAC-ветке (пробы записи пропущены, подписи в QML/`WRITE.md`/`GOTCHAS.md`/`AUDIT.md` обновлены); `4092` в `0xAB` — из пресетов; `0x06`/`0x08` без проверки `LEN`; `ELECTRIC` — разводка платы; загрузчик `0000:2244` однобанковый, без кнопки recovery и без проверки CRC16 заголовка.
+
+**Что не получилось с первого раза.**
+- Первая инструкция для `sudo install` не содержала `cd ~/dev/sc3-linux` — поправлено, владелец выполнил из папки репо.
+- При `Type=simple` `sc3 daemon status` сразу после `enable --now` не видел сокет — закрыто переходом на `Type=notify`.
+- В первом прогоне Трека 2 вылезло предупреждение деаллокатора `_SelectorTransport.__del__` в Python 3.14 (исправлено в `opensc3/ipc.py`).
+- Первый полный прогон при живом `sc3d.service` дал 7 падений в `test_cli_gate.py`, `test_cli_state.py` и `test_app_write.py` — тесты не подменяли `opensc3.ipc.default_socket_path` и уходили в реальный `sc3d.sock`. Изолированы; повторный прогон — 440/440 OK за 53,28 с.
+
+**Где остановились.** Все этапы выполнены, проверены вживую (read-only) и офлайн, закоммичены локально на `main` (без `push`). Дальше — прослушка «Подкаста» и живые пробы `0xAD`/голосов/`ELECTRIC` вне эфира (`STATE.md`).
+
+---
+
 ## 2026-10-09/10 (s1dPC) — OpenSC3, запись в SC3, пробы, установка
 
 Большую часть сессии владелец разрешил вести без него («делай без меня по максимуму»).

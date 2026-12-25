@@ -70,6 +70,14 @@ class Contract(unittest.TestCase):
         self.assertIs(cm.exception.link, Link.FOREIGN)
         t.close.assert_called_once_with()
 
+    def test_open_verify_exception_closes_transport(self):
+        t = mock.MagicMock()
+        with mock.patch("opensc3.usb.LibusbTransport", return_value=t), \
+                mock.patch.object(reader, "verify_link", side_effect=RuntimeError("boom")), \
+                self.assertRaises(RuntimeError):
+            self.core.open_sc3()
+        t.close.assert_called_once_with()
+
     def test_hotplug(self):
         with mock.patch.object(hotplug, "probe", return_value=(Link.NO_ACCESS, "/dev/bus/usb/003/013")):
             self.assertEqual(self.core.probe(), (Link.NO_ACCESS, "/dev/bus/usb/003/013"))
@@ -101,11 +109,13 @@ class Contract(unittest.TestCase):
         self.assertIsInstance(fake.settings(), MemorySettings)
         self.assertEqual((SETTINGS_ORG, SETTINGS_APP), ("opensc3", "opensc3"))
         try:
-            from PySide6.QtCore import QSettings  # noqa: F401
+            from PySide6 import QtCore
         except ImportError:
             return
-        s = self.core.settings()   # только создаётся: ничего не читаем и не пишем
-        self.assertEqual((s.organizationName(), s.applicationName()), (SETTINGS_ORG, SETTINGS_APP))
+        with mock.patch.object(QtCore, "QSettings") as qsettings:
+            s = self.core.settings()
+        qsettings.assert_called_once_with(SETTINGS_ORG, SETTINGS_APP)
+        self.assertIs(s, qsettings.return_value)
 
 
 class Busy(unittest.TestCase):

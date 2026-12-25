@@ -9,12 +9,16 @@ Rectangle {
     required property QtObject sc3     // Backend (app) or DemoState (mock-ups): same shape
     property bool software: false      // force the flat look (Qt's software scene graph)
     property bool animations: true     // off for still mock-ups
-    property string section: ""        // "mic" | "voice" | "electric": drawer open
+    property string section: ""        // "mic" | "voice" | "electric" | "routing": drawer open
     property string forcedTip: ""      // mock-ups: tooltip shown without hover
     property string forcedFocus: ""    // mock-ups: element drawn with keyboard focus
     property bool profileOpen: false
     property bool settingsOpen: false    // the header gear's menu (write fuse)
+    property bool profileManagerOpen: false
+    property bool settingsDialogOpen: false
     property int forcedProfileHover: -1  // mock-ups: profile menu row drawn as hovered
+    property bool showHeader: true       // false when Main.qml pins Header outside Flickable
+    readonly property Tokens theme: tokens
 
     // Section whose drawer is on screen: kept while the drawer slides back in.
     property string lastSection: ""
@@ -37,9 +41,10 @@ Rectangle {
 
     readonly property real margin: 40
     readonly property real stripBottom: strip.y + strip.height
+    readonly property real collapsedHeight: stripBottom + 40
     readonly property real drawerBottom: drawerSlot.y + drawer.yOpen + (drawer.item ? drawer.item.height : 0)
     width: 1200
-    height: stripBottom + 40 + (drawerBottom - stripBottom) * drawerShown
+    height: collapsedHeight + (drawerBottom - stripBottom) * drawerShown
 
     gradient: Gradient {
         GradientStop { position: 0.0; color: tokens.windowTop }
@@ -67,7 +72,9 @@ Rectangle {
             width: strip.width
             active: win.shownSection !== ""
             sourceComponent: win.shownSection === "mic" ? micDrawer
-                           : win.shownSection === "voice" ? voiceDrawer : electricDrawer
+                           : win.shownSection === "voice" ? voiceDrawer
+                           : win.shownSection === "routing" ? routingDrawer
+                           : electricDrawer
         }
     }
     Component {
@@ -100,6 +107,16 @@ Rectangle {
             onCollapse: win.section = ""
         }
     }
+    Component {
+        id: routingDrawer
+        RoutingDrawer {
+            theme: tokens
+            sc3: win.sc3
+            notchX: strip.width - 42
+            notchW: 60
+            onCollapse: win.section = ""
+        }
+    }
 
     TrimStrip {
         id: strip
@@ -107,11 +124,13 @@ Rectangle {
         theme: tokens
         sc3: win.sc3
         forcedTip: win.forcedTip
+        routingOpen: win.section === "routing"
         panelW: panel.width
         panelX: 22
         x: panel.x + 22
         width: panel.width - 44
         y: panel.y + panel.height + 12
+        onRoutingClicked: win.section = win.section === "routing" ? "" : "routing"
     }
 
     Sc3Panel {
@@ -122,9 +141,10 @@ Rectangle {
         forcedTip: win.forcedTip
         forcedFocus: win.forcedFocus
         x: win.margin
-        y: header.height + 28
+        y: (win.showHeader ? tokens.headerHeight : 0) + 28
         width: win.width - 2 * win.margin
         opacity: win.sc3.connected ? 1 : 0.4
+        enabled: win.sc3.connected
         onSectionClicked: name => win.section = win.section === name ? "" : name
         onMicMuteClicked: win.sc3.toggleMicMute()
     }
@@ -164,34 +184,89 @@ Rectangle {
               ? info.text + "\nПричина: " + win.sc3.acpNote : info.text
     }
 
-    Header {
-        id: header
+    Loader {
+        id: headerLoader
         z: 5   // the profile menu hangs over the panel
-        theme: tokens
-        sc3: win.sc3
+        active: win.showHeader
         width: parent.width
-        profileOpen: win.profileOpen
-        profileHover: win.forcedProfileHover
-        settingsOpen: win.settingsOpen
-        onProfileClicked: {
-            win.settingsOpen = false;
-            win.profileOpen = !win.profileOpen;
+        height: item ? item.implicitHeight : 0
+        sourceComponent: Header {
+            theme: tokens
+            sc3: win.sc3
+            width: headerLoader.width
+            profileOpen: win.profileOpen
+            profileHover: win.forcedProfileHover
+            settingsOpen: win.settingsOpen
+            onProfileClicked: {
+                win.settingsOpen = false;
+                win.profileOpen = !win.profileOpen;
+            }
+            onSettingsClicked: {
+                win.profileOpen = false;
+                win.settingsOpen = !win.settingsOpen;
+            }
+            onRefreshClicked: win.sc3.refresh()
+            onOpenProfileManager: {
+                win.profileOpen = false;
+                win.settingsOpen = false;
+                win.settingsDialogOpen = false;
+                win.profileManagerOpen = true;
+            }
+            onOpenSettingsDialog: {
+                win.profileOpen = false;
+                win.settingsOpen = false;
+                win.profileManagerOpen = false;
+                win.settingsDialogOpen = true;
+            }
         }
-        onSettingsClicked: {
-            win.profileOpen = false;
-            win.settingsOpen = !win.settingsOpen;
-        }
-        onRefreshClicked: win.sc3.refresh()
     }
 
     // A click anywhere else closes the open menu.
     MouseArea {
         z: 4
         anchors.fill: parent
-        visible: win.profileOpen || win.settingsOpen
+        visible: win.showHeader && (win.profileOpen || win.settingsOpen)
         onClicked: {
             win.profileOpen = false;
             win.settingsOpen = false;
+        }
+    }
+
+    // Modal dialogs inside Sc3Window (z: 10, blocking backdrop).
+    ProfileManagerDialog {
+        id: profileManagerDialog
+        objectName: "profileManagerDialog"
+        z: 10
+        anchors.fill: parent
+        visible: win.profileManagerOpen
+        theme: tokens
+        sc3: win.sc3
+        onCloseRequested: win.profileManagerOpen = false
+    }
+
+    SettingsDialog {
+        id: settingsDialog
+        objectName: "settingsDialog"
+        z: 10
+        anchors.fill: parent
+        visible: win.settingsDialogOpen
+        theme: tokens
+        sc3: win.sc3
+        onCloseRequested: win.settingsDialogOpen = false
+    }
+
+    Keys.onEscapePressed: event => {
+        if (win.profileManagerOpen || win.settingsDialogOpen) {
+            win.profileManagerOpen = false;
+            win.settingsDialogOpen = false;
+            event.accepted = true;
+        } else if (win.profileOpen || win.settingsOpen) {
+            win.profileOpen = false;
+            win.settingsOpen = false;
+            event.accepted = true;
+        } else if (win.section !== "") {
+            win.section = "";
+            event.accepted = true;
         }
     }
 }

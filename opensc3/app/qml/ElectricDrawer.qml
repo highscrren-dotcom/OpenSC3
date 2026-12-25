@@ -1,62 +1,90 @@
 import QtQuick
 import QtQuick.Shapes
 
-// ELECTRIC drawer: pitch correction ("autotune") - key out of the 12 printed around
-// the pad, scale, retune speed, and what it does to a sung phrase. The key comes from
-// sc3.electricKey; scale and speed from sc3.dsp.autotune (shape: design/panel/scenes/
-// demo-dsp.js) - a card without it shows «появится позже» (Card.ready).
+// ELECTRIC drawer: pitch correction ("autotune", node 0x86).
+// Clickable 12-note wheel + "X · Хроматический" button, snap mode (n/u/l),
+// interactive accuracy slider (0..10), live response curve, ~93% DSP load warning.
 Drawer {
     id: drawer
-    required property QtObject sc3     // Backend (app) or DemoState (mock-ups): same shape
-    title: "ELECTRIC"
-    subtitle: "Автотюн"
+    required property QtObject sc3
 
-    // Chromatic circle, clockwise from the top; spelled as printed on the body.
+    function t(k, fallback) {
+        void(drawer.sc3.lang);
+        const s = drawer.sc3 && drawer.sc3.tr ? drawer.sc3.tr(k) : k;
+        return (!s || s === k) && fallback !== undefined ? fallback : s;
+    }
+
+    title: t("electric.title", "ELECTRIC")
+    subtitle: t("electric.subtitle", "Автотюн")
+    bodyHeight: 286
+
+    // Physical chassis silkscreen labels kept English (BRIEF.md #10).
     readonly property var notes: ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
-    // Russian names for the line under the key: "до мажор"
+    readonly property var noteWriteCodes: ["C", "d", "D", "e", "E", "F", "g", "G", "a", "A", "b", "B"]
     readonly property var noteNames: ["до", "ре-бемоль", "ре", "ми-бемоль", "ми", "фа",
                                       "соль-бемоль", "соль", "ля-бемоль", "ля", "си-бемоль", "си"]
     readonly property var scales: ({
-        major: { steps: [0, 2, 4, 5, 7, 9, 11], name: "мажор", of: "мажора" },
-        minor: { steps: [0, 2, 3, 5, 7, 8, 10], name: "минор", of: "минора" },
-        chromatic: { steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], name: "все 12 нот", of: "" }
+        major: { steps: [0, 2, 4, 5, 7, 9, 11], name: t("electric.scale.major", "мажор"), of: "мажора" },
+        minor: { steps: [0, 2, 3, 5, 7, 8, 10], name: t("electric.scale.minor", "минор"), of: "минора" },
+        chromatic: { steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], name: t("electric.scale.chromatic", "все 12 нот"), of: "" }
     })
-    readonly property var scaleKeys: ["major", "minor", "chromatic"]
 
     readonly property var dsp: sc3.dsp || ({})
-    readonly property var autotune: dsp.autotune && scales[dsp.autotune.scale] ? dsp.autotune : null
+    readonly property var autotune: dsp.autotune || null
+    readonly property bool isFull: sc3.connected && !sc3.frozen && sc3.writeTier === "dsp_full"
     readonly property bool keyKnown: !(sc3.unknown && sc3.unknown.electricKey === true)
-    readonly property bool keyOff: keyKnown && sc3.electricKey === ""
-    readonly property int keyIndex: keyKnown ? notes.indexOf(sc3.electricKey) : -1
+    readonly property string activeKeyCode: autotune && autotune.keyCode ? autotune.keyCode : ""
+    readonly property bool chromaticOn: activeKeyCode === "X"
+    readonly property int keyIndex: chromaticOn ? -1
+        : activeKeyCode !== "" ? noteWriteCodes.indexOf(activeKeyCode)
+        : (keyKnown ? notes.indexOf(sc3.electricKey) : -1)
+    readonly property bool keyOff: autotune && autotune.on === false ? true : (keyKnown && sc3.electricKey === "" && !chromaticOn)
+    readonly property string activeScale: autotune && scales[autotune.scale] ? autotune.scale : (chromaticOn ? "chromatic" : "major")
+    readonly property string activeSnap: autotune && autotune.snap ? autotune.snap : "n"
+    readonly property int activeAccuracy: autotune && autotune.accuracy !== undefined ? Number(autotune.accuracy) : 8
 
-    // Functions, not derived properties: card content is created inside the change
-    // notification of `autotune` (Card.ready), before properties derived from it are updated.
-    function scaleOf() { return autotune ? scales[autotune.scale] : null; }
-    // The voice is pulled to note i (0 = C) - needs the key and the scale.
+    note: drawer.sc3.lang === "en"
+          ? "~93% DSP load · verify panel-vs-SDK note mapping off-air"
+          : "Нагрузка DSP ~93 % · сверка нот панели и SDK вне эфира"
+
+    Component.onCompleted: {
+        if (sc3 && sc3.requestSectionNodes && (!autotune || autotune.keyCode === undefined))
+            sc3.requestSectionNodes("electric");
+    }
+
+    function sendPatch(changes) {
+        if (!isFull || !sc3 || !sc3.patchParams) return;
+        sc3.patchParams(changes);
+    }
+    function scaleOf() { return scales[activeScale] || scales.major; }
     function inScale(i) {
+        if (chromaticOn) return true;
         const sc = scaleOf();
-        return keyIndex >= 0 && sc !== null && sc.steps.indexOf((i - keyIndex + 12) % 12) >= 0;
+        return keyIndex >= 0 && sc.steps.indexOf((i - keyIndex + 12) % 12) >= 0;
     }
-    // Under the key: "до мажор"
     function keyLine() {
+        if (chromaticOn) return t("electric.scale.chromatic", "хроматический");
         const sc = scaleOf();
-        if (sc === null || keyIndex < 0)
-            return "";
-        return autotune.scale === "chromatic" ? sc.name : noteNames[keyIndex] + " " + sc.name;
+        if (keyIndex < 0) return "";
+        return drawer.sc3.lang === "en" ? (notes[keyIndex] + " " + sc.name) : (noteNames[keyIndex] + " " + sc.name);
     }
-    // Under the keyboard of the scale card.
     function scaleLine() {
+        if (chromaticOn) {
+            return drawer.sc3.lang === "en"
+                   ? "Pulls pitch toward all 12 chromatic notes."
+                   : "Голос подтягивается к ближайшей из 12 нот.";
+        }
+        if (keyIndex < 0) {
+            return keyOff ? t("electric.off", "ELECTRIC выключен") : t("electric.unknown", "Тональность неизвестна");
+        }
         const sc = scaleOf();
-        if (keyIndex < 0)
-            return keyOff ? "ELECTRIC выключен: голос идёт без коррекции." : "Тональность неизвестна.";
-        if (sc === null)
-            return "";
-        return autotune.scale === "chromatic" ? "Голос подтягивается к ближайшей из 12 нот."
-             : "Голос подтягивается к 7 нотам " + noteNames[keyIndex] + " " + sc.of + "; остальные 5 пропускаются.";
+        return drawer.sc3.lang === "en"
+               ? ("Pulling pitch to " + notes[keyIndex] + " " + sc.name)
+               : ("Голос подтягивается к нотам " + noteNames[keyIndex] + " " + sc.of + ".");
     }
-    // Why a card that needs the key and the scale is empty.
-    readonly property string keyPending: !autotune ? "появится позже"
-                                       : keyOff ? "ELECTRIC выключен" : "тональность неизвестна"
+    readonly property string keyPending: !autotune ? t("common.later", "появится позже")
+                                       : keyOff ? t("electric.off", "ELECTRIC выключен")
+                                       : t("electric.unknown", "Тональность неизвестна")
 
     component Label: Text {
         color: drawer.theme.drawerDim
@@ -70,28 +98,31 @@ Drawer {
         spacing: 14
         readonly property real inner: drawer.innerWidth - 3 * spacing
 
-        // Key -----------------------------------------------------------------------------
+        // Key wheel + Chromatic X button --------------------------------------
         Card {
             id: keyCard
             theme: drawer.theme
-            width: cards.inner * 0.22
+            width: cards.inner * 0.24
             height: cards.height
-            title: "Тональность"
-            badge: !drawer.keyKnown ? "" : drawer.keyOff ? "выкл" : "вкл"
-            badgeOn: badge === "вкл"
+            title: drawer.t("electric.key", "Тональность")
+            badge: !drawer.keyKnown && !drawer.autotune ? ""
+                 : drawer.keyOff ? drawer.t("common.off", "выкл") : drawer.t("common.on", "вкл")
+            badgeOn: !drawer.keyOff
+            badgeInteractive: drawer.isFull && !!drawer.autotune
+            onBadgeClicked: drawer.sendPatch([["autotune.on", drawer.keyOff ? "on" : "off"]])
 
             Item {
                 Item {
                     id: wheel
                     readonly property real r: Math.min(width, height) / 2 - 14
-                    readonly property bool scaleShown: drawer.autotune !== null && drawer.keyIndex >= 0
+                    readonly property bool scaleShown: drawer.autotune !== null && (drawer.keyIndex >= 0 || drawer.chromaticOn)
                     anchors.horizontalCenter: parent.horizontalCenter
-                    width: Math.min(parent.width, parent.height)
+                    width: Math.min(parent.width, parent.height - 34)
                     height: width
                     readonly property real cx: width / 2
                     readonly property real cy: height / 2
 
-                    Rectangle {   // ring
+                    Rectangle {
                         x: wheel.cx - wheel.r
                         y: wheel.cy - wheel.r
                         width: 2 * wheel.r
@@ -107,26 +138,39 @@ Drawer {
                             id: note
                             required property int index
                             readonly property real a: index / 12 * 2 * Math.PI
-                            readonly property bool sel: index === drawer.keyIndex
+                            readonly property bool sel: !drawer.chromaticOn && index === drawer.keyIndex
                             readonly property bool inKey: drawer.inScale(index)
-                            // without the scale every other note is drawn neutral
                             readonly property bool out: wheel.scaleShown && !inKey
-                            width: sel ? 30 : 24
+                            width: sel ? 28 : 22
                             height: width
                             radius: width / 2
                             x: wheel.cx + Math.sin(a) * wheel.r - width / 2
                             y: wheel.cy - Math.cos(a) * wheel.r - height / 2
-                            color: sel ? drawer.theme.accent : out ? drawer.theme.drawerCard : drawer.theme.graphBg
+                            color: sel ? drawer.theme.accent
+                                 : noteArea.containsMouse && drawer.isFull ? drawer.theme.menuHover
+                                 : out ? drawer.theme.drawerCard : drawer.theme.graphBg
                             border.width: 1
-                            border.color: sel ? drawer.theme.accentLight : inKey ? drawer.theme.drawerDim : drawer.theme.drawerCardEdge
+                            border.color: sel ? drawer.theme.accentLight
+                                        : inKey ? drawer.theme.drawerDim : drawer.theme.drawerCardEdge
                             Text {
                                 anchors.centerIn: parent
                                 text: drawer.notes[note.index]
                                 color: note.sel ? "#141414" : note.inKey ? drawer.theme.drawerText
                                      : note.out ? drawer.theme.drawerFaint : drawer.theme.drawerDim
                                 font.family: drawer.theme.fontPrint
-                                font.pixelSize: 12
+                                font.pixelSize: 11
                                 font.bold: note.sel
+                            }
+                            MouseArea {
+                                id: noteArea
+                                anchors.fill: parent
+                                enabled: drawer.isFull
+                                hoverEnabled: drawer.isFull
+                                cursorShape: drawer.isFull ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: drawer.sendPatch([
+                                    ["autotune.key", drawer.noteWriteCodes[note.index]],
+                                    ["autotune.on", "on"]
+                                ])
                             }
                         }
                     }
@@ -134,63 +178,105 @@ Drawer {
                         anchors.centerIn: parent
                         spacing: 0
                         Text {
-                            readonly property bool off: drawer.keyIndex < 0
+                            readonly property bool off: drawer.keyIndex < 0 && !drawer.chromaticOn
                             anchors.horizontalCenter: parent.horizontalCenter
-                            text: drawer.keyIndex >= 0 ? drawer.sc3.electricKey : drawer.keyOff ? "выкл" : "?"
+                            text: drawer.chromaticOn ? "X"
+                                : drawer.keyIndex >= 0 ? drawer.notes[drawer.keyIndex]
+                                : drawer.keyOff ? drawer.t("common.off", "выкл") : "?"
                             color: off ? drawer.theme.drawerDim : drawer.theme.drawerText
                             font.family: drawer.keyOff ? drawer.theme.fontUi : drawer.theme.fontPrint
-                            font.pixelSize: drawer.keyOff ? drawer.ts + 5 : 34
+                            font.pixelSize: drawer.keyOff ? drawer.ts + 4 : 30
                             font.bold: !off
                         }
                         Label {
                             visible: text !== ""
                             anchors.horizontalCenter: parent.horizontalCenter
+                            font.pixelSize: 11
                             text: drawer.keyLine()
                         }
+                    }
+                }
+                // Highlighted X · Chromatic button
+                Rectangle {
+                    y: parent.height - height
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    height: 28
+                    radius: drawer.theme.uiRadius === 0 ? 0 : 5
+                    color: drawer.chromaticOn ? Qt.alpha(drawer.theme.accent, 0.22)
+                         : chromArea.containsMouse && drawer.isFull ? drawer.theme.menuHover : drawer.theme.graphBg
+                    border.width: drawer.chromaticOn ? 1.5 : 1
+                    border.color: drawer.chromaticOn ? drawer.theme.accent : Qt.alpha(drawer.theme.accent, 0.5)
+                    Text {
+                        anchors.centerIn: parent
+                        text: drawer.t("electric.key.X", "X · Хроматический")
+                        color: drawer.chromaticOn ? drawer.theme.accent : drawer.theme.drawerText
+                        font.family: drawer.theme.fontUi
+                        font.pixelSize: drawer.ts - 1
+                        font.bold: drawer.chromaticOn
+                    }
+                    MouseArea {
+                        id: chromArea
+                        anchors.fill: parent
+                        enabled: drawer.isFull
+                        hoverEnabled: drawer.isFull
+                        cursorShape: drawer.isFull ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: drawer.sendPatch([["autotune.key", "X"], ["autotune.on", "on"]])
                     }
                 }
             }
         }
 
-        // Scale ------------------------------------------------------------------------------
+        // Snap mode + Scale keyboard ------------------------------------------
         Card {
             id: scaleCard
             theme: drawer.theme
-            width: cards.inner * 0.21
+            width: cards.inner * 0.22
             height: cards.height
-            title: "Лад"
+            title: drawer.t("electric.snap", "Привязка")
             ready: drawer.autotune !== null
 
             Item {
-                Row {   // segmented choice
+                Row {
                     id: seg
-                    readonly property int chosen: drawer.autotune ? drawer.scaleKeys.indexOf(drawer.autotune.scale) : -1
                     width: parent.width
                     height: 32
                     Repeater {
-                        model: ["Мажор", "Минор", "Все 12"]
+                        model: [
+                            { code: "n", label: drawer.sc3.lang === "en" ? "Nearest (n)" : "Ближ. (n)" },
+                            { code: "u", label: drawer.sc3.lang === "en" ? "Up (u)" : "Вверх (u)" },
+                            { code: "l", label: drawer.sc3.lang === "en" ? "Down (l)" : "Вниз (l)" }
+                        ]
                         delegate: Rectangle {
-                            required property string modelData
-                            required property int index
-                            readonly property bool on: index === seg.chosen
+                            required property var modelData
+                            readonly property bool on: modelData.code === drawer.activeSnap
                             width: seg.width / 3
                             height: seg.height
-                            color: on ? Qt.alpha(drawer.theme.accent, 0.14) : drawer.theme.graphBg
+                            color: on ? Qt.alpha(drawer.theme.accent, 0.16)
+                                 : snapArea.containsMouse && drawer.isFull ? drawer.theme.menuHover
+                                 : drawer.theme.graphBg
                             border.width: 1
                             border.color: on ? drawer.theme.accent : drawer.theme.drawerCardEdge
                             Text {
                                 anchors.centerIn: parent
-                                text: parent.modelData
+                                text: parent.modelData.label
                                 color: parent.on ? drawer.theme.accent : drawer.theme.drawerText
                                 font.family: drawer.theme.fontUi
-                                font.pixelSize: drawer.ts - 0.5
+                                font.pixelSize: drawer.ts - 1.5
                                 font.bold: parent.on
+                            }
+                            MouseArea {
+                                id: snapArea
+                                anchors.fill: parent
+                                enabled: drawer.isFull
+                                hoverEnabled: drawer.isFull
+                                cursorShape: drawer.isFull ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: drawer.sendPatch([["autotune.snap", parent.modelData.code]])
                             }
                         }
                     }
                 }
 
-                // One octave from C: notes the voice will be pulled to.
                 Item {
                     id: kb
                     y: 48
@@ -198,7 +284,7 @@ Drawer {
                     height: 92
                     readonly property real ww: width / 7
                     readonly property var whites: [0, 2, 4, 5, 7, 9, 11]
-                    readonly property var blacks: [[1, 1], [3, 2], [6, 4], [8, 5], [10, 6]]   // semitone, after white n
+                    readonly property var blacks: [[1, 1], [3, 2], [6, 4], [8, 5], [10, 6]]
                     Repeater {
                         model: kb.whites
                         delegate: Rectangle {
@@ -239,99 +325,92 @@ Drawer {
                     }
                 }
                 Label {
-                    y: 150
+                    y: 152
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: drawer.scaleLine()
                     font.pixelSize: drawer.ts - 2
-                    lineHeight: 1.1
+                    lineHeight: 1.15
                 }
             }
         }
 
-        // Speed -------------------------------------------------------------------------------
+        // Accuracy (0..10) ---------------------------------------------------
         Card {
             id: speedCard
             theme: drawer.theme
             width: cards.inner * 0.2
             height: cards.height
-            title: "Скорость коррекции"
-            ready: drawer.autotune !== null && !!drawer.autotune.speed
+            title: drawer.t("electric.accuracy", "Точность")
+            ready: drawer.autotune !== null
 
             Item {
                 Text {
-                    text: drawer.autotune.speed.value
+                    text: drawer.autotune && drawer.autotune.accuracy !== undefined
+                          ? (drawer.activeAccuracy + " / 10")
+                          : (drawer.autotune && drawer.autotune.speed ? drawer.autotune.speed.value : "—")
                     color: drawer.theme.drawerText
-                    font.family: drawer.theme.fontUi
-                    font.pixelSize: drawer.ts + 13
+                    font.family: drawer.theme.fontValue
+                    font.pixelSize: drawer.ts + 12
                     font.bold: true
                 }
                 Label {
                     y: 38
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: "Чем быстрее, тем заметнее «роботизированный» эффект."
+                    text: drawer.sc3.lang === "en"
+                          ? "Higher accuracy pulls harder toward target notes."
+                          : "Чем выше точность, тем жёстче привязка к нотам."
                     font.pixelSize: drawer.ts - 2
-                    lineHeight: 1.1
+                    lineHeight: 1.15
                 }
-                Item {   // slider: robot .. natural
-                    y: 92
+                ParamRow {
+                    y: 96
+                    theme: drawer.theme
                     width: parent.width
-                    height: 34
-                    readonly property real f: drawer.autotune.speed.fraction || 0
-                    Rectangle {
-                        id: track
-                        y: 6
-                        width: parent.width
-                        height: 6
-                        radius: 3
-                        color: drawer.theme.barTrack
-                    }
-                    Rectangle {
-                        y: track.y
-                        width: track.width * parent.f
-                        height: track.height
-                        radius: 3
-                        color: drawer.theme.accent
-                    }
-                    Rectangle {
-                        x: track.width * parent.f - 7
-                        y: 2
-                        width: 14
-                        height: 14
-                        radius: 7
-                        color: drawer.theme.accentLight
-                        border.width: 1
-                        border.color: drawer.theme.accent
-                    }
-                    Label { y: 20; text: "робот"; font.pixelSize: 11 }
-                    Label { y: 20; anchors.right: parent.right; text: "естественно"; font.pixelSize: 11 }
+                    label: drawer.t("electric.accuracy", "Точность")
+                    value: String(drawer.activeAccuracy)
+                    interactive: drawer.isFull
+                    minVal: 0; maxVal: 10; step: 1
+                    rawValue: drawer.activeAccuracy
+                    fraction: drawer.activeAccuracy / 10
+                    onValueCommitted: v => drawer.sendPatch([["autotune.accuracy", Math.round(v)]])
                 }
-                Column {
-                    y: 136
+                Label {
+                    visible: !drawer.isFull
+                    y: 150
                     width: parent.width
-                    spacing: 3
-                    Repeater {
-                        model: drawer.autotune.rows || []
-                        delegate: ParamRow {
-                            required property var modelData
-                            theme: drawer.theme
-                            width: parent.width
-                            row: modelData
-                        }
-                    }
+                    wrapMode: Text.WordWrap
+                    text: drawer.sc3.writeTier !== "dsp_full"
+                          ? drawer.t("tier.blocked", "Требуется уровень «{tier}»").replace("{tier}", "dsp_full")
+                          : ""
+                    color: drawer.theme.accent
+                    font.pixelSize: drawer.ts - 2
+                }
+                Text {
+                    y: parent.height - implicitHeight
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: drawer.sc3.lang === "en"
+                          ? "AutoTune uses ~93% DSP CPU and disables Pitch/VC."
+                          : "Автотюн занимает ~93 % CPU DSP и отключает Pitch/VC."
+                    color: drawer.theme.accent
+                    opacity: 0.85
+                    font.family: drawer.theme.fontUi
+                    font.pixelSize: drawer.ts - 2.2
+                    lineHeight: 1.15
                 }
             }
         }
 
-        // What it does --------------------------------------------------------------------------
+        // Response graph ------------------------------------------------------
         Card {
             id: curveCard
             theme: drawer.theme
-            width: cards.inner * 0.37
+            width: cards.inner * 0.34
             height: cards.height
-            title: "Как это звучит"
-            ready: drawer.autotune !== null && drawer.keyIndex >= 0
+            title: drawer.sc3.lang === "en" ? "Response preview" : "Как это звучит"
+            ready: drawer.autotune !== null && (drawer.keyIndex >= 0 || drawer.chromaticOn)
             pendingText: drawer.keyPending
 
             Item {
@@ -343,28 +422,25 @@ Drawer {
                     height: parent.height - 2
                     readonly property real pw: width - padL
                     readonly property real ph: height - padB
-                    readonly property int lo: -1      // semitones relative to C4, plot range
+                    readonly property int lo: -1
                     readonly property int hi: 9
                     function px(t) { return padL + pw * t / 2.0; }
                     function py(s) { return ph * (1 - (s - lo) / (hi - lo)); }
 
-                    // An example sung phrase (semitones over C, 2 s) - an illustration, not
-                    // SC3 data - and the same phrase pulled to the notes of the key and scale.
                     readonly property var sung: {
-                        const seg = [[0.0, 0.3], [0.45, 4.25], [0.95, 6.7], [1.45, 4.2]];   // start s, sung note
+                        const seg = [[0.0, 0.3], [0.45, 4.25], [0.95, 6.7], [1.45, 4.2]];
                         const pts = [];
                         for (let i = 0; i <= 200; ++i) {
                             const t = i / 100;
                             let k = 0;
                             while (k < seg.length - 1 && t >= seg[k + 1][0]) ++k;
                             const prev = k > 0 ? seg[k - 1][1] : seg[0][1];
-                            const u = Math.min(1, (t - seg[k][0]) / 0.12);          // 120 ms glide
+                            const u = Math.min(1, (t - seg[k][0]) / 0.12);
                             const vib = 0.2 * Math.sin(t * 2 * Math.PI * 5.5) + 0.06 * Math.sin(t * 13.1);
                             pts.push({ t: t, s: prev + (seg[k][1] - prev) * u + vib });
                         }
                         return pts;
                     }
-                    // Notes of the key and scale inside the plot: [semitone over C, name]
                     readonly property var lanes: {
                         const out = [];
                         for (let s = lo + 1; s <= hi; ++s)
@@ -373,14 +449,25 @@ Drawer {
                         return out;
                     }
                     function snap(s) {
-                        let best = lanes.length ? lanes[0][0] : s;
+                        if (!lanes.length) return s;
+                        if (drawer.activeSnap === "u") {
+                            for (const n of lanes) if (n[0] >= s) return n[0];
+                            return lanes[lanes.length - 1][0];
+                        }
+                        if (drawer.activeSnap === "l") {
+                            let best = lanes[0][0];
+                            for (const n of lanes) if (n[0] <= s) best = n[0];
+                            return best;
+                        }
+                        let best = lanes[0][0];
                         for (const n of lanes) if (Math.abs(n[0] - s) < Math.abs(best - s)) best = n[0];
                         return best;
                     }
-                    // Pull per 10 ms step: the speed is the time to cover ~80 % of the way to
-                    // the note (0.45^2 of it is left after two steps at 20 ms).
-                    readonly property real pull: drawer.autotune.speedMs > 0
-                                                 ? 1 - Math.pow(0.45, 20 / drawer.autotune.speedMs) : 1
+                    // Accuracy 0..10 (or mock speedMs) maps to pull coefficient
+                    readonly property real speedMs: drawer.autotune && drawer.autotune.speedMs !== undefined
+                        ? drawer.autotune.speedMs
+                        : Math.max(5, (10 - drawer.activeAccuracy) * 20)
+                    readonly property real pull: speedMs > 0 ? 1 - Math.pow(0.45, 20 / speedMs) : 1
                     readonly property var sungPath: sung.map(p => Qt.point(px(p.t), py(p.s)))
                     readonly property var fixedPath: {
                         const pts = [];
@@ -401,7 +488,7 @@ Drawer {
                         border.width: 1
                         border.color: drawer.theme.graphGrid
                     }
-                    Repeater {   // note lanes
+                    Repeater {
                         model: plot.lanes
                         delegate: Item {
                             required property var modelData
@@ -418,7 +505,7 @@ Drawer {
                                 text: parent.modelData[1]
                                 color: drawer.theme.drawerFaint
                                 font.family: drawer.theme.fontPrint
-                                font.pixelSize: 11
+                                font.pixelSize: 10
                             }
                         }
                     }
@@ -448,18 +535,18 @@ Drawer {
                         Row {
                             spacing: 5
                             Rectangle { width: 14; height: 2; y: 6; color: drawer.theme.drawerDim }
-                            Label { text: "как спето"; font.pixelSize: 11 }
+                            Label { text: drawer.sc3.lang === "en" ? "sung" : "как спето"; font.pixelSize: 11 }
                         }
                         Row {
                             spacing: 5
                             Rectangle { width: 14; height: 2; y: 6; color: drawer.theme.graphCurve }
-                            Label { text: "после автотюна"; font.pixelSize: 11 }
+                            Label { text: drawer.sc3.lang === "en" ? "corrected" : "после автотюна"; font.pixelSize: 11 }
                         }
                     }
                     Label {
                         anchors.right: parent.right
                         y: plot.ph + 2
-                        text: "2 с"
+                        text: drawer.sc3.lang === "en" ? "2 s" : "2 с"
                         font.pixelSize: 11
                     }
                 }

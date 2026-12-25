@@ -13,6 +13,14 @@ Item {
     implicitWidth: 460
     implicitHeight: box.height
 
+    // Swallow clicks, hover, and wheel so nothing bleeds through to the dimmed panel behind the notice.
+    MouseArea {
+        anchors.fill: box
+        hoverEnabled: true
+        acceptedButtons: Qt.AllButtons
+        onWheel: wheel => wheel.accepted = true
+    }
+
     Shadow {
         anchors.fill: box
         theme: notice.theme

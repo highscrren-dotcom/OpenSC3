@@ -55,10 +55,20 @@ class FakeTransport:
         self.last = bytes(r)
 
     def _write(self, ctrl, frame):
-        idx, (value,) = frame[4], struct.unpack("<h", frame[5:7])  # один параметр: индекс = место в ответе чтения
+        ln, idx = frame[3], frame[4]
+        count = (ln - 1) // 2
+        vals = struct.unpack(f"<{count}h", frame[5: 5 + 2 * count])
+        value = vals[0] if count == 1 else vals
         self.writes.append((ctrl, idx, value))
         if ctrl not in self.stuck:
-            self.nodes.setdefault(ctrl, [1, 0, 4096])[idx] = value
+            if count == 1:
+                self.nodes.setdefault(ctrl, [1, 0, 4096])[idx] = vals[0]
+            else:
+                from opensc3 import write as W
+                off, need = W.DRC_GROUPS[idx]
+                assert need == count
+                buf = self.nodes.setdefault(ctrl, [0] * 19)
+                buf[off: off + count] = list(vals)
         if ctrl not in self.no_ack:
             self.last = bytes([ctrl]) + bytes(255)
 

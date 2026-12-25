@@ -254,6 +254,32 @@ class MuteGuess(unittest.TestCase):
         mic = self.feed(plan, ADC, adc(0), 3.7)                  # каналы независимы
         self.assertIsNone(mic.muted)
 
+    def test_scheduled_non_cycle_slot_tolerates_delay(self):
+        plan = poll.Plan(full_set_first=False)
+        self.feed(plan, ADC, adc(20 * 132), 0.0)
+        plan.refresh()
+        self.assertEqual(plan.next(), R.QUERY)                   # +0,5 с допуска от внеочередного слота
+        ch = self.feed(plan, ADC, adc(0), 1.5)
+        self.assertEqual((ch.fader, ch.muted, ch.muted_guess), (20 / 31, True, True))
+        # Повторная задержка без нового слота уже не действует (extra сбрасывается на каждом feed).
+        plan = poll.Plan(full_set_first=False)
+        self.feed(plan, ADC, adc(20 * 132), 0.0)
+        plan.reread(R.DSP_NODES, preset=True)
+        for _ in R.DSP_NODES:
+            plan.next()                                          # +1,5 с допуска от перечитывания пресета
+        ch = self.feed(plan, ADC, adc(0), 2.5)
+        self.assertEqual((ch.fader, ch.muted, ch.muted_guess), (20 / 31, True, True))
+        # Короткая плановая запись тоже учитывается.
+        plan = poll.Plan(full_set_first=False)
+        self.feed(plan, ADC, adc(20 * 132), 0.0)
+        plan.delay_mute(1.0)
+        ch = self.feed(plan, ADC, adc(0), 2.0)
+        self.assertEqual((ch.fader, ch.muted, ch.muted_guess), (20 / 31, True, True))
+
+    def test_meta_fields_not_merged_into_sc3_state(self):
+        st = poll.merge(Sc3State(), {"voice": "male", "poll_start": True, "written_sid": "s1", "undo_sid": "s0"})
+        self.assertEqual(st.voice, "male")
+
 
 if __name__ == "__main__":
     unittest.main()

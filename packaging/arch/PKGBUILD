@@ -8,13 +8,13 @@ pkgrel=1
 pkgdesc='Open Linux control panel for the fifine AmpliGame SC3 USB mixer (unofficial)'
 arch=(any)
 url='https://github.com/highscrren-dotcom/OpenSC3'
-license=(MIT)
-depends=(python pyside6 qt6-declarative libusb pipewire wireplumber)
+license=('MIT' 'OFL-1.1')
+depends=(python pyside6 qt6-declarative qt6-svg hicolor-icon-theme libusb pipewire pipewire-audio wireplumber)
 makedepends=(python-build python-installer python-setuptools python-wheel git)
+checkdepends=(python-websockets python-pyudev)
 optdepends=('python-evdev: SC3 buttons (sc3 listen)'
             'python-pyudev: SC3 hotplug events'
-            'python-websockets: OBS on-air status'
-            'kirigami: settings pages (planned)')
+            'python-websockets: OBS on-air status (required when OBS runs)')
 provides=(opensc3)
 conflicts=(opensc3)
 source=("git+https://github.com/highscrren-dotcom/OpenSC3.git")
@@ -31,6 +31,7 @@ pkgver() {
 
 build() {
   cd "$_repo"
+  rm -rf dist
   python -m build --wheel --no-isolation
 }
 
@@ -60,4 +61,5 @@ package() {
   done
 
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 opensc3/app/fonts/Arimo-LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/Arimo-LICENSE.txt"
 }

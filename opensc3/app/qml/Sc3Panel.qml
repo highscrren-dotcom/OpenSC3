@@ -546,6 +546,11 @@ Item {
 
     // ---------------------------------------------------------------- pointer
     // Click on a section opens its drawer (brief #4).
+    readonly property var sectionNames: ({
+        "mic": "Открыть ящик MIC",
+        "electric": "Открыть ящик ELECTRIC",
+        "voice": "Открыть ящик CHANGE VOICE"
+    })
     Repeater {
         model: ["mic", "electric", "voice"]
         delegate: MouseArea {
@@ -556,6 +561,8 @@ Item {
             width: panel.fx(r[2])
             height: panel.fy(r[3])
             cursorShape: Qt.PointingHandCursor
+            Accessible.role: Accessible.Button
+            Accessible.name: panel.sectionNames[modelData] || modelData
             onClicked: panel.sectionClicked(modelData)
         }
     }
@@ -620,8 +627,12 @@ Item {
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: "Заглушить микрофон (PipeWire)"
         onClicked: panel.micMuteClicked()
         Keys.onSpacePressed: panel.micMuteClicked()
+        Keys.onReturnPressed: panel.micMuteClicked()
+        Keys.onEnterPressed: panel.micMuteClicked()
         onContainsMouseChanged: panel.hover(containsMouse, panel.sc3.frozen ? "mute-onair" : "mute-pw")
     }
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -45,11 +46,33 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def install_sigint_handler(app, QTimer):
+    """Безопасный обработчик SIGINT: флаг ставится в signal handler, app.quit() зовётся из цикла событий Qt."""
+    pending = {"quit": False}
+    prev = signal.getsignal(signal.SIGINT)
+
+    def _on_sigint(_signum, _frame) -> None:
+        pending["quit"] = True
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    timer = QTimer(app)
+    timer.setInterval(200)
+
+    def _check() -> None:
+        if pending["quit"]:
+            timer.stop()
+            app.quit()
+
+    timer.timeout.connect(_check)
+    timer.start()
+    return timer, prev
+
+
 def claim_single_instance(on_activate):
     """True — мы первые (имя занято, `activate` вызовет on_activate); False — уже запущено, окно там показано;
-    None — сессионной шины нет, живём без проверки."""
+    None — сессионной шины нет (или ошибка вызова первого экземпляра), живём без проверки."""
     from PySide6.QtCore import ClassInfo, QObject, Slot
-    from PySide6.QtDBus import QDBusConnection, QDBusConnectionInterface, QDBusInterface
+    from PySide6.QtDBus import QDBusConnection, QDBusConnectionInterface, QDBusInterface, QDBusMessage
 
     bus = QDBusConnection.sessionBus()
     if not bus.isConnected():
@@ -62,22 +85,32 @@ def claim_single_instance(on_activate):
         def activate(self) -> None:
             on_activate()
 
+    # Регистрируем объект ДО имени службы: иначе второй экземпляр может позвать activate() до появления объекта.
+    activator = Activator()
+    if not bus.registerObject(DBUS_PATH, activator, QDBusConnection.RegisterOption.ExportAllSlots):
+        log.warning("D-Bus: не удалось зарегистрировать %s", DBUS_PATH)
+        return None
+
     reply = bus.interface().registerService(
         DBUS_SERVICE,
         QDBusConnectionInterface.ServiceQueueOptions.DontQueueService,
         QDBusConnectionInterface.ServiceReplacementOptions.DontAllowReplacement,
     )
     if not reply.isValid():
+        bus.unregisterObject(DBUS_PATH)
         log.warning("D-Bus: %s — второй экземпляр не узнает о первом", reply.error().message())
         return None
     registered = QDBusConnectionInterface.RegisterServiceReply.ServiceRegistered
     if int(reply.value()) == registered.value:  # PySide6 отдаёт здесь int, а не enum
-        claim_single_instance.activator = Activator()  # жить, пока живёт процесс
-        bus.registerObject(DBUS_PATH, claim_single_instance.activator, QDBusConnection.RegisterOption.ExportAllSlots)
+        claim_single_instance.activator = activator  # жить, пока живёт процесс
         return True
+    bus.unregisterObject(DBUS_PATH)
     first = QDBusInterface(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, bus)
     first.setTimeout(3000)
-    first.call("activate")
+    call_reply = first.call("activate")
+    if call_reply.type() == QDBusMessage.MessageType.ErrorMessage:
+        log.warning("D-Bus activate: %s", call_reply.errorMessage())
+        return None
     return False
 
 
@@ -150,7 +183,13 @@ def main(argv: list[str] | None = None) -> int:
     backend.start()
     if args.screenshot and args.shot_profile and args.fake:   # только на подделке: снимок прогресса записи
         QTimer.singleShot(SHOT_APPLY_MS, lambda: backend.profileAction(args.shot_profile))
-    rc = screenshot(app, window, args, QTimer) if args.screenshot else app.exec()
+    sigint_timer, prev_sigint = install_sigint_handler(app, QTimer) if not args.screenshot else (None, None)
+    try:
+        rc = screenshot(app, window, args, QTimer) if args.screenshot else app.exec()
+    finally:
+        if sigint_timer is not None:
+            sigint_timer.stop()
+            signal.signal(signal.SIGINT, prev_sigint)
     window = None
     del engine  # сначала QML, потом бэкенд: иначе привязки на выходе увидят sc3 = null
     return rc
@@ -160,6 +199,8 @@ def prepare_screenshot(window, args) -> None:
     """Окно на платформе offscreen (никуда не выводится). Размер — до show(): у offscreen-окна с OpenGL
     поверхность после показа не растёт (кадр обрезается)."""
     window.setProperty("animations", False)
+    if getattr(args, "software", False):
+        window.setProperty("software", True)
     if args.section:
         window.setProperty("section", args.section)
     if args.tip:

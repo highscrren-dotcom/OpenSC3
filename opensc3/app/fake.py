@@ -19,6 +19,8 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from opensc3 import config as C
+from opensc3 import profiles as PR
 from opensc3 import protocol as P
 from opensc3 import reader as R
 from opensc3 import write as W
@@ -120,7 +122,7 @@ class FakeMeter:
     def peaks(self) -> tuple[float | None, float | None]:
         if not self.running:
             return None, None
-        t = time.monotonic()
+        t = self.core.clock()
         syllable = max(0.0, math.sin(t * 5.3)) * (0.6 + 0.4 * math.sin(t * 0.7))
         to_pc = -60.0 if self.core.pw_muted else -40.0 + 34.0 * syllable
         from_pc = -22.0 + 4.0 * math.sin(t * 1.9) + 2.0 * math.sin(t * 7.1)
@@ -152,12 +154,24 @@ class FakeAcp:
         P.check_frame(frame)  # настоящий транспорт делает то же
         core = self.core
         ctrl, ln = frame[2], frame[3]
-        core.acp.append((ctrl, ln, time.monotonic(), threading.current_thread().name))
-        if ln and ctrl != P.NAMES:                       # запись одного параметра: индекс = место в ответе чтения
-            idx, (value,) = frame[4], struct.unpack("<h", frame[5:7])
-            core.writes.append((ctrl, idx, value))
-            if not core.trim_stuck:
-                core.sc3_nodes[ctrl][idx] = value
+        core.acp.append((ctrl, ln, core.clock(), threading.current_thread().name))
+        if ln and ctrl != P.NAMES:                       # запись параметра или группы DRC
+            idx = frame[4]
+            if ln == 3:
+                (value,) = struct.unpack("<h", frame[5:7])
+                core.writes.append((ctrl, idx, value))
+                if not core.trim_stuck:
+                    core.sc3_nodes[ctrl][idx] = value
+                    if ctrl == R.PITCH and idx < len(core.pitch):
+                        core.pitch[idx] = value
+                    elif ctrl == R.AUTOTUNE and idx < len(core.autotune):
+                        core.autotune[idx] = value
+            else:
+                offset, count = W.DRC_GROUPS[idx]
+                values = struct.unpack(f"<{count}h", frame[5: 5 + 2 * count])
+                core.writes.append((ctrl, idx, values))
+                if not core.trim_stuck:
+                    core.sc3_nodes[ctrl][offset: offset + count] = list(values)
             self.last = bytes([ctrl]) + bytes(P.REPORT - 1)
             return
         body = self._body(frame)
@@ -173,8 +187,12 @@ class FakeAcp:
             if frame[4] != 0:
                 return None                                                   # имена узлов окну не нужны
             return bytes([0, P.NODE_COUNT]) + struct.pack(f"<{P.NODE_COUNT}H", *TYPES)
+        if ctrl == 0x06:
+            return b"\xff" + struct.pack("<9H", 1, 0, 10, 2, 15, 0, 0, 0, 0)
         if ctrl == R.ADC1:
             return b"\xff" + struct.pack("<10H", 3, 0, vol, vol, 7, 0, 0, 0, 0, 1)
+        if ctrl == 0x08:
+            return b"\xff" + struct.pack("<14H", 0, 100, 80, 10, 2, 0, 20, 30, 5, 100, 0, 40, 0, 10)
         if ctrl == R.QUERY:
             return b"\xff" + struct.pack("<HHBHH", 100, 258, 0, 300, 320)   # загрузка 0,86
         if ctrl == R.LINE_IN:
@@ -201,7 +219,9 @@ class FakeSession(Sc3):
     def __init__(self, core: FakeCore) -> None:
         super().__init__(FakeAcp(core))
         self.core = core
+        self.DELAY = Sc3.DELAY / core.time_scale
         self.closed = False
+        self._counted = False
 
     def read(self, ctrl: int) -> bytes | None:
         core = self.core
@@ -212,7 +232,7 @@ class FakeSession(Sc3):
             body = None
         else:
             body = super().read(ctrl)
-        core.poll_reads.append((ctrl, time.monotonic(), threading.current_thread().name))
+        core.poll_reads.append((ctrl, core.clock(), threading.current_thread().name))
         if core.live_after_reads and len(core.poll_reads) >= core.live_after_reads and core.live is Live.OFF:
             core.live, core.live_since = Live.ON, time.time() - ON_AIR_FOR
         return body
@@ -220,7 +240,8 @@ class FakeSession(Sc3):
     def close(self) -> None:
         if not self.closed:
             self.closed = True
-            self.core.open_sessions -= 1
+            if self._counted:
+                self.core.open_sessions -= 1
             super().close()
 
 
@@ -241,11 +262,16 @@ class MemorySettings:
 class FakeCore:
     continuous_polling = True
 
-    def __init__(self, scenario: str = "normal", *, min_interval: float = 5.0, demo: bool = False) -> None:
+    def __init__(self, scenario: str = "normal", *, min_interval: float = 5.0, demo: bool = False,
+                 time_scale: float = 1.0) -> None:
         if scenario not in SCENARIOS:
             raise ValueError(f"нет сценария {scenario!r}; есть: {', '.join(SCENARIOS)}")
+        if not (math.isfinite(time_scale) and time_scale > 0):
+            raise ValueError(f"time_scale должен быть > 0, получено {time_scale!r}")
         self.scenario = scenario
         self.min_interval = min_interval
+        self.time_scale = float(time_scale)
+        self._clock_t0 = time.monotonic()
         self.link = {"disconnected": Link.DISCONNECTED, "no-access": Link.NO_ACCESS}.get(scenario, Link.CONNECTED)
         self.live = Live.UNKNOWN if scenario == "unknown-live" else Live.OFF
         self.live_since: float | None = None
@@ -260,13 +286,50 @@ class FakeCore:
         self.fail_reads = 0        # столько следующих чтений опроса не ответят
         # устройство: поправка MIC (узел 0xAC, Q12) — то, что пишет окно
         trim = W.q12(2.5) if scenario in WRITE_SCENARIOS else 4096
-        self.sc3_nodes: dict[int, list[int]] = {W.MIC_TRIM: [1, 0, trim], W.VOICE_EQ: list(EQ_PLAIN),
-                                                W.GATE: list(GATE_PLAIN)}
         self.pitch = [0, -40]                     # 0x85: голос выкл. (высота от Elder)
         self.autotune = [1, ord("B"), ord("u"), 0]  # 0x86: ELECTRIC, буква SDK «B» — на панели «C»
+        self.sc3_nodes: dict[int, list[int]] = {
+            W.MUSIC_GATE: [0, -5000, 2, 4, 120],
+            W.GATE: list(GATE_PLAIN),
+            W.FREQ_SHIFTER: [0, 0],
+            W.HOWLING: [0, 1],
+            W.PITCH: list(self.pitch),
+            W.AUTOTUNE: list(self.autotune),
+            W.VC: [0, 100, 100],
+            W.VC_PRO: [0, 100, 100],
+            W.ECHO: [0, 4000, 1000, 120, 1, 300],
+            W.REVERB: [0, 100, 30, 50, 40, 50, 0],
+            W.PLATE_REVERB: [0, 8000, 0, 20, 50, 40, 50, 40],
+            W.DRC_MUSIC: [0, 1000, 1, 724, 1024, -1800, -1200, -600, 2, 2, 2, 10, 20, 30, 120, 150, 200, 4096, 4096],
+            W.DRC_MON: [0, 1200, 1, 724, 1024, -2000, -1500, -800, 3, 2, 2, 10, 15, 25, 100, 140, 180, 4096, 4096],
+            W.DRC_REC: [0, 1200, 1, 724, 1024, -1800, -1200, -600, 3, 2, 2, 10, 20, 30, 120, 150, 200, 4096, 4096],
+            W.MUSIC_EQ1: [0, *eq_node((1, 1, 120, 720, 0), (1, 0, 3000, 1024, 0))[1:]],
+            W.MUSIC_EQ2: [0, *eq_node((0, 4, 80, 700, 0))[1:]],
+            W.VOICE_EQ: list(EQ_PLAIN),
+            W.MON_EQ: [0, *eq_node((1, 4, 80, 700, 0))[1:]],
+            W.REC_EQ: [0, *eq_node((1, 4, 80, 700, 0))[1:]],
+            W.MUSIC_TRIM: [1, 0, W.Q12_ONE],
+            W.MON_MIC_TRIM: [1, 0, W.Q12_ONE],
+            W.MON_ECHO_TRIM: [1, 0, W.Q12_ONE],
+            W.MON_REVERB_TRIM: [1, 0, W.Q12_ONE],
+            W.MON_MASTER_TRIM: [1, 0, W.Q12_ONE],
+            W.MIC_TRIM: [1, 0, trim],
+            W.FX_TRIM: [1, 0, W.Q12_ONE],
+            W.LINE_TRIM: [1, 0, W.Q12_ONE],
+            W.PAD_TRIM: [1, 0, W.Q12_ONE],
+            W.USB_MASTER_TRIM: [1, 0, W.Q12_ONE],
+        }
         self.trim_stuck = False    # запись подтверждается, а значение не меняется — чтение назад не сойдётся
         self.journal: Path | None = None   # журнал записи окна; None — только в памяти (не writes.jsonl владельца)
         self._settings = MemorySettings({WRITE_KEY: scenario in WRITE_SCENARIOS})
+        # Изолированные хранилища в памяти: --fake и тесты не трогают ~/.config/opensc3/ и ~/.local/share/opensc3/.
+        init_tier = "dsp_safe" if scenario in WRITE_SCENARIOS else "off"
+        self.config_override: C.Config = C.Config(safety=C.SafetyConfig(write_tier=init_tier))
+        self.profile_store: dict[str, PR.Profile] = {}
+        self.voice_store: dict[str, PR.Profile] = {}
+        self.profile_errors_override: dict[str, str] = {}
+        self.baseline_override: dict | None = None
+        self.companion_nodes: set[str] = set()
         # для тестов
         self.reads = 0
         self.read_threads: list[str] = []
@@ -280,18 +343,29 @@ class FakeCore:
         self.open_sessions = 0
         self.sessions_opened = 0
 
+    def clock(self) -> float:
+        """Виртуальные монотонные часы (при time_scale=1.0 — обычный time.monotonic)."""
+        if self.time_scale == 1.0:
+            return time.monotonic()
+        return self._clock_t0 + (time.monotonic() - self._clock_t0) * self.time_scale
+
+    def sleep(self, seconds: float) -> None:
+        """Пауза в виртуальном времени (при time_scale=1.0 — обычный time.sleep)."""
+        if seconds > 0:
+            time.sleep(seconds / self.time_scale)
+
     def mic_vol(self) -> int:
         """Громкость ADC1 (ползунок Mic): 0,8 от верха; в показе — медленно ходит по ступеням."""
         if not self.demo:
             return round(0.8 * R.STEP * R.STEPS)
-        step = round(R.STEPS * (0.62 + 0.25 * math.sin(time.monotonic() / 2.5)))
+        step = round(R.STEPS * (0.62 + 0.25 * math.sin(self.clock() / 2.5)))
         return step * R.STEP
 
     # --- SC3 ------------------------------------------------------------------------------------------
 
     def guard(self):
         from opensc3.guard import AcpGuard
-        return AcpGuard(min_interval=self.min_interval)  # без stamp: тест и показ не трогают отметку CLI
+        return AcpGuard(min_interval=self.min_interval, clock=self.clock)  # без stamp: тест и показ не трогают CLI
 
     def probe(self) -> tuple[Link, str | None]:
         self.probes += 1
@@ -305,7 +379,8 @@ class FakeCore:
     def press_voice(self, voice: str) -> None:
         """Тесты: кнопка CHANGE VOICE — пресет переписывает узлы (docs/GOTCHAS.md), поправка — к 0 дБ."""
         self.pitch = [1, R.VOICE_PITCH[voice]]
-        self.sc3_nodes.update({W.MIC_TRIM: [1, 0, 4096], W.VOICE_EQ: list(EQ_VOICE), W.GATE: list(GATE_VOICE)})
+        self.sc3_nodes.update({R.PITCH: list(self.pitch), W.MIC_TRIM: [1, 0, 4096],
+                               W.VOICE_EQ: list(EQ_VOICE), W.GATE: list(GATE_VOICE)})
 
     def plug(self, link: Link) -> None:
         """Тесты: SC3 подключили/отключили — событие hotplug."""
@@ -344,11 +419,17 @@ class FakeCore:
             raise OpenFailed("сборка прошивки не V22 — SC3 не читаем" if self.scenario == "foreign"
                              else "verify: SC3 не ответил", Link.FOREIGN if self.scenario == "foreign" else Link.ERROR)
         session = FakeSession(self)
-        bad = R.verify_link(session)          # как RealCore.open_sc3: дескриптор и 0x00 (V22)
+        try:
+            bad = R.verify_link(session)          # как RealCore.open_sc3: дескриптор и 0x00 (V22)
+        except BaseException:
+            session.close()
+            raise
         if bad is not None:
+            session.close()
             raise OpenFailed("verify: SC3 не ответил", bad)
         if self.live_after_read:
             self.live, self.live_since = Live.ON, time.time() - ON_AIR_FOR
+        session._counted = True
         self.open_sessions += 1
         self.sessions_opened += 1
         return session
@@ -373,6 +454,9 @@ class FakeCore:
 
     def meter(self, nodes: FakeNodes) -> FakeMeter:
         return FakeMeter(self)
+
+    def find_node_by_name(self, name: str) -> bool:
+        return name in self.companion_nodes
 
     # --- окно -----------------------------------------------------------------------------------------
 

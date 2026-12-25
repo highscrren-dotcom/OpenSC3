@@ -74,7 +74,8 @@ class Live_(unittest.TestCase):
             cfg = Path(d) / "config.json"
             cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port, "auth_required": True,
                                        "server_password": password}))
-            with mock.patch.object(obs, "CONFIG", cfg), mock.patch.object(obs, "obs_running", return_value=True):
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
                 res = obs.live_status(timeout=timeout)
         self.assertLessEqual(set(srv.asked), set(obs.REQUESTS))
         self.assertTrue(all(s == 0 for s in srv.subscriptions), "событий не заказываем")
@@ -108,8 +109,37 @@ class Live_(unittest.TestCase):
         self.assertEqual(live, Live.UNKNOWN)
 
     def test_no_auth(self):
-        (live, _), _ = self.run_obs(auth=False, password="")
+        srv = FakeObs(auth=False)
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port, "auth_required": False}))
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
+                live, _ = obs.live_status(timeout=1.0)
         self.assertEqual(live, Live.OFF)
+
+    def test_auth_required_without_challenge_unknown(self):
+        (live, _), _ = self.run_obs(auth=False, password="")
+        self.assertEqual(live, Live.UNKNOWN)
+
+    def test_obs_session_reuses_socket_and_gets_fresh_status(self):
+        srv = FakeObs(stream={"outputActive": False, "outputDuration": 0})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port,
+                                       "auth_required": True, "server_password": PASSWORD}))
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
+                with obs.ObsSession(timeout=1.0) as sess:
+                    self.assertEqual(sess.status(), (Live.OFF, None))
+                    ws1 = sess._ws
+                    srv.stream = {"outputActive": True, "outputDuration": 1000}
+                    self.assertEqual(sess.status()[0], Live.ON)
+                    self.assertIs(sess._ws, ws1)
+                self.assertIsNone(sess._ws)
+        self.assertEqual(len(srv.asked), 4)
 
 
 class Process(unittest.TestCase):
@@ -122,9 +152,10 @@ class Process(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "config.json"
             cfg.write_text(json.dumps({"server_enabled": False, "server_port": 1}))
-            with mock.patch.object(obs, "CONFIG", cfg), mock.patch.object(obs, "obs_running", return_value=True):
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
                 self.assertEqual(obs.live_status(), (Live.UNKNOWN, None))
-            with mock.patch.object(obs, "CONFIG", Path(d) / "нет.json"), \
+            with mock.patch.object(obs, "config_paths", return_value=[Path(d) / "нет.json"]), \
                     mock.patch.object(obs, "obs_running", return_value=True):
                 self.assertEqual(obs.live_status(), (Live.UNKNOWN, None))
 
@@ -132,8 +163,26 @@ class Process(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "config.json"
             cfg.write_text(json.dumps({"server_enabled": True, "server_port": 9, "server_password": "x"}))
-            with mock.patch.object(obs, "CONFIG", cfg), mock.patch.object(obs, "obs_running", return_value=True):
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
                 self.assertEqual(obs.live_status(timeout=0.5), (Live.UNKNOWN, None))
+
+    def test_config_paths_and_validation(self):
+        with mock.patch.dict(obs.os.environ, {"XDG_CONFIG_HOME": "/tmp/custom-xdg"}):
+            paths = obs.config_paths()
+        self.assertEqual(paths[0], Path("/tmp/custom-xdg/obs-studio/plugin_config/obs-websocket/config.json"))
+        self.assertIn(Path.home() / ".var/app/com.obsproject.Studio/config/obs-studio/plugin_config/obs-websocket/config.json", paths)
+        self.assertEqual(len(paths), len(set(paths)))
+        with mock.patch.dict(obs.os.environ, {"XDG_CONFIG_HOME": "relative/path"}):
+            self.assertNotIn(Path("relative/path/obs-studio/plugin_config/obs-websocket/config.json"),
+                             obs.config_paths())
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            for bad in ("[]", '{"server_port": 0}', '{"server_port": 70000}', "x" * (obs.MAX_CONFIG_BYTES + 1)):
+                cfg.write_text(bad)
+                with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                        mock.patch.object(obs, "obs_running", return_value=True):
+                    self.assertEqual(obs.live_status(), (Live.UNKNOWN, None))
 
     def test_obs_running_by_comm(self):
         with tempfile.TemporaryDirectory() as d:
@@ -152,6 +201,17 @@ class Process(unittest.TestCase):
         both = {"GetStreamStatus": {"outputActive": True, "outputDuration": 2000},
                 "GetRecordStatus": {"outputActive": True, "outputDuration": 7000}}
         self.assertEqual(obs.interpret(both, 50.0), (Live.ON, 43.0))  # с начала самого раннего
+        reconn = {"GetStreamStatus": {"outputActive": False, "outputReconnecting": True, "outputDuration": 5000},
+                  "GetRecordStatus": off}
+        self.assertEqual(obs.interpret(reconn, 50.0), (Live.ON, 45.0))
+        paused = {"GetStreamStatus": off, "GetRecordStatus": {"outputActive": False, "outputPaused": True}}
+        self.assertEqual(obs.interpret(paused, 50.0), (Live.ON, None))
+        for dur in (float("nan"), float("inf"), True, -100):
+            bad_dur = {"GetStreamStatus": {"outputActive": True, "outputDuration": dur}, "GetRecordStatus": off}
+            self.assertEqual(obs.interpret(bad_dur, 50.0), (Live.ON, None))
+        for bad in ({}, {"GetStreamStatus": off}, {"GetStreamStatus": off, "GetRecordStatus": {"outputActive": 1}}):
+            with self.assertRaises(obs.ObsError):
+                obs.interpret(bad, 50.0)
 
 
 if __name__ == "__main__":

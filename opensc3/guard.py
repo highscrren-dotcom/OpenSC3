@@ -13,7 +13,10 @@
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,8 +29,10 @@ POLL_INTERVAL = 0.5         # лёгкий опрос: не больше одн�
 
 def default_stamp() -> Path:
     """Файл отметки в каталоге сеанса ($XDG_RUNTIME_DIR), общий для CLI и окна."""
-    base = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/opensc3-{os.getuid()}"
-    return Path(base) / "opensc3" / "acp-last"
+    env = os.environ.get("XDG_RUNTIME_DIR")
+    if env and os.path.isabs(env):
+        return Path(env) / "opensc3" / "acp-last"
+    return Path.home() / ".local" / "state" / "opensc3" / "acp-last"
 
 
 def _seconds(x: float) -> str:
@@ -45,12 +50,30 @@ class AcpGuard:
         self._last: float | None = None
         self._last_poll: float | None = None
 
+    @contextlib.contextmanager
+    def _lock(self):
+        parent = self.stamp.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_path = parent / f"{self.stamp.name}.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def _last_mark(self) -> float | None:
         last = self._last
-        if self.stamp is not None:
+        if self.stamp is not None and self.stamp.exists():
             try:
-                t = float(self.stamp.read_text().strip())
-            except (OSError, ValueError):
+                with self._lock():
+                    t = float(self.stamp.read_text().strip())
+            except OSError:
+                try:
+                    t = float(self.stamp.read_text().strip())
+                except (OSError, ValueError):
+                    t = None
+            except ValueError:
                 t = None
             if t is not None and t <= self.clock() and (last is None or t > last):
                 last = t  # отметка из будущего (другая загрузка, порча) — не в счёт
@@ -80,12 +103,25 @@ class AcpGuard:
     def mark(self) -> None:
         """Сразу после набора чтений — удачного или нет: устройство всё равно опрашивали."""
         self._last = self.clock()
-        if self.stamp is not None:
-            try:
-                self.stamp.parent.mkdir(parents=True, exist_ok=True)
-                self.stamp.write_text(f"{self._last:.3f}\n")
-            except OSError:
-                pass  # без файла остаётся отметка в памяти
+        if self.stamp is None:
+            return
+        tmp_path: Path | None = None
+        try:
+            with self._lock():
+                fd, tmp_name = tempfile.mkstemp(prefix=".acp-last-", dir=self.stamp.parent)
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(f"{self._last:.3f}\n")
+                    fh.flush()
+                os.replace(tmp_path, self.stamp)
+                tmp_path = None
+        except OSError:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            # без файла остаётся отметка в памяти
 
     def check_poll(self, live: Live) -> str:
         """«» — одно чтение лёгкого опроса разрешено; иначе причина отказа (эфир важнее интервала)."""

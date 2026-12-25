@@ -10,6 +10,7 @@
 | `decode-dump.py дамп.json` | расшифровка EQ/DRC/эффектов из дампа `sc3 dump` | — |
 | `fw-analyze.py <dank0i-sc3> <.MVA> <дамп.json> <папка>` | расшифровка кода V22, сверка имён узлов с устройством, поиск USB-дескрипторов, список ресурсов | клон [dank0i/sc3](https://github.com/dank0i/sc3) (код прочитан 07.10, сеть не трогает) |
 | `fw-presets.py plain.bin дамп.json` | поиск вшитых пресетов (цепочек ACP-кадров) в расшифрованном коде | вывод `fw-analyze.py` |
+| `fw-inspect.py <.MVA> \| --disasm plain.bin` | read-only проверка заголовка `MV`, `CRC16/XMODEM`, SHA-256 V22, границ TLV/`flash_base` (без вывода проприетарных имён) и обёртка над `nds32le-elf-objdump` | для `--disasm`: `nds32le-elf-binutils` |
 
 Запись входа для `gate-stats.py`:
 

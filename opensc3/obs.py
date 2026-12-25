@@ -9,14 +9,20 @@ obs-websocket v5 на 127.0.0.1; порт и пароль — из настро�
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
+import math
+import os
 import time
 from pathlib import Path
+from typing import Self
 
 from .model import Live
 
-CONFIG = Path.home() / ".config/obs-studio/plugin_config/obs-websocket/config.json"
+_CONFIG_REL = Path("obs-studio/plugin_config/obs-websocket/config.json")
+CONFIG = Path.home() / ".config" / _CONFIG_REL
+MAX_CONFIG_BYTES = 65536
 HOST = "127.0.0.1"
 REQUESTS = ("GetStreamStatus", "GetRecordStatus")  # больше ничего OBS не шлём
 PROC = Path("/proc")
@@ -24,6 +30,53 @@ PROC = Path("/proc")
 
 class ObsError(Exception):
     pass
+
+
+def config_paths() -> list[Path]:
+    """Пути к config.json obs-websocket (XDG, ~/.config, Flatpak), без дубликатов."""
+    raw: list[Path] = []
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and os.path.isabs(xdg):
+        raw.append(Path(xdg) / _CONFIG_REL)
+    raw.append(Path.home() / ".config" / _CONFIG_REL)
+    raw.append(Path.home() / ".var/app/com.obsproject.Studio/config" / _CONFIG_REL)
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in raw:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _load_config() -> tuple[str, str, bool]:
+    """Читает первый найденный config.json → (url, password, auth_required)."""
+    for p in config_paths():
+        try:
+            if not p.is_file():
+                continue
+            if p.stat().st_size > MAX_CONFIG_BYTES:
+                raise ObsError("config.json OBS слишком большой")
+            c = json.loads(p.read_text(encoding="utf-8"))
+        except ObsError:
+            raise
+        except (OSError, ValueError) as e:
+            raise ObsError(f"не прочитать config.json OBS: {e}") from None
+        if not isinstance(c, dict):
+            raise ObsError("некорректный config.json OBS")
+        if not c.get("server_enabled", True):
+            raise ObsError("obs-websocket выключен")
+        raw_port = c.get("server_port", 4455)
+        if isinstance(raw_port, bool):
+            raise ObsError("некорректный порт OBS")
+        port = int(raw_port)
+        if not 1 <= port <= 65535:
+            raise ObsError(f"порт OBS вне диапазона: {port}")
+        raw_auth = c.get("auth_required", True)
+        auth_required = True if not isinstance(raw_auth, bool) else raw_auth
+        password = str(c.get("server_password", "")) if auth_required else ""
+        return f"ws://{HOST}:{port}", password, auth_required
+    raise ObsError("config.json OBS не найден")
 
 
 def obs_running(proc: Path = PROC) -> bool:
@@ -48,7 +101,54 @@ def _auth(password: str, salt: str, challenge: str) -> str:
     return base64.b64encode(hashlib.sha256((secret + challenge).encode()).digest()).decode()
 
 
-def _ask(url: str, password: str, timeout: float) -> dict[str, dict]:
+def _recv_msg(ws, left) -> dict:
+    msg = json.loads(ws.recv(timeout=left()))
+    if not isinstance(msg, dict) or not isinstance(msg.get("d"), dict):
+        raise ObsError(f"непонятное сообщение: {str(msg)[:80]}")
+    return msg
+
+
+def _handshake(ws, password: str, auth_required: bool, left) -> None:
+    hello = _recv_msg(ws, left)
+    if hello.get("op") != 0:
+        raise ObsError("нет Hello")
+    ident: dict = {"rpcVersion": 1, "eventSubscriptions": 0}
+    a = hello["d"].get("authentication")
+    if auth_required and not a:
+        raise ObsError("требуется аутентификация, но сервер не прислал challenge")
+    if a:
+        ident["authentication"] = _auth(password, a["salt"], a["challenge"])
+    ws.send(json.dumps({"op": 1, "d": ident}))
+    if _recv_msg(ws, left).get("op") != 2:
+        raise ObsError("не пустили (пароль?)")
+
+
+def _query(ws, left, prefix: str = "") -> dict[str, dict]:
+    expected_ids: dict[str, str] = {}
+    for i, rtype in enumerate(REQUESTS):
+        rid = f"{prefix}{i}"
+        expected_ids[rtype] = rid
+        ws.send(json.dumps({"op": 6, "d": {"requestType": rtype, "requestId": rid, "requestData": {}}}))
+    out: dict[str, dict] = {}
+    while len(out) < len(REQUESTS):
+        msg = _recv_msg(ws, left)
+        d = msg["d"]
+        rtype = d.get("requestType")
+        if msg.get("op") != 7 or rtype not in REQUESTS:
+            continue  # события не заказывали; чужое — пропускаем
+        if d.get("requestId") != expected_ids.get(rtype):
+            raise ObsError(f"{rtype}: неверный requestId")
+        status = d.get("requestStatus")
+        if not isinstance(status, dict) or not status.get("result"):
+            raise ObsError(f"{rtype}: {status}")
+        data = d.get("responseData")
+        if not isinstance(data, dict):
+            raise ObsError(f"{rtype}: responseData не словарь")
+        out[rtype] = data
+    return out
+
+
+def _ask(url: str, password: str, timeout: float, auth_required: bool = True) -> dict[str, dict]:
     """Одно соединение: Hello → Identify (без событий) → два запроса. Ответы по requestType."""
     from websockets.sync.client import connect
     from websockets.typing import Subprotocol
@@ -61,45 +161,98 @@ def _ask(url: str, password: str, timeout: float) -> dict[str, dict]:
             raise TimeoutError("OBS не ответила вовремя")
         return r
 
-    def recv(ws) -> dict:
-        msg = json.loads(ws.recv(timeout=left()))
-        if not isinstance(msg, dict) or not isinstance(msg.get("d"), dict):
-            raise ObsError(f"непонятное сообщение: {str(msg)[:80]}")
-        return msg
-
     with connect(url, subprotocols=[Subprotocol("obswebsocket.json")], open_timeout=timeout, close_timeout=0.2,
                  proxy=None, compression=None, max_size=2**20) as ws:
-        hello = recv(ws)
-        if hello.get("op") != 0:
-            raise ObsError("нет Hello")
-        ident: dict = {"rpcVersion": 1, "eventSubscriptions": 0}
-        a = hello["d"].get("authentication")
-        if a:
-            ident["authentication"] = _auth(password, a["salt"], a["challenge"])
-        ws.send(json.dumps({"op": 1, "d": ident}))
-        if recv(ws).get("op") != 2:
-            raise ObsError("не пустили (пароль?)")
-        for i, rtype in enumerate(REQUESTS):
-            ws.send(json.dumps({"op": 6, "d": {"requestType": rtype, "requestId": str(i), "requestData": {}}}))
-        out: dict[str, dict] = {}
-        while len(out) < len(REQUESTS):
-            msg = recv(ws)
-            d = msg["d"]
-            if msg.get("op") != 7 or d.get("requestType") not in REQUESTS:
-                continue  # события не заказывали; чужое — пропускаем
-            if not d.get("requestStatus", {}).get("result"):
-                raise ObsError(f"{d.get('requestType')}: {d.get('requestStatus')}")
-            out[d["requestType"]] = d.get("responseData") or {}
-        return out
+        _handshake(ws, password, auth_required, left)
+        return _query(ws, left)
 
 
 def interpret(answers: dict[str, dict], now: float) -> tuple[Live, float | None]:
-    """Ответы → (ON/OFF, time.time() начала). Запись на паузе — всё ещё ON. Начало — самого раннего из идущих."""
-    active = [r for r in (answers.get(t, {}) for t in REQUESTS) if r.get("outputActive")]
+    """Ответы → (ON/OFF, time.time() начала). Пауза или переподключение — всё ещё ON.
+    Начало — самого раннего из идущих. Отсутствующий или битый ответ — ObsError (fail-closed)."""
+    if not isinstance(answers, dict):
+        raise ObsError("ответы OBS не словарь")
+    active = []
+    for t in REQUESTS:
+        r = answers.get(t)
+        if not isinstance(r, dict) or not isinstance(r.get("outputActive"), bool):
+            raise ObsError(f"{t}: отсутствует булево outputActive")
+        if r.get("outputActive") is True or r.get("outputReconnecting") is True or r.get("outputPaused") is True:
+            active.append(r)
     if not active:
         return Live.OFF, None
-    durations = [r["outputDuration"] for r in active if isinstance(r.get("outputDuration"), (int, float))]
+    durations = [
+        d for r in active
+        if isinstance((d := r.get("outputDuration")), (int, float))
+        and not isinstance(d, bool) and math.isfinite(d) and d >= 0
+    ]
     return Live.ON, (now - max(durations) / 1000 if durations else None)
+
+
+class ObsSession:
+    """Долгоживущая read-only сессия obs-websocket (на время многокадровой записи): один сокет,
+    но каждый `status()` шлёт свежие запросы. При любой ошибке — закрывает сокет и возвращает UNKNOWN."""
+
+    def __init__(self, timeout: float = 1.0):
+        self.timeout = timeout
+        self._cm = None
+        self._ws = None
+        self._seq = 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        cm, self._cm = self._cm, None
+        ws, self._ws = self._ws, None
+        if cm is not None:
+            with contextlib.suppress(Exception):
+                cm.__exit__(None, None, None)
+        elif ws is not None:
+            with contextlib.suppress(Exception):
+                ws.close()
+
+    def _connect(self, left) -> None:
+        from websockets.sync.client import connect
+        from websockets.typing import Subprotocol
+
+        url, password, auth_required = _load_config()
+        cm = connect(url, subprotocols=[Subprotocol("obswebsocket.json")], open_timeout=left(), close_timeout=0.2,
+                     proxy=None, compression=None, max_size=2**20)
+        ws = cm.__enter__()
+        try:
+            _handshake(ws, password, auth_required, left)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                cm.__exit__(None, None, None)
+            raise
+        self._cm = cm
+        self._ws = ws
+
+    def status(self) -> tuple[Live, float | None]:
+        if not obs_running():
+            self.close()
+            return Live.OFF, None
+        deadline = time.monotonic() + self.timeout
+
+        def left() -> float:
+            r = deadline - time.monotonic()
+            if r <= 0:
+                raise TimeoutError("OBS не ответила вовремя")
+            return r
+
+        try:
+            if self._ws is None:
+                self._connect(left)
+            self._seq += 1
+            answers = _query(self._ws, left, prefix=f"{self._seq}-")
+            return interpret(answers, time.time())
+        except Exception:  # noqa: BLE001 — fail-closed: любая ошибка значит UNKNOWN
+            self.close()
+            return Live.UNKNOWN, None
 
 
 def live_status(timeout: float = 1.0) -> tuple[Live, float | None]:
@@ -108,11 +261,8 @@ def live_status(timeout: float = 1.0) -> tuple[Live, float | None]:
     if not obs_running():
         return Live.OFF, None
     try:
-        c = json.loads(CONFIG.read_text())
-        if not c.get("server_enabled", True):
-            return Live.UNKNOWN, None
-        url = f"ws://{HOST}:{int(c.get('server_port', 4455))}"
-        answers = _ask(url, str(c.get("server_password", "")) if c.get("auth_required", True) else "", timeout)
+        url, password, auth_required = _load_config()
+        answers = _ask(url, password, timeout, auth_required=auth_required)
+        return interpret(answers, time.time())
     except Exception:  # noqa: BLE001 — нет библиотеки, отказ, таймаут, мусор: любая ошибка значит «не знаем»
         return Live.UNKNOWN, None
-    return interpret(answers, time.time())

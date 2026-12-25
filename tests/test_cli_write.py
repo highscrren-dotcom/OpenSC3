@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,6 @@ from opensc3.model import Live
 from tests.fake import FakeTransport
 from tests.test_write import NODES, TYPES
 
-Sc3.DELAY = 0
 OFF, ON, UNKNOWN = (Live.OFF, None), (Live.ON, 1.0), (Live.UNKNOWN, None)
 
 
@@ -23,6 +23,14 @@ class CliWrite(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
+        env = {
+            "XDG_CONFIG_HOME": str(self.dir / "config"),
+            "XDG_DATA_HOME": str(self.dir / "data"),
+            "XDG_RUNTIME_DIR": str(self.dir / "run"),
+        }
+        p_env = mock.patch.dict(os.environ, env)
+        p_env.start()
+        self.addCleanup(p_env.stop)
         self.journal = self.dir / "writes.jsonl"
         self.stamps = iter(self.dir / f"acp-last-{k}" for k in range(100))  # каждый вызов — своя отметка гварда
         self.t = FakeTransport(nodes={a: list(v) for a, v in NODES.items()}, types=TYPES)
@@ -32,7 +40,7 @@ class CliWrite(unittest.TestCase):
 
     def fake_open(self):
         self.opened += 1
-        return Sc3(self.t)
+        return Sc3(self.t, delay=0)
 
     def run_cli(self, argv, live=OFF):
         out, err = io.StringIO(), io.StringIO()
@@ -61,7 +69,7 @@ class CliWrite(unittest.TestCase):
     def test_dry_run_from_dump_shows_rollback(self):
         code, out, _err, _ = self.run_cli(["set", "mic.trim", "1", "--from", str(self.dump)])
         self.assertEqual(code, 0)
-        self.assertIn("−0,0 дБ → +1,0 дБ", out)
+        self.assertIn("+0,0 дБ → +1,0 дБ", out)
         self.assertIn("откат", out)
         self.assertIn(f"a5 5a {W.MIC_TRIM:02x} 03 02 fa 0f 16", out)  # 4090 — как было
         code, out, _err, _ = self.run_cli(["profile", "diff", "podcast", "--from", str(self.dump)])
@@ -111,7 +119,7 @@ class CliWrite(unittest.TestCase):
     def test_interrupted_undo_resumes(self):
         with mock.patch("time.sleep"):
             self.run_cli(["profile", "apply", "podcast", "--write"])
-            live = iter([OFF, OFF, OFF, OFF, ON])  # undo: CLI, apply, кадры 1 и 2 — OFF, перед 3-м — эфир
+            live = iter([OFF] * 10 + [ON])  # CLI, apply, check_types, snapshot(3), кадры 1-2 (до и чтение), кадр 3 — ON
             out, err = io.StringIO(), io.StringIO()
             with mock.patch("opensc3.obs.live_status", side_effect=lambda: next(live)), \
                     mock.patch("opensc3.guard.default_stamp", return_value=self.dir / "u"), \
@@ -164,7 +172,7 @@ class CliWrite(unittest.TestCase):
         self.assertIn("прочитал", err)
 
     def test_live_starts_during_write(self):
-        live = iter([OFF, OFF, OFF, ON])  # CLI, apply до сеанса, перед 1-м кадром, перед 2-м — эфир
+        live = iter([OFF] * 8 + [ON])  # CLI, apply, check_types, snapshot(3), кадр 1 (до и чтение), кадр 2 — эфир
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("opensc3.obs.live_status", side_effect=lambda: next(live)), \
                 mock.patch("opensc3.guard.default_stamp", return_value=self.dir / "s"), \
@@ -176,6 +184,63 @@ class CliWrite(unittest.TestCase):
         self.assertEqual(len([f for f in self.t.sent if f[3] and f[2] != 0x80]), 1)
         self.assertIn("записано до отказа", out.getvalue())
         self.assertIn("sc3 undo --write", out.getvalue())
+
+    def test_profile_show_diff_reject_write(self):
+        for action in ("show", "diff"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["profile", action, "podcast", "--write"])
+
+    def test_dump_write_error_and_bad_state_from(self):
+        self.t = FakeTransport(nodes={a: list(v) for a, v in NODES.items()}, types=TYPES)
+        code, _out, err, _ = self.run_cli(["dump", "-o", str(self.dir / "missing" / "dump.json")])
+        self.assertEqual(code, 1)
+        self.assertIn("не удалось сохранить", err)
+        bad = self.dir / "bad.json"
+        bad.write_text("{broken")
+        code, _out, err, _ = self.run_cli(["set", "mic.trim", "1", "--from", str(bad)])
+        self.assertEqual(code, 1)
+        self.assertIn("дамп", err)
+
+    def test_write_marks_guard_if_open_fails(self):
+        stamp = self.dir / "open-fail-stamp"
+
+        def broken():
+            raise cli.P.ProtocolError("не открыть SC3")
+
+        with mock.patch("opensc3.obs.live_status", return_value=OFF), \
+                mock.patch("opensc3.guard.default_stamp", return_value=stamp), \
+                mock.patch.object(W, "default_journal", return_value=self.journal), \
+                mock.patch.object(cli, "_open", broken), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["set", "mic.trim", "1", "--write"])
+        self.assertEqual(code, 1)
+        self.assertTrue(stamp.exists())
+
+    def test_status_handles_missing_blocks_and_prints_ac_ae(self):
+        self.t = FakeTransport(nodes={a: list(v) for a, v in NODES.items()}, types=TYPES, silent={0x02, 0x06})
+        code, out, _err, _ = self.run_cli(["status"])
+        self.assertEqual(code, 2)
+        self.assertIn("0xAC", out)
+        self.assertIn("0xAE", out)
+
+    def test_listen_closes_evdev_on_exit(self):
+        import types
+        fake_dev = mock.MagicMock()
+        fake_dev.fd = 10
+        fake_dev.name = "Fake SC3"
+        fake_evdev = types.SimpleNamespace(InputDevice=lambda path: fake_dev, ecodes=types.SimpleNamespace(EV_SYN=0, EV_KEY=1, EV_MSC=4, KEY={}))
+        ev = self.dir / "ev"
+        hr = self.dir / "hr"
+        ev.write_text("")
+        hr.write_text("")
+        with mock.patch.dict("sys.modules", {"evdev": fake_evdev}), \
+                mock.patch.object(cli, "_find_input_devices", return_value=(ev, hr)), \
+                mock.patch("opensc3.cli.select.select", return_value=([], [], [])), \
+                mock.patch("opensc3.cli.subprocess.run", return_value=mock.Mock(stdout="Volume: 1.00")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["listen", "0"])
+        self.assertEqual(code, 0)
+        fake_dev.close.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

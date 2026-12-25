@@ -102,7 +102,38 @@ class Guard(unittest.TestCase):
             self.assertEqual(g.check_poll(Live.OFF), "постоянный опрос SC3 выключен")
 
     def test_default_stamp_in_runtime_dir(self):
-        self.assertEqual(G.default_stamp().name, "acp-last")
+        with unittest.mock.patch.dict(G.os.environ, {"XDG_RUNTIME_DIR": "/run/user/1000"}, clear=False):
+            self.assertEqual(G.default_stamp(), Path("/run/user/1000/opensc3/acp-last"))
+        with unittest.mock.patch.dict(G.os.environ, {"XDG_RUNTIME_DIR": "rel/dir"}, clear=False):
+            self.assertEqual(G.default_stamp(), Path.home() / ".local" / "state" / "opensc3" / "acp-last")
+        env = dict(G.os.environ)
+        env.pop("XDG_RUNTIME_DIR", None)
+        with unittest.mock.patch.dict(G.os.environ, env, clear=True):
+            p = G.default_stamp()
+            self.assertEqual(p, Path.home() / ".local" / "state" / "opensc3" / "acp-last")
+            self.assertNotIn("/tmp/opensc3-", str(p))
+
+    def test_atomic_mark_and_lock(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            stamp = Path(d) / "sub" / "acp-last"
+            c = Clock()
+            g = G.AcpGuard(clock=c, stamp=stamp)
+            g.mark()
+            self.assertEqual(stamp.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual([p.name for p in stamp.parent.iterdir() if p.name.startswith(".acp-last-")], [])
+            self.assertTrue((stamp.parent / "acp-last.lock").exists())
+
+            def bump(offset):
+                for k in range(10):
+                    G.AcpGuard(clock=lambda t=100.0 + offset + k: t, stamp=stamp).mark()
+
+            threads = [threading.Thread(target=bump, args=(i * 20,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertIsInstance(float(stamp.read_text().strip()), float)
 
 
 if __name__ == "__main__":

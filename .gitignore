@@ -6,6 +6,14 @@ venv/
 build/
 dist/
 .ruff_cache/
+.kilo/
+.env
+.env.*
+*.key
+*.pem
+.claude/
+.gemini/
+scratchpad/
 
 # Чужое — никогда в репо (docs/DECISIONS.md, решение 5):
 # прошивка Fifine, её расшифровка и всё, что из неё извлечено

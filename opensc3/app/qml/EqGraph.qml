@@ -8,20 +8,37 @@ Item {
     id: eq
     required property Tokens theme
     required property var bands        // [{ kind: "pk" | "ls" | "hs" | "lp" | "hp" | "bp" | "notch", f: Hz, q, g: dB }]
-    property int selected: -1          // band being edited: filled handle
+    property int selected: -1          // band being edited: filled handle (index in bands)
+    property int selectedSlot: -1      // 1-based slot number highlight when interactive
+    property bool editable: false
     property real fs: 44100
     property real range: 15
+    signal bandSelected(int slotN)
+    signal bandEdited(int slotN, real freq, real gain, real q)
+    signal bandCommitted(int slotN, real freq, real gain, real q)
+    signal bandToggled(int slotN)
+    signal slotAdded(real freq, real gain)
 
     readonly property real padL: 30
     readonly property real padB: 18
     readonly property real plotW: width - padL
     readonly property real plotH: height - padB
 
-    function xOf(f) { return padL + plotW * Math.log(f / 20) / Math.log(1000); }
+    function xOf(f) { return padL + plotW * Math.log(Math.max(20, f) / 20) / Math.log(1000); }
     function yOf(db) { return plotH * (0.5 - db / (2 * range)); }
+    function freqOf(x) {
+        const frac = Math.max(0, Math.min(1, (x - padL) / Math.max(1, plotW)));
+        return Math.round(Math.max(20, Math.min(20000, 20 * Math.pow(1000, frac))));
+    }
+    function dbOf(y) {
+        const db = (0.5 - y / Math.max(1, plotH)) * 2 * range;
+        return Math.round(Math.max(-range, Math.min(range, db)) * 10) / 10;
+    }
+    function isShaped(kind) { return kind === "pk" || kind === "ls" || kind === "hs"; }
 
     // |H(e^jw)| in dB of one RBJ cookbook biquad.
     function bandDb(b, f) {
+        if (!b || !(b.f > 0) || !(b.q > 0)) return 0;
         const w0 = 2 * Math.PI * b.f / fs;
         const cw = Math.cos(w0), sw = Math.sin(w0);
         const alpha = sw / (2 * b.q);
@@ -92,6 +109,14 @@ Item {
         radius: eq.theme.uiRadius === 0 ? 0 : 3
         border.width: 1
         border.color: eq.theme.graphGrid
+        MouseArea {
+            anchors.fill: parent
+            enabled: eq.editable
+            onDoubleClicked: mouse => {
+                const px = eq.padL + mouse.x;
+                eq.slotAdded(eq.freqOf(px), eq.dbOf(mouse.y));
+            }
+        }
     }
 
     // Grid: decades and halves, dB lines
@@ -170,6 +195,39 @@ Item {
         }
     }
 
+    // Spread handles that land on virtually the same (f, y) so both numbers remain readable (e.g. Podcast 1 & 4 at 80 Hz).
+    readonly property var handlePos: {
+        const base = [];
+        for (let i = 0; i < bands.length; ++i) {
+            const b = bands[i];
+            base.push({
+                x: xOf(b.f),
+                y: yOf(Math.max(-range, Math.min(range, totalDb(b.f))))
+            });
+        }
+        const used = new Array(bands.length).fill(false);
+        const out = new Array(bands.length);
+        for (let i = 0; i < bands.length; ++i) {
+            if (used[i]) continue;
+            const group = [i];
+            used[i] = true;
+            for (let j = i + 1; j < bands.length; ++j) {
+                if (!used[j] && Math.abs(base[j].x - base[i].x) < 14 && Math.abs(base[j].y - base[i].y) < 14) {
+                    group.push(j);
+                    used[j] = true;
+                }
+            }
+            const m = group.length;
+            for (let r = 0; r < m; ++r) {
+                const idx = group[r];
+                const dx = m > 1 ? (r - (m - 1) / 2) * 18 : 0;
+                const cx = Math.max(padL + 9, Math.min(width - 9, base[idx].x + dx));
+                out[idx] = { x: cx, y: base[idx].y };
+            }
+        }
+        return out;
+    }
+
     // Band handles on the curve; the selected one is filled amber.
     Repeater {
         model: eq.bands.length
@@ -177,22 +235,90 @@ Item {
             id: handle
             required property int index
             readonly property var band: eq.bands[index]
-            readonly property bool sel: index === eq.selected
+            readonly property int slotN: band && band.n !== undefined ? band.n : index + 1
+            readonly property var pos: eq.handlePos[index] || { x: 0, y: 0 }
+            readonly property bool sel: (eq.selectedSlot >= 0 ? slotN === eq.selectedSlot : index === eq.selected)
             width: sel ? 18 : 15
             height: width
             radius: width / 2
-            x: eq.xOf(band.f) - width / 2
-            y: eq.yOf(Math.max(-eq.range, Math.min(eq.range, eq.totalDb(band.f)))) - height / 2
+            x: pos.x - width / 2
+            y: pos.y - height / 2
             color: sel ? eq.theme.accent : eq.theme.graphBg
-            border.width: 1.5
-            border.color: sel ? eq.theme.accentLight : eq.theme.accent
+            border.width: eq.editable && hArea.containsMouse ? 2 : 1.5
+            border.color: sel || (eq.editable && hArea.containsMouse) ? eq.theme.accentLight : eq.theme.accent
             Text {
                 anchors.centerIn: parent
-                text: handle.band.n !== undefined ? handle.band.n : handle.index + 1
+                text: handle.slotN
                 color: handle.sel ? "#0B0906" : eq.theme.accent
                 font.family: eq.theme.fontValue
                 font.pixelSize: 10
                 font.bold: true
+            }
+            MouseArea {
+                id: hArea
+                property bool dragging: false
+                property bool moved: false
+                property real lastFreq: 1000
+                property real lastGain: 0
+                property real lastQ: 0.7
+                property real wheelAccum: 0
+                anchors.fill: parent
+                anchors.margins: eq.editable ? -4 : 0
+                enabled: eq.editable
+                hoverEnabled: eq.editable
+                preventStealing: true
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                cursorShape: eq.editable ? (dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.ArrowCursor
+                onPressed: mouse => {
+                    if (!handle.band) return;
+                    if (mouse.button === Qt.RightButton) {
+                        eq.bandToggled(handle.slotN);
+                        mouse.accepted = true;
+                        return;
+                    }
+                    dragging = true;
+                    moved = false;
+                    lastFreq = handle.band.f || 1000;
+                    lastGain = handle.band.g || 0;
+                    lastQ = handle.band.q || 0.7;
+                    eq.bandSelected(handle.slotN);
+                }
+                onPositionChanged: mouse => {
+                    if (!dragging || !handle.band) return;
+                    const p = hArea.mapToItem(eq, mouse.x, mouse.y);
+                    const nf = eq.freqOf(p.x);
+                    const ng = eq.isShaped(handle.band.kind) ? eq.dbOf(p.y) : (handle.band.g || 0);
+                    if (Math.abs(nf - lastFreq) >= 1 || Math.abs(ng - lastGain) >= 0.05) {
+                        moved = true;
+                        lastFreq = nf;
+                        lastGain = ng;
+                        eq.bandEdited(handle.slotN, nf, ng, lastQ);
+                    }
+                }
+                onReleased: mouse => {
+                    if (!dragging) return;
+                    dragging = false;
+                    if (moved)
+                        eq.bandCommitted(handle.slotN, lastFreq, lastGain, lastQ);
+                }
+                onCanceled: dragging = false
+                onWheel: wheel => {
+                    if (!handle.band) return;
+                    wheelAccum += wheel.angleDelta.y;
+                    const notches = wheelAccum >= 0 ? Math.floor(wheelAccum / 120) : Math.ceil(wheelAccum / 120);
+                    if (notches !== 0) {
+                        wheelAccum -= notches * 120;
+                        const curQ = handle.band.q || 0.7;
+                        const nq = Math.max(0.3, Math.min(8.0, Math.round((curQ + notches * 0.15) * 100) / 100));
+                        const f0 = handle.band.f || 1000;
+                        const g0 = handle.band.g || 0;
+                        if (Math.abs(nq - curQ) >= 0.01) {
+                            eq.bandEdited(handle.slotN, f0, g0, nq);
+                            eq.bandCommitted(handle.slotN, f0, g0, nq);
+                        }
+                    }
+                    wheel.accepted = true;
+                }
             }
         }
     }

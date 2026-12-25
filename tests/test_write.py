@@ -14,8 +14,6 @@ from opensc3.guard import AcpGuard
 from opensc3.model import Live
 from tests.fake import FakeTransport
 
-Sc3.DELAY = 0  # тесты без пауз
-
 TYPES = [30] * P.NODE_COUNT
 for _a, _t in W.NODE_TYPES.items():
     TYPES[_a - P.NODE_MIN] = _t
@@ -58,19 +56,20 @@ def device(**kw):
     nodes = state()
     nodes.update(kw.pop("nodes", {}))
     t = FakeTransport(nodes=nodes, types=kw.pop("types", TYPES), clock=clock, **kw)
-    return Sc3(t), t, clock
+    return Sc3(t, delay=0), t, clock
 
 
 def writes_sent(t):
     return [f for f in t.sent if f[3] and f[2] != P.NAMES]
 
 
-def run(sc3, clock, items, live=Live.OFF, journal=None, guard=None):
+def run(sc3, clock, items, live=Live.OFF, journal=None, guard=None, **kw):
     """apply на подделке; `live` — статус или список статусов по порядку вопросов (до сеанса, перед кадрами)."""
     seq = iter(live) if isinstance(live, list) else itertools.repeat(live)
-    plan = items if isinstance(items, W.Plan) else W.plan_write(items)
+    allowed_tier = kw.get("allowed_tier", "dsp_safe")
+    plan = items if isinstance(items, W.Plan) else W.plan_write(items, allowed_tier=allowed_tier)
     return W.apply(sc3, plan, live=lambda: next(seq), guard=guard or AcpGuard(clock=clock), journal=journal,
-                   clock=clock, sleep=clock.sleep).done
+                   clock=clock, sleep=clock.sleep, **kw).done
 
 
 class Frames(unittest.TestCase):
@@ -114,16 +113,18 @@ class Frames(unittest.TestCase):
             bytes([0xA5, 0x5A, W.MIC_TRIM, 3, 0xFF, 0x00, 0x10, 0x16]),  # «все параметры сразу»
             bytes([0xA5, 0x5A, W.MIC_TRIM, 7, 0xFF, 1, 0, 0, 0, 0, 0x10, 0x16]),
             bytes([0xA5, 0x5A, W.VOICE_EQ, 3, 2, 0x05, 0x00, 0x16]),  # число фильтров считает устройство
-            bytes([0xA5, 0x5A, W.VOICE_EQ, 3, 1, 0x00, 0x01, 0x16]),  # предусиление EQ — не в списке
+            bytes([0xA5, 0x5A, W.VOICE_EQ, 3, 1, 0x01, 0x06, 0x16]),  # pregain EQ > +6 дБ (1537)
             bytes([0xA5, 0x5A, W.VOICE_EQ, 3, 53, 0x00, 0x00, 0x16]),  # за последним параметром
             bytes([0xA5, 0x5A, W.GATE, 4, 1, 0x60, 0xEE, 0x00, 0x16]),  # LEN 4
-            bytes([0xA5, 0x5A, 0x9E, 7, 4, 0, 0, 0, 0, 0, 0, 0x16]),  # компрессор (DRC) — не в списке
-            bytes([0xA5, 0x5A, 0xA5, 3, 13, 0x00, 0x00, 0x16]),       # EQ монитора — не в списке
-            bytes([0xA5, 0x5A, 0xB0, 3, 2, 0x00, 0x10, 0x16]),        # общий «мастер в ПК» — не в списке
-            bytes([0xA5, 0x5A, 0x85, 3, 1, 0x10, 0x00, 0x16]),        # голоса не пишем
-            bytes([0xA5, 0x5A, 0x86, 3, 0, 0x01, 0x00, 0x16]),        # ELECTRIC не пишем
-            bytes([0xA5, 0x5A, 0xB6, 3, 2, 0x00, 0x10, 0x16]),        # ползунок Line In
-            bytes([0xA5, 0x5A, 0x07, 3, 2, 0x00, 0x10, 0x16]),        # громкость ADC1 (ползунок Mic)
+            bytes([0xA5, 0x5A, 0x9E, 7, 3, 0, 0, 0, 0, 0, 0, 0x16]),   # DRC q: нужно LEN 5, не 7
+            bytes([0xA5, 0x5A, 0x9E, 5, 4, 0, 0, 0, 0, 0x16]),         # DRC threshold: нужно LEN 7, не 5
+            bytes([0xA5, 0x5A, 0xB0, 3, 2, 0xEE, 0x1F, 0x16]),         # usb.master_trim > +6 дБ (8174)
+            bytes([0xA5, 0x5A, 0xB0, 3, 1, 0x01, 0x00, 0x16]),         # mute usb.master_trim — нельзя
+            bytes([0xA5, 0x5A, 0x86, 3, 1, ord("H"), 0x00, 0x16]),     # недопустимая тональность автотюна
+            bytes([0xA5, 0x5A, 0x89, 3, 5, 0xF5, 0x01, 0x16]),         # echo.max_delay > 500
+            bytes([0xA5, 0x5A, 0x90, 3, 0, 0x00, 0x00, 0x16]),         # детектор тишины — только чтение
+            bytes([0xA5, 0x5A, 0xB6, 3, 2, 0x00, 0x10, 0x16]),         # ползунок Line In
+            bytes([0xA5, 0x5A, 0x07, 3, 2, 0x00, 0x10, 0x16]),         # громкость ADC1 (ползунок Mic)
         )
         for f in bad:
             with self.subTest(f=f.hex(" ")), self.assertRaises(P.ProtocolError):
@@ -173,9 +174,9 @@ class Apply(unittest.TestCase):
     def test_live_starts_mid_session(self):
         sc3, t, clock = device()
         items = [("gate.release", 120), ("gate.on", 1), ("mic.trim", 2)]
-        # до сеанса OFF; перед 1-м кадром OFF; перед 2-м — эфир
+        # CLI нет; apply + check_types + snapshot(2 узла) + кадр 1 (до и перед чтением) = 6×OFF, перед кадром 2 — ON
         with self.assertRaises(W.WriteRefused) as cm:
-            run(sc3, clock, items, live=[Live.OFF, Live.OFF, Live.ON])
+            run(sc3, clock, items, live=[Live.OFF] * 6 + [Live.ON])
         self.assertEqual(len(writes_sent(t)), 1)  # после начала эфира — ни кадра, и отката тоже
         self.assertEqual([d.write.param.key for d in cm.exception.done], ["gate.release"])
 
@@ -235,7 +236,7 @@ class Apply(unittest.TestCase):
         items = [("mic.trim", 1), ("line.trim", -2), ("gate.release", 150), ("gate.on", 1), ("eq.2.freq", 14000)]
         run(sc3, clock, items)
         stamps = [ts for f, ts in zip(t.sent, t.times, strict=True) if f[3] and f[2] != P.NAMES]
-        self.assertEqual(len(stamps), 7)  # фильтр 2 включён — правка в скобках выкл./вкл.
+        self.assertEqual(len(stamps), 5)  # живая правка частоты без смены типа/нулей — без скобок выкл./вкл.
         gaps = [b - a for a, b in itertools.pairwise(stamps)]
         self.assertTrue(all(g >= W.WRITE_INTERVAL - 1e-9 for g in gaps), gaps)
         for bad in (0.4, 0, float("nan")):
@@ -445,7 +446,7 @@ class Review(unittest.TestCase):
         t.set_output = set_output
         j = W.Journal()
         with self.assertRaises(W.WriteError) as cm:  # перед откатом — эфир: откат не начат
-            run(sc3, clock, [("gate.on", 1), ("mic.trim", 3)], live=[Live.OFF] * 3 + [Live.ON], journal=j)
+            run(sc3, clock, [("gate.on", 1), ("mic.trim", 3)], live=[Live.OFF] * 8 + [Live.ON], journal=j)
         self.assertEqual([w.param.key for w in cm.exception.left], ["mic.trim", "gate.on"])
         undo = W.undo_writes(j.entries)
         self.assertEqual([(w.param.key, w.value, w.expect) for w in undo],
@@ -490,17 +491,20 @@ class Review2(unittest.TestCase):
 
     def test_a_intent_before_frame_and_journal_failure_mid_session(self):
         sc3, t, clock = device()
-        j = W.Journal(Path("/dev/null"))  # открывается; запись строк — проверяем порядок и отказ на ходу
-        orig_send = W._send
-        order_seen = []
+        with tempfile.TemporaryDirectory() as d:
+            j = W.Journal(Path(d) / "writes.jsonl")
+            orig_send = W._send
+            order_seen = []
 
-        def send(sc3_, frame):
-            order_seen.append(j.entries[-1]["op"])  # перед отправкой последняя строка — намерение
-            return orig_send(sc3_, frame)
+            def send(sc3_, frame):
+                order_seen.append(j.entries[-1]["op"])  # перед отправкой последняя строка — намерение
+                return orig_send(sc3_, frame)
 
-        with unittest.mock.patch.object(W, "_send", send):
-            run(sc3, clock, [("gate.on", 1)], journal=j)
-        self.assertEqual(order_seen, ["intent"])
+            with unittest.mock.patch.object(W, "_send", send), \
+                    unittest.mock.patch("opensc3.write.os.fsync", wraps=W.os.fsync) as fsync:
+                run(sc3, clock, [("gate.on", 1)], journal=j)
+            self.assertEqual(order_seen, ["intent"])
+            self.assertEqual(fsync.call_count, 1)  # fsync только на strict=True (intent write)
 
         sc3, t, clock = device()
         j = W.Journal()
@@ -582,8 +586,13 @@ class Order(unittest.TestCase):
                                                         ("attack", 5), ("release", 100))]
         items += [(f"eq.{n}.gain", 2) for n in range(1, 11)]  # повторы ключа не считаются
         self.assertEqual(len(W.plan_write(items).writes), 57)
-        with self.assertRaises(W.WriteError):  # все 10 фильтров включены и меняются: 57 + 20 скобок > 64
-            W.plan_write(items, state={**state(), W.VOICE_EQ: eq_node(*[(1, 1, 500, 700, 0)] * 10)})
+        too_many = items + [(f"mon_eq.{n}.{f}", v) for n in range(1, 11) for f, v in
+                            (("type", "peak"), ("freq", 1000), ("q", 1), ("gain", 1), ("on", 1))]
+        too_many += [(f"rec_eq.{n}.{f}", v) for n in range(1, 6) for f, v in
+                     (("type", "peak"), ("freq", 1000), ("q", 1), ("gain", 1), ("on", 1))]
+        # 57 + 50 + 25 = 132 > MAX_WRITES (128)
+        with self.assertRaises(W.WriteError):
+            W.plan_write(too_many, allowed_tier="dsp_full")
 
 
 class Journal(unittest.TestCase):
@@ -593,12 +602,12 @@ class Journal(unittest.TestCase):
             path = Path(d) / "writes.jsonl"
             run(sc3, clock, [("eq.3.freq", 300), ("gate.on", 1), ("mic.trim", 2)], journal=W.Journal(path))
             rows = W.last_session(path)
-            keys = ["eq.3.on", "eq.3.freq", "eq.3.on", "gate.on", "mic.trim"]
+            keys = ["eq.3.freq", "gate.on", "mic.trim"]  # живая правка частоты без смены типа — без скобок
             self.assertEqual([(r["op"], r.get("key")) for r in rows],
                              [(op, k) for k in keys for op in ("intent", "write")] + [("end", None)])
             self.assertTrue(all(r["ok"] and r["ack"] for r in rows if r["op"] == "write"))
             undo = W.undo_writes(rows)
-            self.assertEqual([w.param.key for w in undo], ["mic.trim", "gate.on", "eq.3.freq"])  # eq.3.on — как был
+            self.assertEqual([w.param.key for w in undo], ["mic.trim", "gate.on", "eq.3.freq"])
             clock.t += 10  # правило 4: следующий сеанс — не раньше чем через 5 с
             run(sc3, clock, W.plan_write(undo), journal=W.Journal(path))
             self.assertEqual(t.nodes, state())
@@ -638,7 +647,7 @@ class Profiles(unittest.TestCase):
         eq = t.nodes[W.VOICE_EQ]
         enabled = [eq[3 + 5 * k: 8 + 5 * k] for k in range(10) if eq[3 + 5 * k]]
         self.assertEqual([(f[1], f[2]) for f in enabled],
-                         [(4, 80), (3, 15000), (0, 300), (4, 80), (0, 4000), (2, 10000)])
+                         [(4, 80), (3, 16000), (0, 300), (4, 80), (0, 4000), (2, 10000)])
 
     def test_diff(self):
         rows = PR.diff(PR.PROFILES["podcast"], state())
@@ -647,6 +656,325 @@ class Profiles(unittest.TestCase):
         self.assertFalse(by["gate.on"].same)
         self.assertEqual(by["gate.on"].now, "выкл.")
         self.assertEqual(PR.diff(PR.PROFILES["podcast"], None)[0].now, "?")
+
+
+class Batch1AFixes(unittest.TestCase):
+    def test_q12_db_shared_and_negative_zero_fixed(self):
+        from opensc3 import layouts as L
+        self.assertIs(W.q12_db, L.q12_db)
+        self.assertEqual(W.human("gain", 4090), "+0,0 дБ")
+        self.assertEqual(W._f(-0.01, 1, sign=False), "0,0")
+
+    def test_invalid_disabled_eq_values_rejected(self):
+        for key, bad in (("eq.1.freq", 1), ("eq.1.freq", 19), ("eq.1.q", 0.1), ("eq.1.q", 0.29)):
+            with self.assertRaises(W.WriteError, msg=(key, bad)):
+                W.target(key, bad)
+        with self.assertRaises(W.WriteError):
+            W.plan_write([W.Write(W.BY_KEY["eq.1.freq"], 10)], state())
+        with self.assertRaises(W.WriteError):
+            W.plan_write([W.Write(W.BY_KEY["eq.1.q"], 306)], state())
+        self.assertEqual(W.target("eq.1.freq", 0).value, 0)
+        self.assertEqual(W.target("eq.1.q", 0).value, 0)
+
+    def test_live_eq_edit_and_gate_release_bracketing(self):
+        plan_live = W.plan_write([("eq.2.freq", 14000), ("eq.2.q", 0.8), ("eq.2.gain", 1)], state())
+        self.assertEqual([w.param.key for w in plan_live.writes], ["eq.2.freq", "eq.2.q", "eq.2.gain"])
+        plan_type = W.plan_write([("eq.2.type", "peak")], state())
+        self.assertEqual([(w.param.key, w.value) for w in plan_type.writes],
+                         [("eq.2.on", 0), ("eq.2.type", 0), ("eq.2.on", 1)])
+        # eq.2.freq=0 при включённом eq.2.on отклоняется check_filters
+        with self.assertRaises(W.WriteError):
+            W.plan_write([("eq.2.freq", 0)], state())
+        gate_on_state = {**state(), W.GATE: [1, -5000, 2, 4, 90]}
+        plan_gate = W.plan_write([("gate.release", 120)], gate_on_state)
+        self.assertEqual([(w.param.key, w.value) for w in plan_gate.writes],
+                         [("gate.on", 0), ("gate.release", 120), ("gate.on", 1)])
+
+    def test_default_journal_relative_xdg_ignored(self):
+        with unittest.mock.patch.dict(W.os.environ, {"XDG_STATE_HOME": "relative/state"}):
+            self.assertEqual(W.default_journal(), Path.home() / ".local" / "state" / "opensc3" / "writes.jsonl")
+        with unittest.mock.patch.dict(W.os.environ, {"XDG_STATE_HOME": "/tmp/abs-state"}):
+            self.assertEqual(W.default_journal(), Path("/tmp/abs-state/opensc3/writes.jsonl"))
+
+    def test_journal_permissions_nofollow_and_close_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub = Path(d) / "jdir"
+            jp = sub / "writes.jsonl"
+            j = W.Journal(jp)
+            j.open()
+            self.assertEqual(sub.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(jp.stat().st_mode & 0o777, 0o600)
+            j.close()
+            # symlink rejected via O_NOFOLLOW
+            link = sub / "link.jsonl"
+            link.symlink_to(jp)
+            with self.assertRaises(W.WriteError):
+                W.Journal(link).open()
+            # close OSError does not swallow WriteError and always clears fh
+            j2 = W.Journal()
+            bad_fh = unittest.mock.MagicMock()
+            bad_fh.close.side_effect = OSError("disk full on close")
+            j2.fh = bad_fh
+            j2.close()
+            self.assertIsNone(j2.fh)
+            self.assertIn("disk full", j2.broken)
+
+    def test_last_session_skips_failed_rolled_back_session(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "writes.jsonl"
+            rows = [
+                {"session": "s1", "what": "set mic.trim 1", "op": "intent", "phase": "write",
+                 "key": "mic.trim", "before": 4090, "value": 4596},
+                {"session": "s1", "what": "set mic.trim 1", "op": "write",
+                 "key": "mic.trim", "before": 4090, "value": 4596, "readback": 4596, "ok": True},
+                {"session": "s1", "what": "set mic.trim 1", "op": "end"},
+                {"session": "s2", "what": "failed", "op": "intent", "phase": "write",
+                 "key": "gate.on", "before": 0, "value": 1},
+                {"session": "s2", "what": "failed", "op": "write",
+                 "key": "gate.on", "before": 0, "value": 1, "readback": 1, "ok": True},
+                {"session": "s2", "what": "failed", "op": "rollback",
+                 "key": "gate.on", "before": 1, "value": 0, "readback": 0, "ok": True},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            self.assertEqual(W.last_session(path)[0]["session"], "s1")
+            sid, writes = W.prepare_undo(path)
+            self.assertEqual(sid, "s1")
+            self.assertEqual([(w.param.key, w.value, w.expect) for w in writes], [("mic.trim", 4090, 4596)])
+
+    def test_interrupted_bracketed_undo_restores_on_flag(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "writes.jsonl"
+            rows = [
+                {"session": "s1", "what": "eq3", "op": "intent", "phase": "write",
+                 "key": "eq.3.on", "before": 1, "value": 0},
+                {"session": "s1", "what": "eq3", "op": "write",
+                 "key": "eq.3.on", "before": 1, "value": 0, "readback": 0, "ok": True},
+                {"session": "s1", "what": "eq3", "op": "intent", "phase": "write",
+                 "key": "eq.3.type", "before": 1, "value": 0},
+                {"session": "s1", "what": "eq3", "op": "write",
+                 "key": "eq.3.type", "before": 1, "value": 0, "readback": 0, "ok": True},
+                {"session": "s1", "what": "eq3", "op": "intent", "phase": "write",
+                 "key": "eq.3.on", "before": 0, "value": 1},
+                {"session": "s1", "what": "eq3", "op": "write",
+                 "key": "eq.3.on", "before": 0, "value": 1, "readback": 1, "ok": True},
+                {"session": "s1", "what": "eq3", "op": "end"},
+                # undo S2 turned eq.3.on off and restored type, then stopped before eq.3.on = 1
+                {"session": "s2", "undoes": "s1", "what": "undo s1", "op": "intent", "phase": "write",
+                 "key": "eq.3.on", "before": 1, "value": 0},
+                {"session": "s2", "undoes": "s1", "what": "undo s1", "op": "write",
+                 "key": "eq.3.on", "before": 1, "value": 0, "readback": 0, "ok": True},
+                {"session": "s2", "undoes": "s1", "what": "undo s1", "op": "intent", "phase": "write",
+                 "key": "eq.3.type", "before": 0, "value": 1},
+                {"session": "s2", "undoes": "s1", "what": "undo s1", "op": "write",
+                 "key": "eq.3.type", "before": 0, "value": 1, "readback": 1, "ok": True},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            sid, writes = W.prepare_undo(path)
+            self.assertEqual(sid, "s1")
+            self.assertIn(("eq.3.on", 1, 0), [(w.param.key, w.value, w.expect) for w in writes])
+
+    def test_no_double_rollback_on_interrupt_inside_rollback(self):
+        sc3, _t, clock = device(stuck={W.LINE_TRIM})
+        calls = []
+        orig_rb = W._rollback
+
+        def rb(*args, **kw):
+            calls.append(1)
+            raise KeyboardInterrupt
+
+        with unittest.mock.patch.object(W, "_rollback", rb), self.assertRaises(KeyboardInterrupt):
+            run(sc3, clock, [("mic.trim", 2), ("line.trim", -3)])
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(orig_rb)
+
+    def test_batch_verify_batches_node_readback_and_checks_ack(self):
+        sc3, t, clock = device()
+        j = W.Journal()
+        items = [("eq.4.type", "highpass"), ("eq.4.freq", 80), ("eq.4.q", 0.7), ("eq.4.on", "on")]
+        W.apply(sc3, W.plan_write(items), live=lambda: Live.OFF, guard=AcpGuard(clock=clock),
+                journal=j, clock=clock, sleep=clock.sleep, batch_verify=True)
+        # snapshot (1) + batch verify before eq.4.on (1) + verify after eq.4.on (1) = 3 reads of VOICE_EQ
+        eq_reads = [f for f in t.sent if f[2] == W.VOICE_EQ and f[3] == 0]
+        self.assertEqual(len(eq_reads), 3)
+        self.assertEqual(t.nodes[W.VOICE_EQ][18:22], [1, 4, 80, 717])
+        # missing ACK on deferred frame rolls back immediately
+        sc3, t, clock = device(no_ack={W.VOICE_EQ})
+        with self.assertRaises(W.WriteError) as cm:
+            W.apply(sc3, W.plan_write(items), live=lambda: Live.OFF, guard=AcpGuard(clock=clock),
+                    clock=clock, sleep=clock.sleep, batch_verify=True)
+        self.assertIn("нет подтверждения", str(cm.exception))
+        self.assertEqual(t.nodes, state())
+
+    def test_noop_does_not_emit_dangling_journal_end(self):
+        sc3, _t, clock = device()
+        j = W.Journal()
+        run(sc3, clock, [("gate.ratio", 2)], journal=j)
+        self.assertEqual(j.entries, [])
+
+    def test_pacer_split_wait_and_mark(self):
+        c = Clock(100.0)
+        p = W.Pacer(0.5, clock=c, sleep=c.sleep)
+        p.wait()
+        self.assertIsNone(p.last)
+        p.mark()
+        self.assertEqual(p.last, 100.0)
+        c.t = 100.2
+        p.wait()
+        self.assertAlmostEqual(c.t, 100.5)
+        self.assertEqual(p.last, 100.0)
+
+    def test_check_live_called_in_check_types_snapshot_and_before_readback(self):
+        sc3, _t, clock = device()
+        with self.assertRaises(W.WriteRefused):
+            run(sc3, clock, [("mic.trim", 1)], live=[Live.OFF, Live.ON])  # check_types
+        sc3, _t, clock = device()
+        with self.assertRaises(W.WriteRefused):
+            run(sc3, clock, [("mic.trim", 1)], live=[Live.OFF, Live.OFF, Live.ON])  # snapshot
+        sc3, _t, clock = device()
+        j = W.Journal()
+        with self.assertRaises(W.WriteRefused):
+            run(sc3, clock, [("mic.trim", 1)], live=[Live.OFF, Live.OFF, Live.OFF, Live.OFF, Live.ON], journal=j)
+        self.assertEqual([(e["op"], e.get("readback")) for e in j.entries], [("intent", None), ("write", None)])
+
+
+class Track2B(unittest.TestCase):
+    """Tier 1/2, DRC group frames (LEN=5/7), взаимоисключение, сторож бюджета DSP (0x02), eq.on/pregain."""
+
+    def _full_nodes(self, over=None):
+        base = {
+            **state(),
+            W.PITCH: [0, -55],
+            W.AUTOTUNE: [0, ord("C"), ord("n"), 5],
+            W.VC: [0, 100, 100],
+            W.VC_PRO: [0, 100, 100],
+            W.ECHO: [0, 4000, 1000, 150, 1, 300],
+            W.REVERB: [0, 100, 20, 50, 50, 50, 0],
+            W.PLATE_REVERB: [0, 8000, 0, 20, 50, 50, 50, 20],
+            W.FREQ_SHIFTER: [0, 0],
+            W.HOWLING: [0, 1],
+            W.MUSIC_GATE: [0, -5000, 2, 4, 90],
+            W.DRC_MON: [0, 2000, 0, 717, 717, -2000, -1800, -1200, 2, 3, 4, 5, 5, 5, 100, 100, 100, 4096, 4096],
+            W.DRC_REC: [0, 2000, 0, 717, 717, -2000, -1800, -1200, 2, 3, 4, 5, 5, 5, 100, 100, 100, 4096, 4096],
+            W.USB_MASTER_TRIM: [1, 0, 4096],
+        }
+        if over:
+            base.update(over)
+        return base
+
+    def test_eq_on_and_pregain_tier1(self):
+        self.assertEqual(W.target("eq.on", "off").value, 0)
+        self.assertEqual(W.target("eq.pregain", -12).value, -3072)
+        self.assertEqual(W.target("eq.pregain", 6).value, 1536)
+        for bad in (-12.5, 6.5):
+            with self.assertRaises(W.WriteError):
+                W.target("eq.pregain", bad)
+        sc3, t, clock = device()
+        run(sc3, clock, [("eq.pregain", -3), ("eq.on", "on")])
+        self.assertEqual(t.nodes[W.VOICE_EQ][1], -768)
+
+    def test_drc_group_roundtrip_journal_and_undo(self):
+        nodes = self._full_nodes()
+        # Кадры групп DRC: LEN=5 (q, pregain), LEN=7 (threshold, ratio, attack, release)
+        qf = W.target("drc_mon.q", (0.8, 1.0)).frame
+        self.assertEqual((qf[2], qf[3], qf[4], len(qf)), (W.DRC_MON, 5, 3, 10))
+        tf = W.target("drc_mon.threshold", (-24, -18, -10)).frame
+        self.assertEqual((tf[2], tf[3], tf[4], len(tf)), (W.DRC_MON, 7, 4, 12))
+        for key, bad in (("drc_mon.q", (0.8,)), ("drc_mon.q", (0.1, 1.0)), ("drc_mon.q", "12"),
+                         ("drc_mon.threshold", (-24, -18)), ("drc_mon.threshold", (-90, -18, -10)),
+                         ("drc_mon.pregain", (7, 0))):
+            with self.subTest(key=key, bad=bad), self.assertRaises(W.WriteError):
+                W.target(key, bad)
+        sc3, t, clock = device(nodes=nodes)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "writes.jsonl"
+            run(sc3, clock, [("drc_mon.q", (0.8, 1.0)), ("drc_mon.threshold", (-24, -20, -10))],
+                journal=W.Journal(path), allowed_tier="dsp_full")
+            self.assertEqual(t.nodes[W.DRC_MON][3:5], [819, 1024])
+            self.assertEqual(t.nodes[W.DRC_MON][5:8], [-2400, -2000, -1000])
+            undo = W.undo_writes(W.last_session(path))
+            self.assertEqual([(w.param.key, w.value, w.expect) for w in undo],
+                             [("drc_mon.threshold", (-2000, -1800, -1200), (-2400, -2000, -1000)),
+                              ("drc_mon.q", (717, 717), (819, 1024))])
+            clock.t += 10
+            run(sc3, clock, undo, journal=W.Journal(path), allowed_tier="dsp_full")
+            self.assertEqual(t.nodes[W.DRC_MON][3:8], nodes[W.DRC_MON][3:8])
+
+    def test_tier_enforcement_in_plan_and_apply(self):
+        sc3, t, clock = device(nodes=self._full_nodes())
+        with self.assertRaises(W.WriteError):
+            run(sc3, clock, [("mic.trim", 1)], allowed_tier="off")
+        with self.assertRaises(W.WriteError):
+            run(sc3, clock, [("pitch.on", 1)], allowed_tier="dsp_safe")
+        self.assertEqual(t.sent, [])
+        # dsp_full разрешает Tier 2
+        run(sc3, clock, [("autotune.key", "X"), ("autotune.snap", "l"), ("echo.max_delay", 400),
+                         ("usb.master_trim", 6)], allowed_tier="dsp_full")
+        self.assertEqual(t.nodes[W.AUTOTUNE][1:3], [ord("X"), ord("l")])
+        self.assertEqual(t.nodes[W.ECHO][5], 400)
+        self.assertEqual(t.nodes[W.USB_MASTER_TRIM][2], W.q12(6))
+        with self.assertRaises(W.WriteError):
+            W.target("usb.master_trim", 6.5)
+        with self.assertRaises(W.WriteError):
+            W.target("echo.max_delay", 501)
+        with self.assertRaises(W.WriteError):
+            W.target("autotune.key", "H")
+        with self.assertRaises(W.WriteError):
+            W.target("autotune.snap", "x")
+
+    def test_mutual_exclusion(self):
+        # Включение autotune.on автоматически гасит pitch.on, vc.on, vcpro.on ДО включения autotune
+        nodes = self._full_nodes(
+            {W.PITCH: [1, -55], W.VC: [1, 80, 80], W.VC_PRO: [1, 90, 110], W.AUTOTUNE: [0, ord("C"), ord("n"), 5]}
+        )
+        plan = W.plan_write([("autotune.on", 1)], nodes, allowed_tier="dsp_full")
+        self.assertEqual([(w.param.key, w.value) for w in plan.writes],
+                         [("pitch.on", 0), ("vc.on", 0), ("vcpro.on", 0), ("autotune.on", 1)])
+        # Явный конфликт в одном плане отклоняется
+        with self.assertRaises(W.WriteError):
+            W.plan_write([("autotune.on", 1), ("pitch.on", 1)], nodes, allowed_tier="dsp_full")
+        # В обратную сторону: включение pitch.on на подделке гасит autotune.on ДО включения pitch.on
+        nodes2 = self._full_nodes({W.AUTOTUNE: [1, ord("C"), ord("n"), 5]})
+        low_cpu = b"\xff" + (100).to_bytes(2, "little") + (200).to_bytes(2, "little") + b"\x00" + (320).to_bytes(2, "little") * 2
+        sc3, t, clock = device(nodes=nodes2, blocks={0x02: low_cpu})
+        run(sc3, clock, [("pitch.on", 1)], allowed_tier="dsp_full")
+        self.assertEqual([(f[2], f[4], f[5]) for f in writes_sent(t)],
+                         [(W.AUTOTUNE, 0, 0), (W.PITCH, 0, 1)])
+        self.assertEqual((t.nodes[W.AUTOTUNE][0], t.nodes[W.PITCH][0]), (0, 1))
+
+    def test_cpu_and_ram_budget_guard(self):
+        # 278/320 = 86.875% CPU; reverb +8.0% -> 94.875% > 92.0% -> отказ до первого кадра записи
+        sc3, t, clock = device(nodes=self._full_nodes())
+        with self.assertRaises(W.WriteError) as cm:
+            run(sc3, clock, [("reverb.on", 1)], allowed_tier="dsp_full")
+        self.assertIn("превышен бюджет DSP", str(cm.exception))
+        self.assertEqual(writes_sent(t), [])
+        # Переполнение RAM: 270/320 = 84.375%, pitch +40KB -> 310/320 = 96.875% > 88.0%
+        high_ram = b"\xff" + (270).to_bytes(2, "little") + (100).to_bytes(2, "little") + b"\x00" + (320).to_bytes(2, "little") * 2
+        sc3, t, clock = device(nodes=self._full_nodes(), blocks={0x02: high_ram})
+        with self.assertRaises(W.WriteError) as cm:
+            run(sc3, clock, [("pitch.on", 1)], allowed_tier="dsp_full")
+        self.assertIn("превышен бюджет DSP", str(cm.exception))
+        self.assertEqual(writes_sent(t), [])
+        # Нечитаемый 0x02 блокирует тяжёлые эффекты
+        sc3, t, clock = device(nodes=self._full_nodes(), silent={0x02})
+        with self.assertRaises(W.WriteError) as cm:
+            run(sc3, clock, [("autotune.on", 1)], allowed_tier="dsp_full")
+        self.assertIn("0x02", str(cm.exception))
+        self.assertEqual(writes_sent(t), [])
+        # Проверка estimate_budget с взаимоисключением (pitch -4% CPU/-40KB, autotune +7% CPU/+33KB)
+        qd = {"mcps": 272, "cpu_mhz": 320, "ram_kb": 180, "ram_max_kb": 320}
+        nodes_pitch_on = self._full_nodes({W.PITCH: [1, -55]})
+        cpu_pct, ram_pct = W.estimate_budget([("autotune.on", 1)], nodes_pitch_on, qd)
+        self.assertAlmostEqual(cpu_pct, 85.0 + 3.0)
+        self.assertAlmostEqual(ram_pct, (173.0 / 320.0) * 100.0)
+
+    def test_music_gate_release_bracketing(self):
+        nodes = self._full_nodes({W.MUSIC_GATE: [1, -5000, 2, 4, 90]})
+        plan = W.plan_write([("music_gate.release", 120)], nodes, allowed_tier="dsp_full")
+        self.assertEqual([(w.param.key, w.value) for w in plan.writes],
+                         [("music_gate.on", 0), ("music_gate.release", 120), ("music_gate.on", 1)])
 
 
 if __name__ == "__main__":

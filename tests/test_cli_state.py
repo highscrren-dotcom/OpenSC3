@@ -13,8 +13,6 @@ from opensc3.model import Link, Live
 from opensc3.pipewire import Sc3Nodes
 from tests.fake import FakeTransport
 
-Sc3.DELAY = 0
-
 
 class State(unittest.TestCase):
     def run_state(self, live, link=Link.CONNECTED, nodes=None, muted=None):
@@ -22,11 +20,12 @@ class State(unittest.TestCase):
 
         def fake_open():
             opened.append(1)
-            return Sc3(FakeTransport())
+            return Sc3(FakeTransport(), delay=0)
 
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch("opensc3.obs.live_status", return_value=live), \
                 mock.patch("opensc3.guard.default_stamp", return_value=Path(d) / "acp-last"), \
+                mock.patch("opensc3.ipc.default_socket_path", return_value=Path(d) / "no-sc3d.sock"), \
                 mock.patch("opensc3.hotplug.probe", return_value=(link, "/dev/bus/usb/003/007")), \
                 mock.patch("opensc3.pipewire.find_sc3", return_value=nodes), \
                 mock.patch("opensc3.pipewire.get_mute", return_value=muted), \

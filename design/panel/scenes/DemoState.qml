@@ -57,10 +57,35 @@ QtObject {
         { name: "Без обработки", note: "чистый сигнал микрофона" }
     ]
 
+    // --- Track 2D stubs (Backend properties planned for full DSP/config/daemon integration)
+    readonly property string writeTier: "off"
+    readonly property string lang: "ru"
+    readonly property int dspLoadPct: 74
+    readonly property int dspRamPct: 59
+    readonly property bool doubleProcessingWarning: false
+    readonly property bool daemonConnected: false
+    readonly property bool factoryAvailable: false
+    readonly property var config: ({})
+    readonly property var voices: []
+    readonly property var profileErrors: ({})
+    readonly property bool abActive: false
+
     function refresh() {}
     function toggleMicMute() {}
     function setMicTrim(db) { trimMic = db; }
     function setWriteEnabled(on) { writeEnabled = on; }
     function profileAction(action) {}
     function stopWrite() {}
+    function tr(k) { return k; }
+    function patchParams(c) {}
+    function applyProfile(s) {}
+    function saveProfile(s, t) {}
+    function deleteProfile(s) {}
+    function abToggle() {}
+    function captureFactory() {}
+    function setWriteTier(t) {}
+    function updateConfig(p) {}
+    function setLanguage(l) {}
+    function requestSectionNodes(s) {}
+    function clearNote() {}
 }

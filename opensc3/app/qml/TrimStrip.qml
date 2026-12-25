@@ -1,26 +1,31 @@
 import QtQuick
 
-// Thin strip under the body, outside it (owner's choice after v1): the software trims
-// for MIC and LINE IN sit right under their channel columns, so the body itself stays
-// exactly like a real SC3. HEADPHONE and LINE OUT columns say they live on the body.
-// Positions follow the panel's channel columns: `panelX` is the strip's x inside the
-// panel's coordinate system (the strip is usually inset from the body's edges).
-//
-// MIC trim is written to the SC3 (mic.trim, node 0xAC: to the PC only, after the fader;
-// docs/WRITE.md): turned off air, with the write fuse on (header gear), it asks the backend,
-// which writes on the next poll slot and reads back. LINE IN stays off until its path to the
-// PC (node 0xAE) is proven.
+// Thin strip under the body, outside it: software trims for MIC (0xAC) and LINE IN (0xAE),
+// hardware-only captions for HEADPHONE/LINE OUT, plus compact DSP load pill, A/B toggle,
+// and Mix/Routing drawer toggle button.
 Rectangle {
     id: strip
     required property Tokens theme
-    required property QtObject sc3     // Backend (app) or DemoState (mock-ups): same shape
+    required property QtObject sc3
     required property real panelW
     property real panelX: 0
     property var keyX: [0.291, 0.430, 0.570, 0.709]
-    property string forcedTip: ""      // mock-ups and screenshots: tooltip without a press
+    property string forcedTip: ""
+    property bool routingOpen: false
+    signal routingClicked()
 
-    readonly property bool frozen: sc3.frozen          // on air (or unknown): nothing may change the SC3
+    function t(k, fallback) {
+        void(strip.sc3.lang);
+        const s = strip.sc3 && strip.sc3.tr ? strip.sc3.tr(k) : k;
+        return (!s || s === k) && fallback !== undefined ? fallback : s;
+    }
+
+    readonly property bool frozen: sc3.frozen
     readonly property bool offline: !sc3.connected
+    readonly property bool writable: (sc3.writeTier || "off") !== "off"
+    readonly property int cpuPct: sc3.dspLoadPct !== undefined ? sc3.dspLoadPct : -1
+    readonly property bool abOn: !!sc3.abActive
+
     function cx(f) { return f * panelW - panelX; }
     function known(name) { return !(sc3.unknown && sc3.unknown[name] === true); }
 
@@ -37,13 +42,11 @@ Rectangle {
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
     }
 
-    // Left end, under the ELECTRIC column: what these knobs are and, while the fuse is off,
-    // that turning them does nothing (DECISIONS.md, 4: writing is the owner's switch).
-    readonly property string captionNote: strip.offline || strip.frozen || strip.sc3.writeEnabled
-                                          ? "" : "запись в SC3 выключена"
+    readonly property string captionNote: strip.offline || strip.frozen || strip.writable
+                                          ? "" : strip.t("trim.write_off", "запись выключена")
     Caption {
         x: strip.cx(0.062)
-        text: "Поправка к ползункам"
+        text: strip.sc3.lang === "en" ? "Fader trims" : "Поправка к ползункам"
         anchors.verticalCenterOffset: strip.captionNote !== "" ? -7 : 0
     }
     Caption {
@@ -55,7 +58,7 @@ Rectangle {
         anchors.verticalCenterOffset: 8
     }
 
-    // MIC: the trim the app writes.
+    // MIC (0xAC)
     Item {
         id: micCell
         readonly property real column: strip.cx(strip.keyX[0])
@@ -64,7 +67,7 @@ Rectangle {
         height: strip.height
         TrimKnob {
             id: micKnob
-            objectName: "trimMic"            // tests find it by name
+            objectName: "trimMic"
             theme: strip.theme
             anchors.verticalCenter: parent.verticalCenter
             opacity: strip.frozen || strip.offline ? 0.45 : 1
@@ -73,7 +76,7 @@ Rectangle {
             db: strip.sc3.trimMic
             known: strip.known("trimMic")
             interactive: known && !strip.frozen && !strip.offline
-            writable: strip.sc3.writeEnabled
+            writable: strip.writable
             pending: strip.sc3.trimMicPending
             onChangeRequested: v => strip.sc3.setMicTrim(v)
             onRefused: strip.showTip("trim-off")
@@ -83,12 +86,12 @@ Rectangle {
             visible: strip.frozen
             theme: strip.theme
             size: 18
-            x: -width - 8                 // left of the knob
+            x: -width - 8
             anchors.verticalCenter: parent.verticalCenter
         }
     }
 
-    // LINE IN: not yet - its path to the PC is a guess until a probe proves it.
+    // LINE IN (0xAE) — unlocked when writeTier !== "off" with unverified-probe warning tooltip
     Item {
         id: lineCell
         readonly property real column: strip.cx(strip.keyX[1])
@@ -97,30 +100,33 @@ Rectangle {
         height: strip.height
         TrimKnob {
             id: lineKnob
+            objectName: "trimLineIn"
             theme: strip.theme
             anchors.verticalCenter: parent.verticalCenter
-            opacity: 0.45
+            opacity: strip.frozen || strip.offline || !strip.writable ? 0.55 : 1
             knobSize: 24
             textSize: 13
-            known: false
-            blank: "LINE IN — позже"
-        }
-        MouseArea {
-            anchors.fill: lineKnob
-            hoverEnabled: true
-            acceptedButtons: Qt.NoButton
-            onContainsMouseChanged: strip.hover(containsMouse, "trim-linein")
+            db: strip.sc3.trimLineIn
+            known: strip.known("trimLineIn")
+            interactive: known && !strip.frozen && !strip.offline
+            writable: strip.writable
+            onChangeRequested: v => {
+                if (strip.sc3 && strip.sc3.patchParams)
+                    strip.sc3.patchParams([["line.trim", v]]);
+            }
+            onRefused: strip.showTip("trim-off")
+            onHoveredChanged: strip.hover(hovered, "trim-linein")
         }
         LockBadge {
             visible: strip.frozen
             theme: strip.theme
             size: 18
-            x: -width - 8                 // left of the knob
+            x: -width - 8
             anchors.verticalCenter: parent.verticalCenter
         }
     }
 
-    // HEADPHONE and LINE OUT: no software control, say so quietly.
+    // HEADPHONE and LINE OUT: hardware only
     Repeater {
         model: strip.frozen ? [] : [2, 3]
         delegate: Row {
@@ -137,24 +143,131 @@ Rectangle {
                 strokePath: Icons.lockStroke
                 fillPath: Icons.lockFill
             }
-            Caption { text: "на корпусе" }
+            Caption { text: strip.t("trim.hw_only", "на корпусе") }
         }
     }
 
-    // On air: why everything is locked, under the HEADPHONE / LINE OUT columns.
+    // On air notice
     Caption {
         visible: strip.frozen
         x: strip.cx(0.515)
-        text: strip.sc3.live === "on" ? "Идёт эфир — во время эфира изменения выключены"
-                                      : "Эфир не определён — изменения выключены"
+        text: strip.sc3.live === "on"
+              ? (strip.sc3.lang === "en" ? "On air — writes disabled" : "Идёт эфир — запись выключена")
+              : (strip.sc3.lang === "en" ? "Live unknown — writes disabled" : "Эфир не определён — запись выключена")
         color: strip.theme.headerText
     }
 
-    // Tooltips above the strip (over the panel's bottom edge): hover, or a refused turn.
+    // Right-side controls: DSP load pill, A/B toggle, Mix/Routing button
+    Row {
+        id: rightTools
+        anchors.right: parent.right
+        anchors.rightMargin: 10
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 6
+
+        // DSP XX% pill (amber > 85%, red > 92%; hidden when < 0)
+        Rectangle {
+            id: dspPill
+            objectName: "dspLoadPill"
+            visible: strip.cpuPct >= 0
+            height: 24
+            width: dspTxt.implicitWidth + 14
+            radius: 12
+            readonly property bool hot: strip.cpuPct > 92
+            readonly property bool warm: strip.cpuPct > 85
+            color: hot ? Qt.alpha(strip.theme.warn, 0.18)
+                 : warm ? Qt.alpha(strip.theme.accent, 0.18)
+                 : strip.theme.headerChip
+            border.width: 1
+            border.color: hot ? Qt.alpha(strip.theme.warn, 0.75)
+                        : warm ? Qt.alpha(strip.theme.accent, 0.75)
+                        : strip.theme.headerChipBorder
+            Text {
+                id: dspTxt
+                anchors.centerIn: parent
+                text: "DSP " + strip.cpuPct + "%"
+                color: dspPill.hot ? strip.theme.warn
+                     : dspPill.warm ? strip.theme.accent
+                     : strip.theme.stripText
+                font.family: strip.theme.fontValue
+                font.pixelSize: strip.theme.uiTextSize - 2
+                font.bold: dspPill.warm || dspPill.hot
+                font.features: { "tnum": 1 }
+            }
+        }
+
+        // A/B toggle button
+        Rectangle {
+            id: abBtn
+            objectName: "abToggle"
+            height: 24
+            width: abTxt.implicitWidth + 14
+            radius: strip.theme.uiRadius === 0 ? 0 : 4
+            opacity: strip.offline || strip.frozen || !strip.writable ? 0.45 : 1
+            color: strip.abOn ? Qt.alpha(strip.theme.accent, 0.2)
+                 : abArea.containsMouse ? strip.theme.menuHover : strip.theme.headerChip
+            border.width: 1
+            border.color: strip.abOn ? strip.theme.accent : strip.theme.headerChipBorder
+            Accessible.role: Accessible.Button
+            Accessible.name: strip.t("trim.ab", "A/B")
+            Text {
+                id: abTxt
+                anchors.centerIn: parent
+                text: strip.t("trim.ab", "A/B")
+                color: strip.abOn ? strip.theme.accent : strip.theme.headerText
+                font.family: strip.theme.fontUi
+                font.pixelSize: strip.theme.uiTextSize - 2
+                font.bold: true
+            }
+            MouseArea {
+                id: abArea
+                anchors.fill: parent
+                enabled: !strip.offline && !strip.frozen && strip.writable
+                hoverEnabled: true
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                    if (strip.sc3 && strip.sc3.abToggle) strip.sc3.abToggle();
+                }
+            }
+        }
+
+        // Mix / Routing button
+        Rectangle {
+            id: mixBtn
+            objectName: "mixButton"
+            height: 24
+            width: mixTxt.implicitWidth + 16
+            radius: strip.theme.uiRadius === 0 ? 0 : 4
+            color: strip.routingOpen ? Qt.alpha(strip.theme.accent, 0.2)
+                 : mixArea.containsMouse ? strip.theme.menuHover : strip.theme.headerChip
+            border.width: 1
+            border.color: strip.routingOpen ? strip.theme.accent : strip.theme.headerChipBorder
+            Accessible.role: Accessible.Button
+            Accessible.name: strip.t("trim.mix", "Микс")
+            Text {
+                id: mixTxt
+                anchors.centerIn: parent
+                text: strip.t("trim.mix", "Микс")
+                color: strip.routingOpen ? strip.theme.accent : strip.theme.headerText
+                font.family: strip.theme.fontUi
+                font.pixelSize: strip.theme.uiTextSize - 2
+                font.bold: strip.routingOpen
+            }
+            MouseArea {
+                id: mixArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: strip.routingClicked()
+            }
+        }
+    }
+
+    // Tooltips above the strip
     property string hoverTip: ""
     property string pressTip: ""
     readonly property string tipId: forcedTip !== "" ? forcedTip : pressTip !== "" ? pressTip
-                                  : micKnob.dragging ? "" : hoverTip
+                                  : micKnob.dragging || lineKnob.dragging ? "" : hoverTip
     function hover(on, id) {
         if (on)
             hoverTip = id;
@@ -172,14 +285,25 @@ Rectangle {
     }
     function tipInfo(id) {
         switch (id) {
-        case "trim-off": return { cell: micCell, lock: true, title: "Запись в SC3 выключена — включите в настройках",
-                                  text: "шестерёнка в шапке → «Разрешить запись в SC3»" };
-        case "trim-mic": return strip.sc3.writeEnabled && micKnob.interactive
-                         ? { cell: micCell, lock: false, title: "Поправка MIC — в ПК, после ползунка",
-                             text: "тяните вверх-вниз или крутите колёсиком, шаг 0,5 дБ\n"
-                                   + "двойной щелчок — 0 дБ · в наушниках не слышно" } : null;
-        case "trim-linein": return { cell: lineCell, lock: true, title: "Поправка LINE IN — позже",
-                                     text: "путь LINE IN в ПК (узел 0xAE) ещё не проверен пробой" };
+        case "trim-off": return {
+            cell: micCell, lock: true,
+            title: strip.sc3.lang === "en" ? "SC3 writing is off — enable in Settings" : "Запись в SC3 выключена — включите в настройках",
+            text: strip.sc3.lang === "en" ? "gear icon in header → Write tier" : "шестерёнка в шапке → Уровень записи"
+        };
+        case "trim-mic": return strip.writable && micKnob.interactive ? {
+            cell: micCell, lock: false,
+            title: strip.sc3.lang === "en" ? "MIC trim — to PC, after fader" : "Поправка MIC — в ПК, после ползунка",
+            text: strip.sc3.lang === "en"
+                  ? "drag up/down or scroll wheel, step 0.5 dB\ndouble click — 0 dB · not heard in headphones"
+                  : "тяните вверх-вниз или крутите колёсиком, шаг 0,5 дБ\nдвойной щелчок — 0 дБ · в наушниках не слышно"
+        } : null;
+        case "trim-linein": return {
+            cell: lineCell, lock: !strip.writable,
+            title: strip.sc3.lang === "en" ? "LINE IN trim (0xAE) — DAC only on V22" : "Поправка LINE IN (0xAE) — в V22 не в USB",
+            text: strip.sc3.lang === "en"
+                  ? "V22 routes 0xAE to internal DAC only, not USB capture · step 0.5 dB"
+                  : "в стоке V22 узел 0xAE не влияет на захват USB (только DAC) · шаг 0,5 дБ"
+        };
         }
         return null;
     }
@@ -194,7 +318,7 @@ Rectangle {
         lock: info ? info.lock : false
         title: info ? info.title : ""
         text: info ? info.text : ""
-        x: cell.x + 12 - width / 2          // arrow at the knob's centre
+        x: cell.x + 12 - width / 2
         y: -height - 4
     }
 }

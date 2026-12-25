@@ -26,9 +26,11 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,11 +40,13 @@ PKG = Path(__file__).resolve().parent
 ROOT = PKG.parent                                  # каталог с исходниками (git): data/, udev/
 DESKTOP = ROOT / "data" / f"{APP_ID}.desktop"
 APP_ICON = ROOT / "data" / f"{APP_ID}.svg"
+DAEMON_UNIT = ROOT / "packaging" / "systemd" / "sc3d.service"
 TRAY_ICONS = PKG / "app" / "icons"                 # sc3-<состояние>-<px>.svg
 TRAY_SIZES = (22, 32)
 HEADER = "# Поставил `sc3 install` (OpenSC3); убрать — `sc3 uninstall`. Изменённый здесь файл они не трогают."
 # Desktop Entry Spec, «The Exec key»: аргумент с этими знаками — в двойных кавычках
 EXEC_RESERVED = frozenset(" \t\"'\\><~|&;$*?#()`")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CACHES = (  # (подкаталог $XDG_DATA_HOME, файл кэша, программа, её ключи)
     ("applications", "mimeinfo.cache", "update-desktop-database", ("-q",)),
     ("icons/hicolor", "icon-theme.cache", "gtk-update-icon-cache", ("-q", "-f", "-t")),
@@ -100,6 +104,49 @@ def launcher(which: Callable[[str], str | None] = shutil.which,
     return [python or "python3", "-m", f"{APP_ID}.app"], ROOT
 
 
+def daemon_launcher(which: Callable[[str], str | None] = shutil.which,
+                    python: str = sys.executable) -> tuple[list[str], Path | None]:
+    """Рабочий запуск службы `sc3d`: бинарник из PATH или `python3 -m opensc3.daemon` из исходников."""
+    exe = which("sc3d")
+    if exe:
+        return [os.path.abspath(exe)], None
+    return [python or "python3", "-m", f"{APP_ID}.daemon"], ROOT
+
+
+def _systemd_exec_line(argv: list[str]) -> str:
+    out = []
+    for arg in argv:
+        arg = _no_newline(arg).replace("%", "%%")
+        if any(c in " \t\"'\\" for c in arg):
+            arg = '"' + "".join("\\" + c if c in '"\\' else c for c in arg) + '"'
+        out.append(arg)
+    return " ".join(out)
+
+
+def daemon_unit(template: str, exec_value: str, workdir: Path | None) -> str:
+    """`packaging/systemd/sc3d.service` с рабочим `ExecStart=` (и `WorkingDirectory=` при запуске из исходников)."""
+    out, seen, in_service = [HEADER], False, False
+    for line in template.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_service = stripped == "[Service]"
+            out.append(line)
+            continue
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+        if in_service and key == "ExecStart":
+            seen = True
+            out.append("ExecStart=" + exec_value)
+            if workdir is not None:
+                out.append("WorkingDirectory=" + _no_newline(str(workdir)))
+        elif in_service and key == "WorkingDirectory":
+            continue
+        else:
+            out.append(line)
+    if not seen:
+        raise InstallError(f"в {DAEMON_UNIT} нет строки ExecStart=")
+    return "\n".join(out) + "\n"
+
+
 def _no_newline(s: str) -> str:
     if "\n" in s or "\r" in s:
         raise InstallError(f"перевод строки в пути — в .desktop его не записать: {s!r}")
@@ -121,15 +168,20 @@ def exec_line(argv: list[str]) -> str:
 def desktop_entry(template: str, exec_value: str, workdir: Path | None, *, autostart: bool = False) -> str:
     """data/opensc3.desktop с рабочим Exec= (и Path=, если запуск из исходников). Автозапуск — с --tray и без
     StartupNotify: окна нет, курсор «занят» ждал бы его до тайм-аута."""
-    out, seen = [HEADER], False
+    out, seen, in_entry = [HEADER], False, False
     for line in template.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_entry = stripped == "[Desktop Entry]"
+            out.append(line)
+            continue
         key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
-        if key == "Exec":
+        if in_entry and key == "Exec":
             seen = True
             out.append("Exec=" + exec_value + (" --tray" if autostart else ""))
             if workdir is not None:
                 out.append("Path=" + _no_newline(str(workdir)).replace("\\", "\\\\"))
-        elif key in ("Path", "TryExec") or (autostart and key in ("StartupNotify", "X-KDE-StartupNotify")):
+        elif in_entry and (key in ("Path", "TryExec") or (autostart and key in ("StartupNotify", "X-KDE-StartupNotify"))):
             continue
         else:
             out.append(line)
@@ -138,7 +190,7 @@ def desktop_entry(template: str, exec_value: str, workdir: Path | None, *, autos
     return "\n".join(out) + "\n"
 
 
-def plan(*, autostart: bool = False, env: Mapping[str, str] = os.environ,
+def plan(*, autostart: bool = False, daemon: bool = False, env: Mapping[str, str] = os.environ,
          which: Callable[[str], str | None] = shutil.which, python: str = sys.executable) -> Plan:
     """Что и куда ставить. Ничего не пишет."""
     for src in (DESKTOP, APP_ICON):
@@ -164,6 +216,14 @@ def plan(*, autostart: bool = False, env: Mapping[str, str] = os.environ,
     if autostart:
         items.append(Item(config / "autostart" / f"{APP_ID}.desktop",
                           desktop_entry(template, ex, workdir, autostart=True).encode("utf-8"), "автозапуск в трей"))
+    if daemon:
+        if not DAEMON_UNIT.is_file():
+            raise InstallError(f"нет шаблона службы {DAEMON_UNIT}")
+        d_argv, d_workdir = daemon_launcher(which, python)
+        d_exec = _systemd_exec_line(d_argv)
+        d_text = daemon_unit(DAEMON_UNIT.read_text(encoding="utf-8"), d_exec, d_workdir)
+        items.append(Item(config / "systemd" / "user" / "sc3d.service",
+                          d_text.encode("utf-8"), "служба пользователя sc3d"))
     return Plan(tuple(items), manifest_path(env), (data, config), ex, workdir)
 
 
@@ -183,21 +243,37 @@ def _state(p: Path) -> str | None:
 
 
 def _inside(p: Path, roots: tuple[Path, ...]) -> bool:
-    return any(p.is_relative_to(r) for r in roots)
+    if not p.is_absolute() or ".." in p.parts:
+        return False
+    try:
+        canon = p.parent.resolve(strict=False) / p.name
+        return any(canon.is_relative_to(r.resolve(strict=False)) for r in roots)
+    except OSError:
+        return False
 
 
 def read_manifest(path: Path) -> dict:
     """{"files": {путь: sha256}, "dirs": [созданные нами каталоги]}; нет файла — пустой."""
-    if not path.exists():
+    if not os.path.lexists(path):
         return {"files": {}, "dirs": []}
+    if path.is_symlink() or not path.is_file():
+        raise InstallError(f"манифест {path} — не обычный файл (ссылка?): не трогаю")
     try:
         m = json.loads(path.read_text(encoding="utf-8"))
         files, dirs = m["files"], m.get("dirs", [])
         if not isinstance(files, dict) or not isinstance(dirs, list):
             raise TypeError("files — не словарь или dirs — не список")
+        for k, v in files.items():
+            if not isinstance(k, str):
+                raise TypeError(f"путь в files — не строка: {k!r}")
+            if not isinstance(v, str) or not SHA256_RE.fullmatch(v):
+                raise ValueError(f"плохой sha256 для {k!r}: {v!r}")
+        for d in dirs:
+            if not isinstance(d, str):
+                raise TypeError(f"каталог в dirs — не строка: {d!r}")
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise InstallError(f"манифест {path} не читается ({e}) — ничего не трогаю, разберись руками") from None
-    return {"files": {str(k): str(v) for k, v in files.items()}, "dirs": [str(d) for d in dirs]}
+    return {"files": dict(files), "dirs": list(dirs)}
 
 
 def _mkdirs(d: Path) -> set[str]:
@@ -212,9 +288,16 @@ def _mkdirs(d: Path) -> set[str]:
 
 def _put(path: Path, data: bytes) -> set[str]:
     made = _mkdirs(path.parent)
-    tmp = path.with_name(f".{path.name}.{APP_ID}-tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)  # атомарно: на месте либо старый файл, либо новый
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.{APP_ID}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)  # атомарно: на месте либо старый файл, либо новый
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
     return made
 
 
@@ -299,9 +382,11 @@ def install(p: Plan, *, dry_run: bool = False, out: Out = print, which: Callable
 def uninstall(manifest: Path, *, env: Mapping[str, str] = os.environ, dry_run: bool = False, out: Out = print,
               which: Callable[[str], str | None] = shutil.which, run=subprocess.run) -> int:
     """Убрать ровно поставленное по манифесту и только неизменённое; созданные нами каталоги — если опустели."""
-    if not manifest.exists():
+    if not os.path.lexists(manifest):
         out(f"убирать нечего: нет манифеста {manifest} (sc3 install не запускался или всё уже убрано)")
         return 0
+    if manifest.is_symlink() or not manifest.is_file():
+        raise InstallError(f"манифест {manifest} — не обычный файл (ссылка?): не трогаю")
     m = read_manifest(manifest)
     roots = (data_home(env), config_home(env))
     out(("сухой прогон — ничего не удаляю. " if dry_run else "") + f"по манифесту {manifest}:")
@@ -321,7 +406,8 @@ def uninstall(manifest: Path, *, env: Mapping[str, str] = os.environ, dry_run: b
         return 0
     for path in gone:
         path.unlink()
-    manifest.unlink()
+    if not manifest.is_symlink() and manifest.is_file():
+        manifest.unlink()
     for d in sorted(m["dirs"], key=lambda x: len(Path(x).parts), reverse=True):
         if _inside(Path(d), roots):
             with contextlib.suppress(OSError):  # только пустой: rmdir не удаляет каталог с чужими файлами

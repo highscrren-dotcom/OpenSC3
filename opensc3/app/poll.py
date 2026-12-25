@@ -39,11 +39,12 @@ MAX_FAILS = 3   # неудачи подряд → опрос выключен д
 # «Обновить» в опросе: чего нет в круге (0x02). Поправку MIC оно не перечитывает: её меняют только окно и CLI, а
 # CLI, пока окно держит SC3, к нему не попадёт — поправка читается в начале сессии и после записи.
 REFRESH = tuple(c for c in R.FULL_SET if c not in R.POLL_CYCLE and c not in R.DSP_NODES)
-META = ("preset", "preset_changed", "written")  # поля обновления не для Sc3State, а для бэкенда (подпись профиля)
+META = ("preset", "preset_changed", "written", "written_sid", "undo_sid", "poll_start")  # поля не для Sc3State
 _UNSET = object()
 TRIM_STEP = 0.5   # шаг ручки-поправки, дБ (границы — write.TRIM_DB)
 MUTE_DROP = 0.10  # с какого положения обнуление считается скачком MUTE, а не концом пути ползунка
 MUTE_SLACK = 0.1  # запас на дрожание слотов
+MUTE_EXTRA_MAX = 3.0  # потолок допуска задержки от refresh/перечитывания/короткой записи
 
 
 def cycle_gap(ctrl: int, cycle: tuple[int, ...] = R.POLL_CYCLE, interval: float = POLL_INTERVAL) -> float:
@@ -76,9 +77,15 @@ class MuteGuess:
         self.prev: float | None = None
         self.prev_at: float | None = None
         self.held: float | None = None   # положение колпачка до MUTE; None — догадки нет
+        self.extra: float = 0.0          # допуск на плановую задержку (refresh, перечитывание пресета, короткая запись)
+
+    def delay(self, seconds: float) -> None:
+        if self.prev is not None and seconds > 0:
+            self.extra = min(self.extra + seconds, MUTE_EXTRA_MAX)
 
     def feed(self, ch: Channel, now: float) -> Channel:
         prev, prev_at = self.prev, self.prev_at
+        extra, self.extra = self.extra, 0.0
         self.prev, self.prev_at = ch.fader, now
         if ch.fader is None:
             self.held = None
@@ -89,7 +96,7 @@ class MuteGuess:
                 return replace(ch, fader=self.held, muted=True, muted_guess=True)
             self.held = None
             return ch
-        if zero and prev is not None and prev >= MUTE_DROP and 0 <= now - prev_at <= self.max_gap:
+        if zero and prev is not None and prev >= MUTE_DROP and 0 <= now - prev_at <= self.max_gap + extra:
             self.held = prev
             return replace(ch, fader=prev, muted=True, muted_guess=True)
         return ch
@@ -142,9 +149,15 @@ class Plan:
         self.reread(R.DSP_NODES, preset=True)
         return True
 
+    def delay_mute(self, seconds: float) -> None:
+        """Учесть плановую паузу опроса (внеочередной слот или короткая запись), чтобы догадка MUTE не сорвалась."""
+        for m in self.mute.values():
+            m.delay(seconds)
+
     def next(self) -> int:
         """Адрес для очередного слота."""
         if self.queue:
+            self.delay_mute(POLL_INTERVAL)
             return self.queue.pop(0)
         ctrl = R.POLL_CYCLE[self.turn % len(R.POLL_CYCLE)]
         self.turn += 1

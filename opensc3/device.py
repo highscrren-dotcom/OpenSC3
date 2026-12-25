@@ -21,8 +21,9 @@ __all__ = ["Sc3", "Sc3Busy"]
 class Sc3:
     DELAY, RETRIES = 0.010, 4  # измерено dank0i: 0 % потерь на 400 чтениях; 50 мс задержки теряют всё
 
-    def __init__(self, transport):
+    def __init__(self, transport, delay: float = DELAY):
         self.t = transport
+        self.DELAY = delay
         self.ok = self.fail = 0
         self.descriptor: bytes | None = None
         self.version: bytes | None = None
@@ -64,6 +65,8 @@ class Sc3:
 
     def verify(self) -> bytes:
         """Дескриптор, затем 0x00. Возвращает тело версии; чужая сборка — исключение."""
+        self._verified = False
+        self.version = None
         self.check_descriptor()
         self.version = self._read(0x00)
         if self.version != P.V22_VERSION:
@@ -120,6 +123,8 @@ class Sc3:
 
     def name(self, addr: int) -> str | None:
         self._need()
+        if not P.NODE_MIN <= addr <= P.NODE_MAX:
+            raise P.ProtocolError(f"узел {addr:#04x} вне {P.NODE_MIN:#04x}…{P.NODE_MAX:#04x}")
         i = addr - P.NODE_MIN + 1
         body = self._transact(P.name_frame(i), echo=i)
         return None if body is None else bytes(c for c in body[1:] if 32 <= c < 127).decode().strip() or None
@@ -151,7 +156,7 @@ class Sc3:
             res["nodes"][f"{addr:#04x}"] = {
                 "name": self.name(addr),
                 "type": types[k] if types and k < len(types) else None,
-                "raw": body.hex(" ") if body else None,
+                "raw": body.hex(" ") if body is not None else None,
                 "values": P.node_values(body) if body is not None else None,
             }
         res["counters"] = {"ok": self.ok, "fail": self.fail}

@@ -33,8 +33,10 @@ Item {
     Canvas {
         anchors.fill: parent
         anchors.margins: 1
-        visible: chassis.theme.grain > 0
+        visible: chassis.theme.effects && chassis.theme.grain > 0
         onPaint: {
+            if (!chassis.theme.effects || chassis.theme.grain <= 0)
+                return;
             const ctx = getContext("2d");
             const n = 128;
             const tile = ctx.createImageData(n, n);

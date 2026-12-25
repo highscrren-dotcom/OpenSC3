@@ -5,7 +5,18 @@ import unittest
 from opensc3 import protocol as P
 from opensc3.device import Sc3
 from opensc3.model import KEYS, VOICES, Link
-from opensc3.reader import ELECTRIC_KEYS, PANEL_ORDER, SDK_CIRCLE, VOICE_PITCH, line_in_fader, read_state
+from opensc3.reader import (
+    ELECTRIC_KEYS,
+    PANEL_ORDER,
+    POLL_CYCLE,
+    SDK_CIRCLE,
+    SECTION_NODES,
+    VOICE_PITCH,
+    line_in_fader,
+    read_blocks,
+    read_nodes,
+    read_state,
+)
 from tests.fake import FakeTransport
 
 Sc3.DELAY = 0
@@ -121,6 +132,45 @@ class Reader(unittest.TestCase):
         read_state(Sc3(t), now=0)
         for f in t.sent:
             P.check_frame(f)
+
+    def test_section_nodes_and_poll_cycle_unchanged(self):
+        self.assertEqual(POLL_CYCLE, (0x07, 0x85, 0x07, 0x86, 0x07, 0xB6))
+        self.assertEqual(set(SECTION_NODES), {"mic", "voice", "electric", "routing"})
+        self.assertEqual(SECTION_NODES["mic"], (0xA2, 0x82, 0xAC, 0xA5, 0x9E, 0x06, 0x07, 0x08))
+        self.assertEqual(SECTION_NODES["voice"], (0x85, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x83, 0x84))
+        self.assertEqual(SECTION_NODES["electric"], (0x86,))
+        self.assertEqual(
+            SECTION_NODES["routing"],
+            (0xAC, 0xAD, 0xAE, 0xAF, 0xB0, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xA0, 0xA1, 0xA6, 0x81, 0x9D, 0x9F),
+        )
+        for addrs in SECTION_NODES.values():
+            for a in addrs:
+                self.assertNotIn(a, P.NEVER)
+                self.assertNotIn(a, P.WRITE_NEVER)
+
+    def test_read_nodes_and_read_blocks(self):
+        t = fake(
+            nodes={0x85: [1, -55], 0x87: [0, 100, 100], 0x9E: [0] * 19, 0x89: [0, 1]},  # 0x89 слишком короткий
+            silent={0x8A},
+        )
+        s = Sc3(t)
+        s.verify()
+        got_nodes = read_nodes(s, (0x85, 0x87, 0x85, 0x9E, 0x89, 0x8A))
+        self.assertEqual(got_nodes, {0x85: (1, -55), 0x87: (0, 100, 100), 0x9E: (0,) * 19})
+        with self.assertRaises(P.ProtocolError):
+            read_nodes(s, (0xB7,))
+        with self.assertRaises(P.ProtocolError):
+            read_nodes(s, (0xB6,))
+        with self.assertRaises(P.ProtocolError):
+            read_nodes(s, (0x90,))
+        with self.assertRaises(P.ProtocolError):
+            read_nodes(s, (0x07,))
+        got_blocks = read_blocks(s, (0x06, 0x07, 0x08, 0x06))
+        self.assertEqual(set(got_blocks), {0x06, 0x07, 0x08})
+        with self.assertRaises(P.ProtocolError):
+            read_blocks(s, (0x85,))
+        with self.assertRaises(P.ProtocolError):
+            read_blocks(s, (0x11,))
 
 
 if __name__ == "__main__":

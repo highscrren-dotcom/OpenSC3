@@ -22,11 +22,13 @@ Item {
     }
 
     readonly property real cx: width / 2
-    readonly property real travelTop: 0.2535 * panelD
-    readonly property real travelBottom: 0.7129 * panelD
+    readonly property real scaleTop: 0.2535 * panelD
     readonly property real step: 0.0255 * panelD
     readonly property real capW: 0.066 * panelW
     readonly property real capH: 0.19 * panelD
+    // Keep the cap strictly inside the slot (0.249..0.718 * panelD) so value=0 clears channel text and value=1 clears LEDs.
+    readonly property real travelTop: 0.249 * panelD + capH / 2
+    readonly property real travelBottom: 0.718 * panelD - capH / 2
     readonly property real capCenterY: travelBottom - eased * (travelBottom - travelTop)
 
     // Printed scale: 19 ticks per side, long ones at top / middle / bottom sit
@@ -42,7 +44,7 @@ Item {
                 readonly property bool major: index === 0 || index === 9 || index === 18
                 readonly property real inner: (major ? 0.018 : 0.024) * fader.panelW
                 readonly property real outer: (major ? 0.056 : 0.050) * fader.panelW
-                y: fader.travelTop + index * fader.step - fader.theme.tickWidth / 2
+                y: fader.scaleTop + index * fader.step - fader.theme.tickWidth / 2
                 width: fader.width
                 height: fader.theme.tickWidth
                 Rectangle {

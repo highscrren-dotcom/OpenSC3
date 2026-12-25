@@ -47,17 +47,32 @@ def _hex(v) -> int | None:
         return None
 
 
+def _is_node_id(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def parse_dump(objects: list) -> Sc3Nodes | None:
     """Разбор вывода `pw-dump`. Несколько узлов одного класса (профиль pro-audio) — берётся первый по id."""
     devices = set()
     for o in objects:
+        if not isinstance(o, dict):
+            continue
         p = (o.get("info") or {}).get("props") or {}
-        if o.get("type") == "PipeWire:Interface:Device" and \
-                (_hex(p.get("device.vendor.id")), _hex(p.get("device.product.id"))) == (VID, PID):
-            devices.add(o.get("id"))
-    found: dict[str, tuple[int, str]] = {}
-    for o in sorted((o for o in objects if o.get("type") == "PipeWire:Interface:Node"), key=lambda o: o.get("id", 0)):
+        if not isinstance(p, dict):
+            continue
+        dev_id = o.get("id")
+        if (o.get("type") == "PipeWire:Interface:Device" and _is_node_id(dev_id)
+                and (_hex(p.get("device.vendor.id")), _hex(p.get("device.product.id"))) == (VID, PID)):
+            devices.add(dev_id)
+    nodes = [
+        o for o in objects
+        if isinstance(o, dict) and o.get("type") == "PipeWire:Interface:Node" and _is_node_id(o.get("id"))
+    ]
+    found: dict[str, tuple[int, str | None]] = {}
+    for o in sorted(nodes, key=lambda o: o["id"]):
         p = (o.get("info") or {}).get("props") or {}
+        if not isinstance(p, dict):
+            continue
         cls = p.get("media.class")
         if cls not in ("Audio/Source", "Audio/Sink") or cls in found:
             continue
@@ -67,6 +82,28 @@ def parse_dump(objects: list) -> Sc3Nodes | None:
         return None
     src, snk = found.get("Audio/Source", (None, None)), found.get("Audio/Sink", (None, None))
     return Sc3Nodes(source_id=src[0], source_name=src[1], sink_id=snk[0], sink_name=snk[1])
+
+
+def find_node_by_name(name: str, run=subprocess.run) -> bool:
+    """Есть ли в графе PipeWire узел с указанным `node.name` (по `pw-dump`)."""
+    if not isinstance(name, str) or not name or "\x00" in name or "\n" in name:
+        return False
+    try:
+        r = run(["pw-dump"], capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        if r.returncode != 0:
+            return False
+        objects = json.loads(r.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if not isinstance(objects, list):
+        return False
+    for o in objects:
+        if not isinstance(o, dict) or o.get("type") != "PipeWire:Interface:Node":
+            continue
+        p = (o.get("info") or {}).get("props") or {}
+        if isinstance(p, dict) and p.get("node.name") == name:
+            return True
+    return False
 
 
 def find_sc3(run=subprocess.run) -> Sc3Nodes | None:
@@ -127,6 +164,8 @@ def to_db(peak: float) -> float:
 def record_cmd(target: str, sink: bool, latency: str = "1024/48000") -> list[str]:
     """Команда пикового потока. `stdbuf -o0`: pw-record пишет через stdio, иначе 8 байт кадра копились бы
     в буфере 4 КиБ (~20 с). `node.latency` = обычный квант графа — поток не меняет квант устройства."""
+    if not isinstance(target, str) or not target or "\x00" in target or "\n" in target or target.startswith("-"):
+        raise PipeWireError(f"некорректный target PipeWire: {target!r}")
     props = {
         "node.name": "opensc3-meter-" + ("out" if sink else "in"),
         "node.description": "OpenSC3: индикатор " + ("из ПК" if sink else "в ПК"),
@@ -162,36 +201,47 @@ class _Stream:
         delay = RETRY[0]
         while not self.stop_ev.is_set():
             got = False
+            p = None
             try:
-                self.proc = self.spawn(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.DEVNULL, close_fds=True)
+                p = self.spawn(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, close_fds=True)
             except OSError:
-                self.proc = None
-            if self.proc is not None:
-                buf = b""
-                while not self.stop_ev.is_set():
-                    try:
-                        chunk = os.read(self.proc.stdout.fileno(), 4096)
-                    except (OSError, ValueError):
-                        chunk = b""
-                    if not chunk:
-                        break  # pw-record вышел: SC3 пропал, PipeWire перезапущен, нас остановили
-                    buf += chunk
-                    n = len(buf) // FRAME.size
-                    if n:
-                        v = max(max(abs(a), abs(b)) for a, b in FRAME.iter_unpack(buf[: n * FRAME.size]))
-                        buf = buf[n * FRAME.size:]
-                        if math.isfinite(v):
-                            got = True
-                            with self.lock:
-                                self.peak = v if self.peak is None else max(self.peak, v)
-                                self.last, self.at = v, self.clock()
-                self._reap()
+                p = None
+            with self.lock:
+                self.proc = p
+                stopping = self.stop_ev.is_set()
+            if p is not None and stopping:
+                self._reap(close_stdout=True)
+                break
+            if p is not None:
+                try:
+                    buf = b""
+                    fd = p.stdout.fileno() if p.stdout is not None else None
+                    while fd is not None and not self.stop_ev.is_set():
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except (OSError, ValueError):
+                            chunk = b""
+                        if not chunk:
+                            break  # pw-record вышел: SC3 пропал, PipeWire перезапущен, нас остановили
+                        buf += chunk
+                        n = len(buf) // FRAME.size
+                        if n:
+                            v = max(max(abs(a), abs(b)) for a, b in FRAME.iter_unpack(buf[: n * FRAME.size]))
+                            buf = buf[n * FRAME.size:]
+                            if math.isfinite(v):
+                                got = True
+                                with self.lock:
+                                    self.peak = v if self.peak is None else max(self.peak, v)
+                                    self.last, self.at = v, self.clock()
+                finally:
+                    self._reap(close_stdout=True)
             delay = RETRY[0] if got else min(delay * 2, RETRY[1])
             self.stop_ev.wait(delay)
 
-    def _reap(self) -> None:
-        p, self.proc = self.proc, None
+    def _reap(self, *, close_stdout: bool = False) -> None:
+        with self.lock:
+            p, self.proc = self.proc, None
         if p is None:
             return
         try:
@@ -201,24 +251,29 @@ class _Stream:
         except (OSError, subprocess.SubprocessError):
             try:
                 p.kill()
+                p.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if close_stdout and p.stdout:
+            try:
+                p.stdout.close()
             except OSError:
                 pass
-        if p.stdout:
-            p.stdout.close()
 
     def start(self) -> None:
         self.thread.start()
 
     def stop(self) -> None:
         self.stop_ev.set()
-        p = self.proc
+        with self.lock:
+            p = self.proc
         if p is not None:
             try:
                 p.terminate()  # read() в потоке получит EOF
             except OSError:
                 pass
         self.thread.join(timeout=3)
-        self._reap()
+        self._reap(close_stdout=not self.thread.is_alive())
 
     def take(self) -> float | None:
         with self.lock:
@@ -240,6 +295,7 @@ class LevelMeter:
 
     def __init__(self, nodes: Sc3Nodes | None = None, *, spawn=subprocess.Popen, clock=time.monotonic,
                  find=find_sc3):
+        self._explicit_nodes = nodes
         self.nodes, self.spawn, self.clock, self.find = nodes, spawn, clock, find
         self._streams: dict[str, _Stream] = {}
 
@@ -260,6 +316,7 @@ class LevelMeter:
         streams, self._streams = self._streams, {}
         for s in streams.values():
             s.stop()
+        self.nodes = self._explicit_nodes
 
     @property
     def running(self) -> bool:

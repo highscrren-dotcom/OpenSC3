@@ -25,6 +25,9 @@ Drawer 1.0 Drawer.qml
 MicDrawer 1.0 MicDrawer.qml
 VoiceDrawer 1.0 VoiceDrawer.qml
 ElectricDrawer 1.0 ElectricDrawer.qml
+RoutingDrawer 1.0 RoutingDrawer.qml
+ProfileManagerDialog 1.0 ProfileManagerDialog.qml
+SettingsDialog 1.0 SettingsDialog.qml
 EqGraph 1.0 EqGraph.qml
 CompGraph 1.0 CompGraph.qml
 ParamRow 1.0 ParamRow.qml

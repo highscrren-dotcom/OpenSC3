@@ -62,53 +62,178 @@ class QmlProblems:
 class WindowCase(unittest.TestCase):
     """Main.qml на подделке ядра (offscreen); тестов здесь нет — только открытие."""
 
-    def open(self, scenario: str):
+    def open(self, scenario: str, *, animations: bool = False):
         from PySide6.QtCore import QUrl
         from PySide6.QtQml import QQmlApplicationEngine
 
         from opensc3.app.backend import Backend
         from opensc3.app.fake import FakeCore
-        core = FakeCore(scenario)
+        core = FakeCore(scenario, time_scale=40.0)
         backend = Backend(core, live_interval=0.2)
         engine = QQmlApplicationEngine()
         engine.setInitialProperties({"sc3": backend})
         engine.load(QUrl.fromLocalFile(str(APP_QML / "Main.qml")))
         self.assertTrue(engine.rootObjects(), "Main.qml не загрузился")
         window = engine.rootObjects()[0]
+        window.setProperty("animations", animations)
+        window.setProperty("software", True)
+        window.visibleChanged.connect(backend.set_window_visible)
+        window.show()   # offscreen: никуда не выводится; как в main.py — до старта бэкенда
+        backend.start()
 
         def close():
             window.hide()
             destroy(engine)   # сначала QML, потом бэкенд: иначе привязки увидят sc3 = null
             backend.stop()
 
-        self.addCleanup(close)
-        window.visibleChanged.connect(backend.set_window_visible)
-        window.show()   # offscreen: никуда не выводится; как в main.py — до старта бэкенда
-        backend.start()
-        return core, backend, window
+        return core, backend, window, close
+
 
 class MainWindow(WindowCase):
     def test_every_state_without_qml_warnings(self):
         from opensc3.app.fake import SCENARIOS
         for scenario in SCENARIOS:
             with self.subTest(scenario=scenario), QmlProblems() as qml:
-                core, _, window = self.open(scenario)
-                self.assertTrue(wait_until(lambda core=core: core.live_calls >= 2))
-                spin(0.3)
-                if scenario in ("normal", "onair", "disconnected"):
-                    for section in ("mic", "voice", "electric", ""):   # ящики выезжают с анимацией
-                        window.setProperty("section", section)
-                        spin(0.4)
+                core, _, window, close = self.open(scenario, animations=(scenario == "normal"))
+                try:
+                    self.assertTrue(wait_until(lambda core=core: core.live_calls >= 2))
+                    if scenario in ("normal", "onair", "disconnected"):
+                        for section in ("mic", "voice", "electric", ""):
+                            window.setProperty("section", section)
+                            spin(0.03)
+                finally:
+                    close()
                 self.assertEqual(qml.problems, [])
 
     def test_states_reach_qml(self):
         with QmlProblems() as qml:
-            core, backend, window = self.open("onair-muted")
-            self.assertTrue(wait_until(lambda: backend.property("onAir") and backend.property("pipewireMute")))
-            self.assertTrue(backend.property("frozen"))
-            self.assertTrue(wait_until(lambda: core.open_sessions == 0))  # эфир: опрос закрыт
-            self.assertEqual((core.reads, core.sessions_opened), (0, 1))  # опрос был — до эфира
-            self.assertGreater(window.property("fullHeight") / window.property("zoom"), 900)
+            core, backend, window, close = self.open("onair-muted")
+            try:
+                self.assertTrue(wait_until(lambda: backend.property("onAir") and backend.property("pipewireMute")))
+                self.assertTrue(backend.property("frozen"))
+                self.assertTrue(wait_until(lambda: core.open_sessions == 0))  # эфир: опрос закрыт
+                self.assertEqual((core.reads, core.sessions_opened), (0, 1))  # опрос был — до эфира
+                self.assertGreater(window.property("fullHeight") / window.property("zoom"), 900)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_drawer_does_not_zoom_window(self):
+        with QmlProblems() as qml:
+            _, backend, window, close = self.open("normal")
+            try:
+                self.assertTrue(wait_until(lambda: backend.property("polling")))
+                w0, h0 = window.width(), window.height()
+                z0 = window.property("zoom")
+                window.setProperty("section", "mic")
+                spin(0.03)
+                self.assertEqual((window.width(), window.height()), (w0, h0))
+                self.assertAlmostEqual(window.property("zoom"), z0)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_header_no_overlap_at_1200_and_900(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtQuick import QQuickItem
+        qml_src = (b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+                   b"Item { id: root; required property QtObject sc3; width: 1200; height: 46\n"
+                   b"  Header { id: h; width: root.width; height: root.height; theme: t; sc3: root.sc3 }\n"
+                   b"  Tokens { id: t; effects: false; animations: false } }")
+        with QmlProblems() as qml:
+            from opensc3.app.backend import Backend
+            from opensc3.app.fake import FakeCore
+            b = Backend(FakeCore("muted", time_scale=40.0), live_interval=0.2)
+            engine = QQmlEngine()
+            comp = QQmlComponent(engine)
+            comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "header_test.qml")))
+            root = comp.createWithInitialProperties({"sc3": b})
+            self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+            try:
+                b._progress = ("Подкаст — откат", 12, 27)
+                b._state = b._state.__class__(
+                    audio=b._state.audio.__class__(present=True, pw_muted=True),
+                    sc3=b._state.sc3,
+                    live=b._state.live,
+                )
+                b._publish()
+                for w in (1200, 900):
+                    root.setWidth(w)
+                    spin(0.03)
+                    profile_label = root.findChild(QQuickItem, "profileLabel")
+                    stop_btn = root.findChild(QQuickItem, "stopWrite")
+                    self.assertTrue(stop_btn.isVisible())
+                    stop_right = stop_btn.mapToScene(stop_btn.boundingRect().topRight()).x()
+                    # Найти rightRow через parent-ы (stop_btn -> profileRow -> header)
+                    header = stop_btn.parentItem().parentItem()
+                    profile_row = stop_btn.parentItem()
+                    rows = [c for c in header.childItems() if c.metaObject().className().startswith("QQuickRow")]
+                    link_row = next(r for r in rows if r is not profile_row and r.x() < profile_row.x())
+                    right_row = next(r for r in rows if r is not profile_row and r.x() > profile_row.x())
+                    self.assertLessEqual(stop_right, right_row.x() + 0.5, f"overlap right at {w}")
+                    self.assertLessEqual(link_row.x() + link_row.width(), profile_row.x() + 0.5,
+                                         f"overlap left at {w}")
+                    self.assertGreater(profile_label.width(), 0)
+            finally:
+                destroy(root)
+                destroy(engine)
+                b.stop()
+            self.assertEqual(qml.problems, [])
+
+    def test_fader_cap_clears_labels_and_leds(self):
+        from PySide6.QtCore import QPointF, QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        qml_src = (b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+                   b"Item { id: root; property real val: 0; width: 1120; height: 772\n"
+                   b"  Tokens { id: t; effects: false; animations: false }\n"
+                   b"  Fader { id: f; theme: t; panelW: 1120; panelD: 772; width: 155; height: 772; value: root.val } }")
+        with QmlProblems() as qml:
+            engine = QQmlEngine()
+            comp = QQmlComponent(engine)
+            comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "fader_test.qml")))
+            root = comp.create()
+            self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+            try:
+                fader = root.childItems()[0]
+                cap = fader.property("capItem")
+                root.setProperty("val", 0.0)
+                spin(0.02)
+                cap_bottom = cap.mapToItem(root, QPointF(0, cap.height())).y()
+                text_top = 0.7995 * 772
+                self.assertLessEqual(cap_bottom + 4, text_top)
+                root.setProperty("val", 1.0)
+                spin(0.02)
+                cap_top = cap.mapToItem(root, QPointF(0, 0)).y()
+                led_bottom = 0.163 * 772
+                self.assertGreaterEqual(cap_top - 4, led_bottom)
+            finally:
+                destroy(root)
+                destroy(engine)
+            self.assertEqual(qml.problems, [])
+
+    def test_eq_graph_offsets_overlapping_handles(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        qml_src = (b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+                   b"Item { width: 400; height: 180\n"
+                   b"  Tokens { id: t; effects: false; animations: false }\n"
+                   b'  EqGraph { id: g; anchors.fill: parent; theme: t; bands: ['
+                   b'{n:1, kind:"hp", f:80, q:0.7, g:0}, {n:4, kind:"hp", f:80, q:0.7, g:0}] } }')
+        with QmlProblems() as qml:
+            engine = QQmlEngine()
+            comp = QQmlComponent(engine)
+            comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "eq_test.qml")))
+            root = comp.create()
+            self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+            try:
+                graph = root.childItems()[0]
+                pos = graph.property("handlePos").toVariant()
+                self.assertEqual(len(pos), 2)
+                self.assertGreaterEqual(abs(pos[1]["x"] - pos[0]["x"]), 16)
+            finally:
+                destroy(root)
+                destroy(engine)
             self.assertEqual(qml.problems, [])
 
 
@@ -120,25 +245,77 @@ class FaderMirror(WindowCase):
         from PySide6.QtQuick import QQuickItem
         from PySide6.QtTest import QTest
         with QmlProblems() as qml:
-            _, backend, window = self.open("normal")
-            window.setProperty("animations", False)
-            self.assertTrue(wait_until(lambda: backend.property("polling")))
-            panel = window.findChild(QObject, "sc3Panel")
-            for name, tip in (("faderMic", "drag-mic"), ("faderLineOut", "drag-lo")):
-                fader = window.findChild(QQuickItem, name)
-                cap = fader.property("capItem")
-                centre = cap.mapToScene(QPointF(cap.width() / 2, cap.height() / 2)).toPoint()
-                QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
-                spin(0.05)
-                self.assertEqual(panel.property("tipId"), tip)
-                QTest.mouseMove(window, centre + QPoint(0, -60))   # «тянут» вверх
-                spin(0.05)
-                QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
-                                   centre + QPoint(0, -60))
-                spin(0.05)
-                self.assertEqual(fader.property("value"), backend.property(name))  # только то, что прочитано
-                self.assertEqual(panel.property("tipId"), tip)      # видна ещё несколько секунд
-                self.assertEqual(window.property("section"), "")    # ящик MIC не открылся
+            _, backend, window, close = self.open("normal")
+            try:
+                self.assertTrue(wait_until(lambda: backend.property("polling")))
+                panel = window.findChild(QObject, "sc3Panel")
+                for name, tip in (("faderMic", "drag-mic"), ("faderLineOut", "drag-lo")):
+                    fader = window.findChild(QQuickItem, name)
+                    cap = fader.property("capItem")
+                    centre = cap.mapToScene(QPointF(cap.width() / 2, cap.height() / 2)).toPoint()
+                    QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, centre)
+                    spin(0.03)
+                    self.assertEqual(panel.property("tipId"), tip)
+                    QTest.mouseMove(window, centre + QPoint(0, -60))   # «тянут» вверх
+                    spin(0.03)
+                    QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                                       centre + QPoint(0, -60))
+                    spin(0.03)
+                    self.assertEqual(fader.property("value"), backend.property(name))  # только то, что прочитано
+                    self.assertEqual(panel.property("tipId"), tip)      # видна ещё несколько секунд
+                    self.assertEqual(window.property("section"), "")    # ящик MIC не открылся
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_trim_knob_accumulates_fractional_wheel(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt, QUrl
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtQuick import QQuickWindow
+        qml_src = (b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+                   b"Item { width: 120; height: 40; property var asked: []\n"
+                   b"  Tokens { id: t; effects: false; animations: false }\n"
+                   b"  TrimKnob { id: k; theme: t; anchors.centerIn: parent; db: 0; interactive: true; writable: true\n"
+                   b"    onChangeRequested: v => parent.asked = parent.asked.concat([v]) } }")
+        with QmlProblems() as qml:
+            win = QQuickWindow()
+            win.resize(160, 80)
+            engine = QQmlEngine()
+            comp = QQmlComponent(engine)
+            comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "wheel_test.qml")))
+            root = comp.create()
+            self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+            root.setParentItem(win.contentItem())
+            win.show()
+            try:
+                knob = root.childItems()[0]
+                pos = knob.mapToScene(QPointF(10, 10))
+                for _ in range(3):
+                    ev = QWheelEvent(pos, pos, QPoint(0, 0), QPoint(0, 30), Qt.MouseButton.NoButton,
+                                     Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                    app.sendEvent(win, ev)
+                self.assertEqual(root.property("asked").toVariant(), [])
+                ev = QWheelEvent(pos, pos, QPoint(0, 0), QPoint(0, 30), Qt.MouseButton.NoButton,
+                                 Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                app.sendEvent(win, ev)
+                self.assertEqual(root.property("asked").toVariant(), [0.5])
+            finally:
+                win.hide()
+                destroy(root)
+                destroy(engine)
+                destroy(win)
+            self.assertEqual(qml.problems, [])
+
+    def test_disconnected_panel_disabled(self):
+        with QmlProblems() as qml:
+            _, backend, window, close = self.open("disconnected")
+            try:
+                self.assertTrue(wait_until(lambda: backend.property("link") == "disconnected"))
+                panel = window.findChild(object, "sc3Panel")
+                self.assertFalse(panel.isEnabled())
+            finally:
+                close()
             self.assertEqual(qml.problems, [])
 
 
@@ -157,25 +334,27 @@ class Tooltips(unittest.TestCase):
         qml = (b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
                b"Item { id: root; required property QtObject sc3; property string tip: \"\"\n"
                b"  width: w.width; height: w.height\n"
-               b"  Sc3Window { id: w; sc3: root.sc3; animations: false; forcedTip: root.tip; profileOpen: true } }")
+               b"  Sc3Window { id: w; sc3: root.sc3; software: true; animations: false; forcedTip: root.tip; profileOpen: true } }")
         for scenario in ("normal", "disconnected", "onair"):
             with self.subTest(scenario=scenario), QmlProblems() as problems:
-                backend = Backend(FakeCore(scenario), live_interval=0.2)
-                self.addCleanup(backend.stop)
+                core = FakeCore(scenario, time_scale=40.0)
+                backend = Backend(core, live_interval=0.2)
                 engine = QQmlEngine()
                 component = QQmlComponent(engine)
                 component.setData(qml, QUrl.fromLocalFile(str(ROOT / "tests" / "tips.qml")))
                 root = component.createWithInitialProperties({"sc3": backend})
                 self.assertIsNotNone(root, [e.toString() for e in component.errors()])
                 backend.start()
-                spin(0.3)
-                for tip in tips:
-                    root.setProperty("tip", tip)
-                    spin(0.02)
+                try:
+                    self.assertTrue(wait_until(lambda core=core: core.live_calls >= 1))
+                    for tip in tips:
+                        root.setProperty("tip", tip)
+                        spin(0.01)
+                finally:
+                    destroy(root)
+                    destroy(engine)
+                    backend.stop()
                 self.assertEqual(problems.problems, [])
-                destroy(root)
-                destroy(engine)
-                backend.stop()
 
 
 class MockUps(unittest.TestCase):
@@ -196,6 +375,392 @@ class MockUps(unittest.TestCase):
                 self.assertEqual(qml.problems, [])
                 destroy(root)
                 destroy(engine)
+
+
+_TRACK2D_SC3_QML = r"""
+import QtQuick
+QtObject {
+    property string link: "connected"
+    readonly property bool connected: link === "connected"
+    property string firmware: "V22"
+    property real faderMic: 0.78
+    property real faderLineIn: 0.45
+    property real faderHeadphone: 0.65
+    property real faderLineOut: 0.30
+    property bool muteMic: false
+    property bool muteLineIn: false
+    property bool muteLineOut: false
+    property bool micMonitor: true
+    property bool phantom: false
+    property string electricKey: "C"
+    property string voice: "Male"
+    property string customLit: ""
+    property real trimMic: 1.5
+    property bool trimMicPending: false
+    property real trimLineIn: -2.0
+    property string writeTier: "dsp_safe"
+    property bool writeEnabled: writeTier !== "off"
+    property string lang: "ru"
+    property int dspLoadPct: 78
+    property int dspRamPct: 62
+    property bool doubleProcessingWarning: true
+    property bool daemonConnected: true
+    property bool factoryAvailable: true
+    property bool abActive: false
+    property var unknown: ({})
+    property var guess: ({})
+    property string lastPoll: "12:00"
+    property string acpNote: ""
+    property bool busy: false
+    property bool polling: true
+    property bool audioPresent: true
+    property bool pipewireMute: false
+    property real levelIn: 0.5
+    property real levelOut: 0.4
+    property bool onAir: false
+    property string live: onAir ? "on" : "off"
+    readonly property bool frozen: live !== "off"
+    property string onAirTime: ""
+    property string profile: "Подкаст"
+    property string profileHint: ""
+    property string writeTitle: ""
+    property int writeDone: 0
+    property int writeTotal: 0
+    property var config: ({
+        safety: { write_tier: writeTier, cpu_ceiling_pct: 92, ram_ceiling_pct: 88, apply_mode: "manual_batch" },
+        polling: { interval_ms: 500, background_mode: "off" },
+        profiles: { active: "podcast", auto_apply_on_hotplug: true, hotplug_settle_ms: 1500, on_button_overwrite: "notify", ab_slot_b: "factory" },
+        obs: { enabled: true, overlay_ws_enabled: false, overlay_ws_port: 4466 },
+        pipewire: { companion_filter_node: "effect_input.test_filter", warn_double_processing: true },
+        ui: { language: lang, close_to_tray: true }
+    })
+    property var voices: [{ slug: "voice_radio", title: "Рация" }]
+    property var profileErrors: ({ "broken.toml": "syntax error" })
+    property var profiles: [
+        { slug: "podcast", title: "Подкаст", description: "EQ + гейт", builtin: true, tier: "dsp_safe", active: true, enabled: true },
+        { slug: "clean", title: "Без обработки", description: "Чистый микрофон", builtin: true, tier: "dsp_safe", active: false, enabled: true },
+        { slug: "stream", title: "Стрим", description: "Мой профиль", builtin: false, tier: "dsp_full", active: false, enabled: true }
+    ]
+    property var dsp: ({
+        eq: {
+            on: true, pregainDb: 0,
+            bands: [{ n: 1, kind: "hp", f: 80, q: 0.7, g: 0, name: "ФВЧ" }, { n: 3, kind: "pk", f: 300, q: 1.0, g: -3.0, name: "пик" }],
+            slots: [
+                { n: 1, on: true, empty: false, kind: "hp", name: "ФВЧ", f: 80, q: 0.7, g: 0, freq: "80 Гц", qText: "Q 0,70", gain: "+0,0 дБ", shaped: false },
+                { n: 2, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 3, on: true, empty: false, kind: "pk", name: "пик", f: 300, q: 1.0, g: -3.0, freq: "300 Гц", qText: "Q 1,00", gain: "−3,0 дБ", shaped: true },
+                { n: 4, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 5, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 6, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 7, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 8, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 9, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true },
+                { n: 10, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true }
+            ]
+        },
+        gate: {
+            on: true, threshold: 0.43,
+            raw: { on: true, thresholdDb: -45, ratio: 2, attackMs: 3, releaseMs: 120 },
+            rows: [{ label: "Порог", value: "−45 дБ", fraction: 0.43 }]
+        },
+        gain: { value: "+1,5 дБ", db: 1.5, fraction: 0.72, centre: 0.667, ticks: [{ text: "−20", fraction: 0 }, { text: "0", fraction: 0.667 }, { text: "+10", fraction: 1 }] },
+        monEq: { on: true, bands: [{ n: 1, kind: "pk", f: 1000, q: 1.0, g: 1.0, name: "пик" }], slots: [{ n: 1, on: true, empty: false, kind: "pk", name: "пик", f: 1000, q: 1.0, g: 1.0, freq: "1 кГц", qText: "Q 1,00", gain: "+1,0 дБ", shaped: true }] },
+        recEq: { on: false, bands: [], slots: [{ n: 1, on: false, empty: true, kind: "pk", name: "пик", f: 0, q: 0, g: 0, freq: "0 Гц", qText: "Q 0,00", gain: "+0,0 дБ", shaped: true }] },
+        drcMon: { on: true, fc: 1000, mode: 1, q: [0.7, 0.7], threshold: [-20, -18, -16], ratio: [3, 2, 2], attack: [5, 5, 5], release: [100, 100, 100], pregain: [0, 0], rows: [{ label: "Порог", value: "−20 дБ", fraction: 0.75 }] },
+        hwInput: {
+            pga1: { mic1En: true, mic1GainDb: 12.1, mic1Boost: "+6 дБ", mic2En: false, mic2GainDb: 0, mic2Boost: "выкл.", micLineSel: 0, mic1Pin: 1, mic2Pin: 0 },
+            adc: { volLDb: 0.0, volRDb: 0.0, sampleRate: 44100, hpf: "40 Гц", dcBlocker: true, mute: false },
+            agc: { enabled: false, mode: 0, targetLevel: 12, maxLevel: 24, minGain: 0, maxGain: 10, gateEn: true, gateThreshold: 40 }
+        },
+        voiceFx: {
+            pitch: { on: false, semitones: 0, rawKey: 0 },
+            vcpro: { on: true, pitch: 110, formant: 90 },
+            echo: { on: false, fc: 3000, atten: 10000, delay: 180, direct: true, maxDelay: 500 },
+            reverb: { on: false, dry: 100, wet: 30, width: 50, room: 40, damp: 50, mono: false },
+            plate: { on: false, highcut: 8000, mod: 0, predelay: 10, diffusion: 50, decay: 40, damp: 50, wet: 30 },
+            freqshift: { on: false, delta: 0 },
+            howling: { on: true, mode: 1 }
+        },
+        autotune: { on: true, keyCode: "C", keyName: "C", keyRaw: 67, snap: "n", accuracy: 8, scale: "major" },
+        routing: {
+            trims: {
+                mic: { paramKey: "mic.trim", addr: 0xAC, on: true, mute: false, raw: 4869, db: 1.5, value: "+1,5 дБ", lo: -20, hi: 10, fraction: 0.72, centre: 0.667, tier: "dsp_safe" },
+                fx: { paramKey: "fx.trim", addr: 0xAD, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 10, fraction: 0.667, centre: 0.667, tier: "dsp_full" },
+                line: { paramKey: "line.trim", addr: 0xAE, on: true, mute: false, raw: 3253, db: -2.0, value: "−2,0 дБ", lo: -20, hi: 10, fraction: 0.6, centre: 0.667, tier: "dsp_safe" },
+                pad: { paramKey: "pad.trim", addr: 0xAF, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 10, fraction: 0.667, centre: 0.667, tier: "dsp_full" },
+                usbMaster: { paramKey: "usb.master_trim", addr: 0xB0, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 6, fraction: 0.77, centre: 0.77, tier: "dsp_full" },
+                music: { paramKey: "music.trim", addr: 0xA7, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 10, fraction: 0.667, centre: 0.667, tier: "dsp_full" },
+                monMic: { paramKey: "mon.mic_trim", addr: 0xA8, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 6, fraction: 0.77, centre: 0.77, tier: "dsp_full" },
+                monEcho: { paramKey: "mon.echo_trim", addr: 0xA9, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 6, fraction: 0.77, centre: 0.77, tier: "dsp_full" },
+                monReverb: { paramKey: "mon.reverb_trim", addr: 0xAA, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 6, fraction: 0.77, centre: 0.77, tier: "dsp_full" },
+                monMaster: { paramKey: "mon.master_trim", addr: 0xAB, on: true, mute: false, raw: 4096, db: 0.0, value: "0,0 дБ", lo: -20, hi: 6, fraction: 0.77, centre: 0.77, tier: "dsp_full" }
+            }
+        }
+    })
+    property var log: []
+    function _rec(ev) { log = log.concat([ev]); }
+    function tr(k) { return lang === "en" ? ("EN:" + k) : ("RU:" + k); }
+    function refresh() { _rec({ fn: "refresh" }); }
+    function toggleMicMute() { _rec({ fn: "toggleMicMute" }); }
+    function setMicTrim(db) { trimMic = db; _rec({ fn: "setMicTrim", db: db }); }
+    function setWriteEnabled(on) { writeTier = on ? "dsp_safe" : "off"; _rec({ fn: "setWriteEnabled", on: on }); }
+    function setWriteTier(t) { writeTier = t; _rec({ fn: "setWriteTier", tier: t }); }
+    function setLanguage(l) { lang = l; _rec({ fn: "setLanguage", lang: l }); }
+    function updateConfig(p) { _rec({ fn: "updateConfig", patch: p }); }
+    function patchParams(ch) { _rec({ fn: "patchParams", changes: ch }); }
+    function profileAction(a) { _rec({ fn: "profileAction", action: a }); }
+    function applyProfile(s) { _rec({ fn: "applyProfile", slug: s }); }
+    function saveProfile(s, t) { _rec({ fn: "saveProfile", slug: s, title: t }); }
+    function deleteProfile(s) { _rec({ fn: "deleteProfile", slug: s }); }
+    function abToggle() { abActive = !abActive; _rec({ fn: "abToggle" }); }
+    function captureFactory() { _rec({ fn: "captureFactory" }); }
+    function requestSectionNodes(s) { _rec({ fn: "requestSectionNodes", section: s }); }
+    function clearNote() { _rec({ fn: "clearNote" }); }
+    function stopWrite() { _rec({ fn: "stopWrite" }); }
+}
+"""
+
+
+class Track2DInteractive(unittest.TestCase):
+    """Проверка интерактивных ящиков, диалогов, EqGraph, SettingsMenu и живого RU/EN без QML-предупреждений."""
+
+    def _create_mock_window(self, extra_props=""):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtQuick import QQuickWindow
+
+        engine = QQmlEngine()
+        sc3_comp = QQmlComponent(engine)
+        sc3_comp.setData(_TRACK2D_SC3_QML.encode(), QUrl.fromLocalFile(str(ROOT / "tests" / "mock_sc3.qml")))
+        sc3 = sc3_comp.create()
+        self.assertIsNotNone(sc3, [e.toString() for e in sc3_comp.errors()])
+
+        win = QQuickWindow()
+        win.resize(1200, 1320)
+        qml_src = (
+            b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+            b"Sc3Window { id: w; software: true; animations: false; " + extra_props.encode() + b" }"
+        )
+        comp = QQmlComponent(engine)
+        comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "track2d_win.qml")))
+        root = comp.createWithInitialProperties({"sc3": sc3})
+        self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+        root.setParentItem(win.contentItem())
+        win.show()
+
+        keep = (engine, sc3_comp, comp)
+
+        def close():
+            win.hide()
+            destroy(root)
+            destroy(sc3)
+            destroy(keep[0])
+            destroy(win)
+
+        return win, root, sc3, close
+
+    def _find_item(self, root, name):
+        if root.objectName() == name:
+            return root
+        for ch in root.childItems():
+            found = self._find_item(ch, name)
+            if found is not None:
+                return found
+        return None
+
+    def _click_item(self, win, item):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtTest import QTest
+        self.assertIsNotNone(item)
+        pt = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+        QTest.mouseClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt)
+        spin(0.02)
+
+    def test_routing_drawer_and_attenuate(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "routing"')
+            try:
+                spin(0.03)
+                btn = self._find_item(root, "attenuateLineInBtn")
+                self.assertIsNotNone(btn)
+                self._click_item(win, btn)
+                events = sc3.property("log").toVariant()
+                self.assertTrue(any(e.get("fn") == "requestSectionNodes" and e.get("section") == "routing" for e in events))
+                self.assertTrue(any(e.get("fn") == "patchParams" and e.get("changes") == [["line.trim", -20]] for e in events))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_profile_manager_dialog(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window("profileManagerOpen: true")
+            try:
+                spin(0.03)
+                slug = self._find_item(root, "newProfileSlug")
+                title = self._find_item(root, "newProfileTitle")
+                save_btn = self._find_item(root, "saveProfileBtn")
+                cap_btn = self._find_item(root, "captureFactoryBtn")
+                close_btn = self._find_item(root, "closeProfileManagerBtn")
+                self.assertIsNotNone(slug)
+                self.assertIsNotNone(title)
+                slug.setProperty("text", "my_stream")
+                title.setProperty("text", "Мой стрим")
+                dlg = self._find_item(root, "profileManagerDialog")
+                dlg.setProperty("slugInput", "my_stream")
+                dlg.setProperty("titleInput", "Мой стрим")
+                spin(0.02)
+                self._click_item(win, save_btn)
+                self._click_item(win, cap_btn)
+                events = sc3.property("log").toVariant()
+                self.assertTrue(any(e.get("fn") == "saveProfile" and e.get("slug") == "my_stream" for e in events))
+                self.assertTrue(any(e.get("fn") == "captureFactory" for e in events))
+                self._click_item(win, close_btn)
+                self.assertFalse(root.property("profileManagerOpen"))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_settings_dialog_all_five_tabs(self):
+        with QmlProblems() as qml:
+            win, root, _, close = self._create_mock_window("settingsDialogOpen: true")
+            try:
+                spin(0.03)
+                dlg = self._find_item(root, "settingsDialog")
+                for tab in ("safety", "daemon", "obs", "pipewire", "ui"):
+                    tab_btn = self._find_item(root, f"settingsTab-{tab}")
+                    self.assertIsNotNone(tab_btn, f"missing tab {tab}")
+                    self._click_item(win, tab_btn)
+                    self.assertEqual(dlg.property("activeTab"), tab)
+                close_btn = self._find_item(root, "closeSettingsDialogBtn")
+                self._click_item(win, close_btn)
+                self.assertFalse(root.property("settingsDialogOpen"))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_mic_voice_electric_drawers(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "mic"')
+            try:
+                sc3.setProperty("writeTier", "dsp_full")
+                spin(0.03)
+                for tab in ("pc", "mon", "hw", "pc"):
+                    tab_btn = self._find_item(root, f"micTab-{tab}")
+                    self.assertIsNotNone(tab_btn)
+                    self._click_item(win, tab_btn)
+                # Open voice with full voiceFx first (no warnings), then clear voiceFx to verify lazy node request
+                root.setProperty("section", "voice")
+                spin(0.03)
+                root.setProperty("section", "")
+                spin(0.02)
+                dsp = sc3.property("dsp").toVariant()
+                dsp["voiceFx"] = {}
+                dsp["autotune"] = {}
+                sc3.setProperty("dsp", dsp)
+                root.setProperty("section", "voice")
+                spin(0.03)
+                root.setProperty("section", "electric")
+                spin(0.03)
+                events = sc3.property("log").toVariant()
+                self.assertTrue(any(e.get("fn") == "requestSectionNodes" and e.get("section") == "voice" for e in events))
+                self.assertTrue(any(e.get("fn") == "requestSectionNodes" and e.get("section") == "electric" for e in events))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_eq_graph_editable_signals(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt, QUrl
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtQuick import QQuickWindow
+        from PySide6.QtTest import QTest
+
+        qml_src = (
+            b'import QtQuick\nimport "' + APP_QML.as_uri().encode() + b'"\n'
+            b"Item { width: 460; height: 180\n"
+            b"  property var events: []\n"
+            b"  Tokens { id: t; effects: false; animations: false }\n"
+            b"  EqGraph { id: g; anchors.fill: parent; theme: t; editable: true\n"
+            b'    bands: [{n: 3, kind: "pk", f: 1000, q: 1.0, g: 0}]\n'
+            b'    onBandEdited: (n, f, g, q) => parent.events = parent.events.concat([{ev: "edit", n: n, f: f, g: g, q: q}])\n'
+            b'    onBandCommitted: (n, f, g, q) => parent.events = parent.events.concat([{ev: "commit", n: n, f: f, g: g, q: q}])\n'
+            b'    onBandToggled: n => parent.events = parent.events.concat([{ev: "toggle", n: n}])\n'
+            b'    onSlotAdded: (f, g) => parent.events = parent.events.concat([{ev: "add", f: f, g: g}]) } }'
+        )
+        with QmlProblems() as qml:
+            win = QQuickWindow()
+            win.resize(460, 180)
+            engine = QQmlEngine()
+            comp = QQmlComponent(engine)
+            comp.setData(qml_src, QUrl.fromLocalFile(str(ROOT / "tests" / "eq_edit_test.qml")))
+            root = comp.create()
+            self.assertIsNotNone(root, [e.toString() for e in comp.errors()])
+            root.setParentItem(win.contentItem())
+            win.show()
+            try:
+                spin(0.02)
+                g = root.childItems()[0]
+                pos = g.property("handlePos").toVariant()[0]
+                p0 = QPoint(int(pos["x"]), int(pos["y"]))
+                p1 = QPoint(int(pos["x"]) + 35, int(pos["y"]) - 25)
+                QTest.mousePress(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
+                QTest.mouseMove(win, p1)
+                QTest.mouseRelease(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p1)
+                spin(0.02)
+                # Wheel on moved band stays at original pos because model isn't mutated in test
+                ev_w = QWheelEvent(QPointF(p0), QPointF(p0), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+                                   Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+                app.sendEvent(win, ev_w)
+                QTest.mouseClick(win, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, p0)
+                QTest.mouseDClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(80, 40))
+                spin(0.02)
+                evs = root.property("events").toVariant()
+                kinds = {e["ev"] for e in evs}
+                self.assertIn("edit", kinds)
+                self.assertIn("commit", kinds)
+                self.assertIn("toggle", kinds)
+                self.assertIn("add", kinds)
+            finally:
+                win.hide()
+                destroy(root)
+                destroy(engine)
+                destroy(win)
+            self.assertEqual(qml.problems, [])
+
+    def test_settings_menu_and_live_language_switch(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window("settingsOpen: true")
+            try:
+                spin(0.03)
+                ws = self._find_item(root, "writeSwitch")
+                self.assertIsNotNone(ws)
+                self._click_item(win, ws)
+                self.assertEqual(sc3.property("writeTier"), "off")
+
+                btn_safe = self._find_item(root, "tierBtn-dsp_safe")
+                btn_full = self._find_item(root, "tierBtn-dsp_full")
+                btn_en = self._find_item(root, "langBtn-en")
+                btn_ru = self._find_item(root, "langBtn-ru")
+                mix_btn = self._find_item(root, "mixButton")
+                mix_txt = mix_btn.childItems()[0]
+                self._click_item(win, btn_safe)
+                self.assertEqual(sc3.property("writeTier"), "dsp_safe")
+                self._click_item(win, btn_full)
+                self.assertEqual(sc3.property("writeTier"), "dsp_full")
+                self._click_item(win, btn_en)
+                self.assertEqual(sc3.property("lang"), "en")
+                self.assertEqual(mix_txt.property("text"), "EN:trim.mix")
+                self._click_item(win, btn_ru)
+                self.assertEqual(sc3.property("lang"), "ru")
+                self.assertEqual(mix_txt.property("text"), "RU:trim.mix")
+                # Close menu and verify Mix button toggles routing section
+                root.setProperty("settingsOpen", False)
+                spin(0.02)
+                self._click_item(win, mix_btn)
+                self.assertEqual(root.property("section"), "routing")
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
 
 
 if __name__ == "__main__":

@@ -13,10 +13,13 @@ Rectangle {
     property string title: ""
     property string badge: ""          // e.g. "вкл"
     property bool badgeOn: true
+    property bool badgeInteractive: false
+    property string badgeAccessibleName: ""
     property bool ready: true          // false: no data for this card yet
     property string pendingText: "появится позже"
     property string pendingNote: pendingText === "появится позже"
                                  ? "приложение пока не\u00a0читает эти настройки\u00a0SC3" : ""
+    signal badgeClicked()
     default property Component content // sized to the card body
 
     radius: theme.uiRadius
@@ -37,6 +40,7 @@ Rectangle {
     }
 
     Rectangle {
+        id: badgeRect
         visible: card.ready && card.badge !== ""
         anchors.right: parent.right
         anchors.rightMargin: 12
@@ -44,9 +48,36 @@ Rectangle {
         width: badgeText.implicitWidth + 14
         height: badgeText.implicitHeight + 4
         radius: card.theme.uiRadius === 0 ? 0 : height / 2
-        color: card.badgeOn ? Qt.alpha(card.theme.accent, 0.14) : "transparent"
+        color: card.badgeOn
+               ? Qt.alpha(card.theme.accent, card.badgeInteractive && badgeArea.containsMouse ? 0.24 : 0.14)
+               : (card.badgeInteractive && badgeArea.containsMouse ? card.theme.menuHover : "transparent")
         border.width: 1
-        border.color: card.badgeOn ? Qt.alpha(card.theme.accent, 0.55) : card.theme.drawerCardEdge
+        border.color: card.badgeOn
+                      ? Qt.alpha(card.theme.accent, card.badgeInteractive && badgeArea.containsMouse ? 0.85 : 0.55)
+                      : (card.badgeInteractive && badgeArea.containsMouse ? card.theme.drawerDim : card.theme.drawerCardEdge)
+        activeFocusOnTab: card.badgeInteractive && card.ready && card.badge !== ""
+        Accessible.role: card.badgeInteractive ? Accessible.Button : Accessible.StaticText
+        Accessible.name: card.badgeAccessibleName !== "" ? card.badgeAccessibleName
+                                                         : (card.title + ": " + card.badge)
+        Keys.onSpacePressed: event => {
+            if (!card.badgeInteractive) return;
+            card.badgeClicked();
+            event.accepted = true;
+        }
+        Keys.onReturnPressed: event => {
+            if (!card.badgeInteractive) return;
+            card.badgeClicked();
+            event.accepted = true;
+        }
+        FocusRing {
+            visible: card.badgeInteractive && badgeRect.activeFocus
+            theme: card.theme
+            x: -3
+            y: -3
+            width: badgeRect.width + 6
+            height: badgeRect.height + 6
+            radius: badgeRect.radius
+        }
         Text {
             id: badgeText
             anchors.centerIn: parent
@@ -54,6 +85,15 @@ Rectangle {
             color: card.badgeOn ? card.theme.accent : card.theme.drawerDim
             font.family: card.theme.fontUi
             font.pixelSize: card.theme.uiTextSize - 1.5
+        }
+        MouseArea {
+            id: badgeArea
+            anchors.fill: parent
+            anchors.margins: -3
+            enabled: card.badgeInteractive
+            hoverEnabled: card.badgeInteractive
+            cursorShape: card.badgeInteractive ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: card.badgeClicked()
         }
     }
 

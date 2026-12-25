@@ -71,6 +71,14 @@ class Watcher:
     def fileno(self) -> int:
         return self._mon.fileno()
 
+    def close(self) -> None:
+        mon = getattr(self, "_mon", None)
+        if mon is not None:
+            try:
+                mon.close()
+            except (AttributeError, OSError):
+                pass
+
     def poll(self) -> bool:
         """Не блокирует. Выбирает все события из очереди."""
         changed = False
@@ -78,6 +86,7 @@ class Watcher:
             try:
                 dev = self._mon.poll(timeout=0)
             except OSError:
+                changed = True
                 break
             if dev is None:
                 break

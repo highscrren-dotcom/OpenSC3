@@ -7,8 +7,8 @@ name = "opensc3"
 version = "0.0.1"
 description = "OpenSC3 — open control panel for the fifine AmpliGame SC3 on Linux"
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE"]
+license = "MIT AND OFL-1.1"
+license-files = ["LICENSE", "opensc3/app/fonts/Arimo-LICENSE.txt"]
 requires-python = ">=3.11"
 dependencies = []           # ядро — только stdlib + системная libusb-1.0 (ctypes)
 
@@ -20,6 +20,7 @@ panel = ["PySide6>=6.8"]     # окно и трей (opensc3); в CachyOS — py
 
 [project.scripts]
 sc3 = "opensc3.cli:main"
+sc3d = "opensc3.daemon:main"
 
 [project.gui-scripts]
 opensc3 = "opensc3.app.main:main"

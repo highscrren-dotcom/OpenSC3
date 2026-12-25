@@ -5,9 +5,9 @@ Report ID) и GET_REPORT Input. Устройство само ничего не 
 поэтому ctrl ответа сверяется всегда. Подробно — docs/RESEARCH.md, разделы 4 и 12.
 
 Кадры собирает только `frame()`, и каждый сразу проходит `check_frame`. Запись (этап 3, docs/WRITE.md) — один
-параметр узла: `A5 5A <узел> 03 <idx> <int16 LE> 16`. Какие узлы, параметры и границы — белый список в write.py
-(данные); `check_frame` спрашивает его последним рубежом перед USB, а запреты ниже действуют независимо от него.
-Запреты — исключениями, а не assert: `python -O` их не отключит.
+параметр узла (`LEN = 3`: `A5 5A <узел> 03 <idx> <int16 LE> 16`) или группа DRC (`LEN = 5/7`: 2 или 3 слова int16 LE).
+Какие узлы, параметры и границы — белый список в write.py (данные); `check_frame` спрашивает его последним рубежом
+перед USB, а запреты ниже действуют независимо от него. Запреты — исключениями, а не assert: `python -O` их не отключит.
 """
 from __future__ import annotations
 
@@ -31,11 +31,14 @@ READ_CTRLS = frozenset(SYSTEM) | frozenset(range(NODE_MIN, NODE_MAX + 1)) | {SCR
 # 0x11 — запись во флеш, 0xFB — длина без проверки, 0xFD — вне массива узлов, 0xFE — OTA (уход в загрузчик),
 # 0xFF — шифрование (в одном бите от 0xFE). Не посылаются никогда, ни в каком виде.
 NEVER = frozenset((0x11, 0xFB, 0xFD, 0xFE, 0xFF))
-# Запись — только в узлы 0x81…0xB6 и никогда в узел ползунка Line In (его держит ползунок, как громкость 0x07 —
-# ползунок Mic). Блоки системы (0x00–0x0D: сон/сброс 0x01, громкость 0x07), 0x80 и 0xFC не пишутся вовсе.
+# Запись — только в узлы 0x81…0xB5 (исключая только-чтение ниже). Узел ползунка Line In (0xB6, как громкость 0x07 —
+# ползунок Mic), живой детектор тишины 0x90, служебные/неизвестные узлы (0x8C, 0xA3, 0xA4, 0xB1…0xB5), блоки системы
+# (0x00–0x0D: сон/сброс 0x01, громкость 0x07), 0x80 и 0xFC не пишутся вовсе.
 LINE_IN_FADER = 0xB6
-WRITE_NEVER = frozenset({LINE_IN_FADER})
-WRITE_LEN = 3  # один параметр: индекс + int16. Группы (DRC) и «все параметры сразу» (0xFF) — нет
+READ_ONLY_NODES = frozenset({0x8C, 0x90, 0xA3, 0xA4, *range(0xB1, 0xB6)})
+WRITE_NEVER = frozenset({LINE_IN_FADER}) | READ_ONLY_NODES
+WRITE_LEN = 3  # один параметр: индекс + int16
+WRITE_LENS = frozenset((3, 5, 7))  # 1 слово (общий случай) или 2/3 слова (только группы DRC); 0xFF — никогда
 
 SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
 
@@ -80,16 +83,21 @@ def _check_write(f: bytes) -> None:
     if not NODE_MIN <= ctrl <= NODE_MAX:
         raise ProtocolError(f"запись запрещена: {ctrl:#04x} — не узел эффектов (с LEN={ln})")
     if ctrl in WRITE_NEVER:
-        raise ProtocolError(f"запись запрещена: узел {ctrl:#04x} держит ползунок")
-    if ln != WRITE_LEN or f[4] == 0xFF:
-        raise ProtocolError(f"запись — только один параметр (LEN {WRITE_LEN}): {ctrl:#04x} с LEN={ln}")
+        why = "держит ползунок" if ctrl == LINE_IN_FADER else "только чтение"
+        raise ProtocolError(f"запись запрещена: узел {ctrl:#04x} ({why})")
+    if ln not in WRITE_LENS or f[4] == 0xFF:
+        raise ProtocolError(f"запись — только один параметр (LEN 3) или группа DRC (LEN 5/7): {ctrl:#04x} с LEN={ln}")
+    count = (ln - 1) // 2
+    vals = struct.unpack(f"<{count}h", f[5: 5 + 2 * count])
     from .write import check_write_frame  # здесь, а не сверху: write.py сам строит кадры через этот модуль
-    check_write_frame(f)
+    check_write_frame(ctrl, f[4], vals)
 
 
 def frame(ctrl: int, body: bytes = b"") -> bytes:
     """`A5 5A <ctrl> <len> <тело> 16` — единственный построитель кадров. Кадр сразу проходит `check_frame`:
     вне белых списков его не собрать вовсе."""
+    if not (isinstance(ctrl, int) and not isinstance(ctrl, bool) and 0 <= ctrl <= 255):
+        raise ProtocolError(f"неверный адрес команды: {ctrl!r}")
     body = bytes(body)
     if len(body) > REPORT - 5:
         raise ProtocolError(f"тело {len(body)} байт не влезает в отчёт {REPORT}")
@@ -109,7 +117,10 @@ def reply_body(r: bytes, ctrl: int, echo: int | None = None) -> bytes | None:
     """Тело ответа, если это ответ именно на `ctrl` (и на индекс `echo` у 0x80), иначе None."""
     if len(r) < 5 or r[0] != 0xA5 or r[1] != 0x5A or r[2] != ctrl:
         return None
-    body = r[4: 4 + r[3]]
+    ln = r[3]
+    if len(r) < 5 + ln or r[4 + ln] != 0x16:
+        return None
+    body = r[4: 4 + ln]
     if echo is not None and (len(body) < 1 or body[0] != echo):
         return None
     return body
@@ -137,9 +148,16 @@ def parse_hid(desc: bytes) -> dict:
     while i < len(desc):
         pfx = desc[i]
         if pfx == 0xFE:  # long item
-            i += 3 + desc[i + 1]
+            if i + 1 >= len(desc):
+                raise ProtocolError("обрезанный дескриптор HID (long item)")
+            step = 3 + desc[i + 1]
+            if i + step > len(desc):
+                raise ProtocolError("обрезанный дескриптор HID (long item)")
+            i += step
             continue
         n = (0, 1, 2, 4)[pfx & 3]
+        if i + 1 + n > len(desc):
+            raise ProtocolError("обрезанный дескриптор HID")
         data = int.from_bytes(desc[i + 1: i + 1 + n], "little")
         tag = pfx & 0xFC
         if tag == 0x04 and out["page"] is None:

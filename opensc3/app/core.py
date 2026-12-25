@@ -123,7 +123,11 @@ class RealCore:
             raise OpenFailed(SC3_BUSY) from None
         except P.ProtocolError as e:
             raise OpenFailed(str(e)) from None
-        bad = reader.verify_link(sc3)
+        try:
+            bad = reader.verify_link(sc3)
+        except BaseException:
+            sc3.close()
+            raise
         if bad is not None:
             sc3.close()
             raise OpenFailed("сборка прошивки не V22 — SC3 не читаем" if bad is Link.FOREIGN

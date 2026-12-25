@@ -59,7 +59,8 @@ class Dev:
 
 class FakeMonitor:
     def __init__(self):
-        self.queue, self.filters, self.started = [], [], False
+        self.queue, self.filters, self.started, self.closed = [], [], False, False
+        self.error = None
 
     @classmethod
     def from_netlink(cls, ctx):
@@ -74,8 +75,14 @@ class FakeMonitor:
     def fileno(self):
         return 99
 
+    def close(self):
+        self.closed = True
+
     def poll(self, timeout=None):
         assert timeout == 0, "poll() окна не должен блокировать"
+        if self.error is not None:
+            err, self.error = self.error, None
+            raise err
         return self.queue.pop(0) if self.queue else None
 
 
@@ -102,6 +109,10 @@ class Watch(unittest.TestCase):
         self.assertTrue(w.poll())
         mon.queue += [Dev(ACTION="add", PRODUCT="мусор")]
         self.assertFalse(w.poll())
+        mon.error = OSError("ENOBUFS")
+        self.assertTrue(w.poll())
+        w.close()
+        self.assertTrue(mon.closed)
 
     def test_real_pyudev_if_present(self):
         try:

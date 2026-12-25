@@ -12,7 +12,6 @@ import itertools
 import json
 import logging
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -54,12 +53,12 @@ class WriteCase(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.journal = self.dir / "writes.jsonl"
 
-    def visible(self, scenario="write", *, live_interval=0.2):
+    def visible(self, scenario="write", *, live_interval=0.2, time_scale=40.0):
         """Окно показано, идёт опрос, узлы обработки голоса прочитаны — окно готово писать (запись ждёт этих чтений:
         poll.Plan.ready_to_write)."""
         from opensc3.app.backend import Backend
         from opensc3.app.fake import FakeCore
-        core = FakeCore(scenario)
+        core = FakeCore(scenario, time_scale=time_scale)
         core.journal = self.journal
         b = Backend(core, live_interval=live_interval)
         self.addCleanup(b.stop)
@@ -79,6 +78,16 @@ class WriteCase(unittest.TestCase):
 
 
 class Coalesce(WriteCase):
+    def test_realtime_trim_pacing_smoke(self):
+        """Единственный реальный (time_scale=1.0) прогон записи: темп >= 0,5 с вместе с опросом."""
+        core, b = self.visible(time_scale=1.0)
+        self.after_poll_read(core)
+        b.setMicTrim(4.0)
+        self.assertTrue(self.written(b, timeout=6.0))
+        self.assertEqual(core.writes, [(R.MIC_TRIM, 2, W.q12(4.0))])
+        gaps = [y - x for x, y in itertools.pairwise(a[2] for a in core.acp)]
+        self.assertGreaterEqual(min(gaps), 0.499, gaps)
+
     def test_turning_writes_only_the_last_value_once(self):
         core, b = self.visible()
         self.assertAlmostEqual(b.property("trimMic"), 2.5, places=2)
@@ -126,7 +135,7 @@ class Locked(WriteCase):
         b.setMicTrim(5.0)
         self.assertFalse(b.property("trimMicPending"))
         self.assertIn("эфир", b.property("acpNote"))
-        spin(0.6)
+        spin(0.05)
         self.assertEqual((core.writes, write_frames(core)), ([], []))
 
     def test_live_starts_before_the_slot(self):
@@ -151,8 +160,8 @@ class Locked(WriteCase):
         b.setMicTrim(3.0)
         self.assertEqual(b.property("acpNote"), WRITE_OFF)
         self.assertFalse(b.property("trimMicPending"))
-        b._trimRequest.emit(3.0, time.monotonic())        # мимо проверки окна — рабочий поток откажет сам
-        spin(1.2)
+        b._trimRequest.emit(3.0, core.clock())            # мимо проверки окна — рабочий поток откажет сам
+        spin(0.08)
         self.assertEqual((core.writes, write_frames(core)), ([], []))
         self.assertEqual(b.property("trimMic"), 0.0)
         self.assertFalse(self.journal.exists())
@@ -193,6 +202,27 @@ class Mismatch(WriteCase):
         self.assertEqual([r["op"] for r in rows], ["intent", "write", "intent", "rollback"])
         self.assertTrue(all(r["what"] == "window mic.trim" for r in rows))
 
+    def test_on_trim_done_race_keeps_newer_target(self):
+        _core, b = self.visible()
+        b._trim_target = 5.0
+        b._on_trim_done(3.0, None, "ошибка старой просьбы")
+        self.assertEqual(b._trim_target, 5.0)
+        b._on_trim_done(5.0, None, "ошибка новой просьбы")
+        self.assertIsNone(b._trim_target)
+
+    def test_plan_write_error_in_run_job_emits_trim_done(self):
+        from opensc3.app.backend import ControlWorker
+        from opensc3.app.fake import FakeCore
+        w = ControlWorker(FakeCore("write"), live_interval=1.0, write_enabled=True)
+        done = []
+        w.trimDone.connect(lambda db, got, note: done.append((db, got, note)))
+        w._trim_want = 999.0   # вне диапазона белого списка: W.plan_write бросит WriteError
+        w._run_job()
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0][0], 999.0)
+        self.assertIsNone(done[0][1])
+        self.assertIn("поправка MIC не записана", done[0][2])
+
 
 class Journal(WriteCase):
     def test_window_write_is_journaled_and_cli_undo_restores_it(self):
@@ -214,6 +244,7 @@ class Journal(WriteCase):
         out = io.StringIO()
         with mock.patch("opensc3.obs.live_status", return_value=(Live.OFF, None)), \
                 mock.patch("opensc3.guard.default_stamp", side_effect=lambda: next(stamps)), \
+                mock.patch("opensc3.ipc.default_socket_path", return_value=self.dir / "no-sc3d.sock"), \
                 mock.patch.object(W, "default_journal", return_value=self.journal), \
                 mock.patch.object(cli, "_open", lambda: Sc3(FakeAcp(core))), \
                 mock.patch("time.sleep"), contextlib.redirect_stdout(out):
@@ -221,6 +252,68 @@ class Journal(WriteCase):
             self.assertIn("window mic.trim", out.getvalue())   # сухой прогон называет сеанс окна
             self.assertEqual(cli.main(["undo", "--write"]), 0)
         self.assertEqual(core.sc3_nodes[R.MIC_TRIM][2], W.q12(2.5))   # `sc3 undo` вернул как было
+
+
+class TierAndPatch(WriteCase):
+    def test_write_tier_validation_and_persistence(self):
+        from opensc3.app.backend import WRITE_OFF
+        from opensc3.app.core import WRITE_KEY
+        core, b = self.visible("normal")
+        self.assertEqual(b.property("writeTier"), "off")
+        self.assertFalse(b.property("writeEnabled"))
+        b.patchParams({"mic.trim": 2.0})
+        self.assertEqual(b.property("acpNote"), WRITE_OFF)
+        self.assertEqual(core.writes, [])
+        b.setWriteTier("bogus")
+        self.assertEqual(b.property("writeTier"), "off")
+        self.assertIn("Недопустимый уровень", b.property("acpNote"))
+        b.setWriteTier("dsp_safe")
+        self.assertEqual(b.property("writeTier"), "dsp_safe")
+        self.assertTrue(b.property("writeEnabled"))
+        self.assertEqual(core.config_override.safety.write_tier, "dsp_safe")
+        self.assertIs(core.settings().value(WRITE_KEY, False, type=bool), True)
+        # В dsp_safe параметры dsp_full отклоняются до USB.
+        b.patchParams({"echo.delay": 200})
+        self.assertIn("dsp_full", b.property("acpNote"))
+        spin(0.05)
+        self.assertEqual(core.writes, [])
+        b.setWriteTier("dsp_full")
+        self.assertEqual(b.property("writeTier"), "dsp_full")
+        b.setWriteTier("off")
+        self.assertEqual(b.property("writeTier"), "off")
+        self.assertFalse(b.property("writeEnabled"))
+        self.assertEqual(core.config_override.safety.write_tier, "off")
+
+    def test_patch_params_coalesces_dict_and_pairs(self):
+        core, b = self.visible("write")
+        self.after_poll_read(core)
+        b.patchParams([["eq.1.freq", 70], ["eq.1.gain", -1.0]])
+        b.patchParams({"eq.1.freq": 95})
+        self.assertTrue(wait_until(lambda: len(core.writes) >= 2, timeout=6))
+        self.assertTrue(wait_until(lambda: b.property("writeTitle") == "", timeout=6))
+        freq_writes = [w for w in core.writes if w[0] == R.VOICE_EQ and w[1] == 5]
+        self.assertEqual(freq_writes, [(R.VOICE_EQ, 5, 95)])
+        gain_writes = [w for w in core.writes if w[0] == R.VOICE_EQ and w[1] == 7]
+        self.assertEqual(gain_writes, [(R.VOICE_EQ, 7, -256)])
+
+    def test_dsp_full_writes_extended_nodes_and_drc_group(self):
+        core, b = self.visible("write")
+        b.setWriteTier("dsp_full")
+        self.after_poll_read(core)
+        b.patchParams({
+            "pitch.on": 1,
+            "pitch.semitones": -5.5,
+            "autotune.key": "C",
+            "drc_mon.ratio": [4, 3, 2],
+        })
+        self.assertTrue(wait_until(lambda: core.sc3_nodes[W.DRC_MON][8:11] == [4, 3, 2], timeout=8))
+        self.assertTrue(wait_until(lambda: b.property("writeTitle") == "", timeout=8))
+        self.assertEqual(core.pitch, [1, -55])
+        self.assertEqual(core.sc3_nodes[R.PITCH], [1, -55])
+        self.assertEqual(core.autotune[1], ord("C"))
+        self.assertEqual(core.sc3_nodes[R.AUTOTUNE][1], ord("C"))
+        drc_writes = [w for w in core.writes if w[0] == W.DRC_MON and w[1] == 5]
+        self.assertEqual(drc_writes, [(W.DRC_MON, 5, (4, 3, 2))])
 
 
 class Knob(unittest.TestCase):
@@ -234,7 +327,7 @@ class Knob(unittest.TestCase):
         from opensc3.app.backend import Backend
         from opensc3.app.fake import FakeCore
         from tests.test_app_qml import destroy
-        core = FakeCore(scenario)
+        core = FakeCore(scenario, time_scale=10.0)
         backend = Backend(core, live_interval=0.2)
         engine = QQmlApplicationEngine()
         engine.setInitialProperties({"sc3": backend})
@@ -264,7 +357,7 @@ class Knob(unittest.TestCase):
         return item.mapToScene(QPointF(12, item.height() / 2)).toPoint()
 
     def test_drag_up_writes_once(self):
-        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtCore import QCoreApplication, QPoint, Qt
         from PySide6.QtQuick import QQuickItem
         from PySide6.QtTest import QTest
 
@@ -278,7 +371,7 @@ class Knob(unittest.TestCase):
             QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
             for dy in range(4, 36, 4):                 # вверх на 32 пикселя = 4 шага по 0,5 дБ
                 QTest.mouseMove(window, at - QPoint(0, dy))
-                spin(0.01)
+                QCoreApplication.processEvents()
             QTest.mouseRelease(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at - QPoint(0, 32))
             self.assertEqual(backend.property("trimMic"), 4.5)
             self.assertTrue(wait_until(lambda: not backend.property("trimMicPending"), timeout=6))
@@ -302,7 +395,7 @@ class Knob(unittest.TestCase):
             spin(0.05)
             self.assertTrue(tip.isVisible())
             self.assertEqual(tip.property("title"), "Запись в SC3 выключена — включите в настройках")
-            spin(0.6)
+            spin(0.08)
             self.assertEqual(core.writes, [])
             gear = window.findChild(QQuickItem, "settingsGear")
             QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,

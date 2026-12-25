@@ -58,6 +58,8 @@ Item {
     implicitWidth: knobSize + 7 + label.implicitWidth
     implicitHeight: knobSize
     activeFocusOnTab: interactive
+    Accessible.role: Accessible.Slider
+    Accessible.name: "Поправка MIC"
 
     Keys.onPressed: event => {
         if (!trim.interactive)
@@ -190,11 +192,15 @@ Item {
             if (moved)
                 trim.ask(startDb + Math.round(d / trim.dragPx) * trim.step);
         }
+        property real wheelAccum: 0
         onDoubleClicked: trim.ask(0)
         onWheel: wheel => {
-            const notches = Math.round(wheel.angleDelta.y / 120);
-            if (notches !== 0)
+            wheelAccum += wheel.angleDelta.y;
+            const notches = wheelAccum >= 0 ? Math.floor(wheelAccum / 120) : Math.ceil(wheelAccum / 120);
+            if (notches !== 0) {
+                wheelAccum -= notches * 120;
                 trim.ask(trim.db + notches * trim.step);
+            }
             wheel.accepted = true;
         }
     }

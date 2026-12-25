@@ -56,6 +56,20 @@ class Nodes(unittest.TestCase):
         self.assertEqual(PW.parse_dump(only), PW.Sc3Nodes(5, "x", None, None))
         self.assertIsNone(PW.parse_dump(DUMP[:2] + [DUMP[3]]))
         self.assertIsNone(PW.parse_dump([]))
+        messy = ["junk", {"id": True, "type": "PipeWire:Interface:Device",
+                          "info": {"props": {"device.vendor.id": "0x3142", "device.product.id": "0x0c33"}}},
+                 {"id": "bad", "type": "PipeWire:Interface:Node", "info": {"props": {}}},
+                 {"id": True, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source",
+                  "device.id": True}}}]
+        self.assertIsNone(PW.parse_dump(messy))
+
+    def test_find_node_by_name(self):
+        run = Run(json.dumps(DUMP))
+        self.assertTrue(PW.find_node_by_name("alsa_input.sc3", run))
+        self.assertFalse(PW.find_node_by_name("missing", run))
+        self.assertFalse(PW.find_node_by_name("", run))
+        self.assertFalse(PW.find_node_by_name("bad\nname", run))
+        self.assertFalse(PW.find_node_by_name("alsa_input.sc3", Run("not json")))
 
     def test_find_sc3(self):
         run = Run(json.dumps(DUMP))
@@ -151,6 +165,24 @@ class Meter(unittest.TestCase):
             self.assertIn(p, props)
         self.assertEqual(cmd[-1], "-")  # только в канал, не в файл
         self.assertNotIn("stream.capture.sink", PW.record_cmd("alsa_input.sc3", sink=False)[-2])
+        for bad in ("", "-bad", "a\x00b", "a\nb", None):
+            with self.assertRaises(PW.PipeWireError):
+                PW.record_cmd(bad, sink=False)
+
+    def test_level_meter_rescans_after_stop_when_nodes_not_explicit(self):
+        sp = Spawn({"in": "half", "out": "half"})
+        seq = iter([
+            PW.Sc3Nodes(1, "in-1", 2, "out-1"),
+            PW.Sc3Nodes(3, "in-2", 4, "out-2"),
+        ])
+        m = PW.LevelMeter(spawn=sp, find=lambda: next(seq))
+        m.start()
+        self.assertEqual(m.nodes.source_name, "in-1")
+        m.stop()
+        self.assertIsNone(m.nodes)
+        m.start()
+        self.assertEqual(m.nodes.source_name, "in-2")
+        m.stop()
 
     def test_peaks_and_missing_output(self):
         with mock.patch.object(PW, "RETRY", (0.05, 0.1)):

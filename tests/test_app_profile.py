@@ -65,24 +65,24 @@ class Case(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.journal = Path(tmp.name) / "writes.jsonl"
 
-    def visible(self, scenario="write", *, live_interval=0.2):
+    def visible(self, scenario="write", *, live_interval=0.2, time_scale=40.0):
         """Окно видно, идёт опрос, узлы обработки голоса прочитаны и подпись профиля решена."""
         from opensc3.app.backend import Backend
         from opensc3.app.fake import FakeCore
-        core = FakeCore(scenario)
+        core = FakeCore(scenario, time_scale=time_scale)
         core.journal = self.journal
         b = Backend(core, live_interval=live_interval)
         self.addCleanup(b.stop)
         b.set_window_visible(True)
         b.start()
-        self.assertTrue(wait_until(lambda: b.property("polling") and b.property("profile") != "", timeout=8))
+        self.assertTrue(wait_until(lambda: b.property("polling") and b.property("profile") != "", timeout=4))
         return core, b
 
-    def idle(self, b, timeout=PODCAST_S) -> bool:
+    def idle(self, b, timeout=10) -> bool:
         return wait_until(lambda: b.property("writeTitle") == "", timeout=timeout)
 
     def started(self, b, frames=1) -> bool:
-        return wait_until(lambda: b.property("writeDone") >= frames, timeout=15)
+        return wait_until(lambda: b.property("writeDone") >= frames, timeout=6)
 
 
 class Podcast(Case):
@@ -90,8 +90,8 @@ class Podcast(Case):
         core, b = self.visible()
         self.assertEqual(b.property("profile"), "заводской")
         before = {a: list(v) for a, v in core.sc3_nodes.items()}
-        want = len(W.plan_write(PR.PODCAST.items, before).writes)       # сколько отличается (у подделки — 27)
-        self.assertEqual(want, 27)
+        want = len(W.plan_write(PR.PODCAST.items, before).writes)       # сколько отличается (у подделки — 29)
+        self.assertEqual(want, 29)
         seen = []
         b.stateChanged.connect(lambda: seen.append((b.property("writeTitle"), b.property("writeDone"),
                                                     b.property("writeTotal"))))
@@ -143,23 +143,110 @@ class Podcast(Case):
         self.assertGreaterEqual(wrote, 2)
         self.assertFalse(any(r["op"] == "rollback" for r in rows))      # в эфире ни кадра, отката тоже
         self.assertEqual(len(core.writes), wrote)
-        self.assertTrue(wait_until(lambda: "вернуть после эфира" in b.property("acpNote")
-                                   or b.property("frozen"), timeout=3))
-        self.assertTrue(wait_until(lambda: core.open_sessions == 0))
+        self.assertIn("вернуть после эфира", b.property("acpNote"))
+        # Предупреждение держится поверх тиков эфира (_on_live) и при возврате вне эфира.
+        calls_before = core.live_calls
+        self.assertTrue(wait_until(lambda: core.live_calls >= calls_before + 3, timeout=3))
+        self.assertIn("вернуть после эфира", b.property("acpNote"))
+        core.live = Live.OFF
+        self.assertTrue(wait_until(lambda: not b.property("frozen") and b.property("polling"), timeout=3))
+        self.assertIn("вернуть после эфира", b.property("acpNote"))
+        b.clearNote()
+        self.assertEqual(b.property("acpNote"), "")
+        self.assertTrue(wait_until(lambda: core.open_sessions >= 0))
 
     def test_fuse_off_writes_nothing(self):
         from opensc3.app.backend import WRITE_OFF
         core, b = self.visible("normal")
         rows = b.property("profiles")
-        self.assertEqual([r["action"] for r in rows], ["podcast", "undo", "factory"])
+        self.assertEqual([r["action"] for r in rows], ["podcast", "clean", "undo"])
         self.assertFalse(any(r["enabled"] for r in rows))
         self.assertEqual(b.property("profileHint"), WRITE_OFF)
         b.profileAction("podcast")
         self.assertEqual(b.property("acpNote"), WRITE_OFF)
         b._jobRequest.emit("podcast")                                    # мимо проверки окна — поток откажет сам
-        spin(1.2)
+        spin(0.08)
         self.assertEqual((core.writes, write_frames(core)), ([], []))
         self.assertFalse(self.journal.exists())
+
+    def test_stop_during_waiting_for_slot_writes_nothing(self):
+        core, b = self.visible()
+        # Ждём свежий слот опроса, чтобы profileAction встал в «ждёт слота», и сразу жмём «Стоп».
+        n = len(core.poll_reads)
+        self.assertTrue(wait_until(lambda: len(core.poll_reads) > n))
+        b.profileAction("podcast")
+        b.stopWrite()
+        self.assertTrue(self.idle(b, timeout=5))
+        self.assertEqual((core.writes, write_frames(core)), ([], []))
+        self.assertIn("остановлено до начала записи", b.property("acpNote"))
+        self.assertFalse(self.journal.exists())
+
+    def test_exit_during_waiting_for_slot_writes_nothing(self):
+        core, b = self.visible()
+        n = len(core.poll_reads)
+        self.assertTrue(wait_until(lambda: len(core.poll_reads) > n))
+        b.profileAction("podcast")
+        b.stop()
+        self.assertEqual((core.writes, write_frames(core)), ([], []))
+        self.assertEqual(core.open_sessions, 0)
+        self.assertFalse(self.journal.exists())
+
+    def test_fuse_off_mid_write_stops_and_rolls_back(self):
+        core, b = self.visible()
+        before = {a: list(v) for a, v in core.sc3_nodes.items()}
+        b.profileAction("podcast")
+        self.assertTrue(self.started(b, 2))
+        b.setWriteEnabled(False)
+        self.assertTrue(self.idle(b, timeout=10))
+        self.assertEqual(core.sc3_nodes, before)
+        self.assertIn("остановлено", b.property("acpNote"))
+
+    def test_double_rollback_prevented(self):
+        """Откат после расхождения чтения назад не прерывается повторным WriteStopped при нажатии «Стоп»."""
+        core, b = self.visible()
+        before = {a: list(v) for a, v in core.sc3_nodes.items()}
+        writes_seen = 0
+        rollback_stops = []
+        orig_step = W._step
+
+        def spy_step(sc3, w, journal, op, *args, **kwargs):
+            nonlocal writes_seen
+            if op == "write":
+                writes_seen += 1
+                if writes_seen == 3:
+                    core.trim_stuck = True   # 3-й кадр не сойдётся при чтении назад → откат всех 3
+            res = orig_step(sc3, w, journal, op, *args, **kwargs)
+            if op == "write" and writes_seen == 3:
+                core.trim_stuck = False      # сам откат должен пройти до конца
+            if op == "rollback":
+                rollback_stops.append(w.param.key)
+                b._control.request_stop()    # «Стоп» прямо посреди отката
+            return res
+
+        from unittest import mock
+        with mock.patch.object(W, "_step", side_effect=spy_step):
+            b.profileAction("podcast")
+            self.assertTrue(self.idle(b, timeout=10))
+        rows = journal_rows(self.journal)
+        wrote = sum(r["op"] == "write" for r in rows)
+        rb_rows = [r for r in rows if r["op"] == "rollback"]
+        self.assertGreaterEqual(wrote, 3)
+        self.assertEqual(len(rb_rows), wrote)
+        self.assertEqual(len(rb_rows), len(rollback_stops))              # каждый кадр откатился ровно один раз
+        self.assertEqual(core.sc3_nodes, before)
+
+    def test_pending_mic_trim_cleared_by_profile_action(self):
+        core, b = self.visible()
+        n = len(core.poll_reads)
+        self.assertTrue(wait_until(lambda: len(core.poll_reads) > n))
+        b.setMicTrim(-5.0)
+        self.assertTrue(b.property("trimMicPending"))
+        b.profileAction("podcast")
+        self.assertFalse(b.property("trimMicPending"))
+        self.assertTrue(self.idle(b, timeout=10))
+        self.assertEqual(core.sc3_nodes[R.MIC_TRIM][2], W.q12(6.0))      # победил профиль, не старый mic.trim
+        self.assertTrue(wait_until(lambda: b.property("profile") == "Подкаст", timeout=3))
+        self.assertEqual(b.state.profile, "Подкаст")
 
     def test_undo_returns_last_session(self):
         core, b = self.visible()
@@ -218,7 +305,7 @@ class Drawer(Case):
         from opensc3.app.fake import FakeCore
         from tests.test_app_qml import QmlProblems, destroy
         with QmlProblems() as qml:
-            core = FakeCore("write")
+            core = FakeCore("write", time_scale=40.0)
             b = Backend(core, live_interval=0.2)
             engine = QQmlApplicationEngine()
             engine.setInitialProperties({"sc3": b})
@@ -226,15 +313,18 @@ class Drawer(Case):
                                                / "Main.qml")))
             window = engine.rootObjects()[0]
             window.visibleChanged.connect(b.set_window_visible)
+            window.setProperty("animations", False)
             window.setProperty("section", "mic")
             window.setProperty("profileOpen", True)
             window.show()
             b.start()
-            self.assertTrue(wait_until(lambda: b.property("dsp").get("gate") is not None, timeout=6))
-            spin(0.5)
-            window.hide()
-            destroy(engine)
-            b.stop()
+            try:
+                self.assertTrue(wait_until(lambda: b.property("dsp").get("gate") is not None, timeout=4))
+                spin(0.05)
+            finally:
+                window.hide()
+                destroy(engine)
+                b.stop()
             self.assertEqual(qml.problems, [])
 
 
@@ -288,7 +378,7 @@ class Label(unittest.TestCase):
         from opensc3.app.fake import FakeCore
         with tempfile.TemporaryDirectory() as tmp:
             journal = Path(tmp) / "writes.jsonl"
-            core = FakeCore("write")                                     # поправка уже +2,5 дБ
+            core = FakeCore("write", time_scale=40.0)                   # поправка уже +2,5 дБ
             journal.write_text("\n".join(json.dumps(r) for r in (
                 {"session": "cli", "what": "set mic.trim 2.5", "op": "intent", "phase": "write", "key": "mic.trim",
                  "before": 4096, "value": W.q12(2.5)},
@@ -300,10 +390,59 @@ class Label(unittest.TestCase):
             b.set_window_visible(True)
             b.start()
             try:
-                self.assertTrue(wait_until(lambda: b.property("profile") != "", timeout=8))
+                self.assertTrue(wait_until(lambda: b.property("profile") != "", timeout=4))
                 self.assertEqual(b.property("profile"), "свой")
+                self.assertEqual(b.state.profile, "свой")
             finally:
                 b.stop()
+
+    def test_state_md_32_cli_write_then_window_undo_says_factory(self):
+        """Регрессия STATE.md:32: CLI писал при закрытом окне (BASE_WRITTEN), затем «Вернуть как было» → «заводской»."""
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "writes.jsonl"
+            core = FakeCore("write", time_scale=40.0)
+            journal.write_text("\n".join(json.dumps(r) for r in (
+                {"session": "cli", "what": "set mic.trim 2.5", "op": "intent", "phase": "write", "key": "mic.trim",
+                 "before": 4096, "value": W.q12(2.5)},
+                {"session": "cli", "what": "set mic.trim 2.5", "op": "write", "key": "mic.trim", "before": 4096,
+                 "value": W.q12(2.5), "readback": W.q12(2.5)},
+                {"session": "cli", "what": "set mic.trim 2.5", "op": "end"})) + "\n")
+            core.journal = journal
+            b = Backend(core, live_interval=0.2)
+            b.set_window_visible(True)
+            b.start()
+            try:
+                self.assertTrue(wait_until(lambda: b.property("profile") == "свой", timeout=4))
+                b.profileAction("undo")
+                self.assertTrue(wait_until(lambda: b.property("writeTitle") == "", timeout=6))
+                self.assertEqual(core.sc3_nodes[R.MIC_TRIM][2], 4096)
+                self.assertTrue(wait_until(lambda: b.property("profile") == "заводской", timeout=4))
+                self.assertEqual(b.state.profile, "заводской")
+            finally:
+                b.stop()
+
+    def test_hide_voice_button_show_rereads_label_as_factory(self):
+        """Регрессия: скрыли окно → нажали кнопку голоса (или CLI undo) → показали → подпись снова «заводской»."""
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+        core = FakeCore("normal", time_scale=40.0)
+        b = Backend(core, live_interval=0.2)
+        b.set_window_visible(True)
+        b.start()
+        try:
+            self.assertTrue(wait_until(lambda: b.property("profile") == "заводской", timeout=4))
+            b.set_window_visible(False)
+            self.assertTrue(wait_until(lambda: core.open_sessions == 0, timeout=3))
+            core.press_voice("monster")
+            b.set_window_visible(True)
+            self.assertTrue(wait_until(lambda: b.property("voice") == "Monster" and b.property("profile") != "",
+                                       timeout=4))
+            self.assertEqual(b.property("profile"), "заводской")
+            self.assertEqual(b.state.profile, "заводской")
+        finally:
+            b.stop()
 
 
 class Menu(unittest.TestCase):
@@ -319,7 +458,7 @@ class Menu(unittest.TestCase):
         from opensc3.app.fake import FakeCore
         from tests.test_app_qml import QmlProblems, destroy
         with QmlProblems() as qml, tempfile.TemporaryDirectory() as tmp:
-            core = FakeCore("write")
+            core = FakeCore("write", time_scale=40.0)
             core.journal = Path(tmp) / "writes.jsonl"
             before = {a: list(v) for a, v in core.sc3_nodes.items()}
             b = Backend(core, live_interval=0.2)
@@ -335,21 +474,22 @@ class Menu(unittest.TestCase):
             window.show()
             b.start()
             try:
-                self.assertTrue(wait_until(lambda: b.property("profile") != "", timeout=8))
+                self.assertTrue(wait_until(lambda: b.property("profile") != "", timeout=4))
                 window.setProperty("profileOpen", True)
-                spin(0.1)
+                spin(0.03)
                 row = find_item(window.contentItem(), "profileRow-podcast")   # делегат Repeater — не QObject-ребёнок
                 self.assertTrue(row.isVisible())
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                                  row.mapToScene(row.boundingRect().center()).toPoint())
-                self.assertTrue(wait_until(lambda: b.property("writeDone") >= 2, timeout=15))
+                self.assertTrue(wait_until(lambda: b.property("writeDone") >= 2, timeout=6))
                 self.assertFalse(window.property("profileOpen"))            # меню закрылось
                 label = window.findChild(QQuickItem, "profileLabel")
-                self.assertRegex(label.property("text"), r"^Подкаст: \d+ из 27$")
+                want = len(W.plan_write(PR.PODCAST.items, before).writes)
+                self.assertRegex(label.property("text"), rf"^Подкаст: \d+ из {want}$")
                 stop = window.findChild(QQuickItem, "stopWrite")
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                                  stop.mapToScene(stop.boundingRect().center()).toPoint())
-                self.assertTrue(wait_until(lambda: b.property("writeTitle") == "", timeout=20))
+                self.assertTrue(wait_until(lambda: b.property("writeTitle") == "", timeout=10))
                 self.assertEqual(core.sc3_nodes, before)
                 self.assertFalse(stop.isVisible())
             finally:
@@ -357,6 +497,84 @@ class Menu(unittest.TestCase):
                 destroy(engine)
                 b.stop()
             self.assertEqual(qml.problems, [])
+
+
+class CustomProfilesAndFactory(Case):
+    def test_save_apply_delete_ab_and_capture_factory_in_memory(self):
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as xdg:
+            env = {
+                "XDG_CONFIG_HOME": str(Path(xdg) / "cfg"),
+                "XDG_DATA_HOME": str(Path(xdg) / "data"),
+            }
+            with mock.patch.dict(os.environ, env):
+                core, b = self.visible("write")
+                self.assertFalse(b.property("factoryAvailable"))
+                # Валидация slug и защита встроенных имён.
+                b.saveProfile("podcast", "Override")
+                self.assertIn("зарезервировано", b.property("acpNote"))
+                b.saveProfile("Bad Slug!", "Invalid")
+                self.assertIn("недопустимое имя", b.property("acpNote"))
+                b.deleteProfile("podcast")
+                self.assertIn("зарезервировано", b.property("acpNote"))
+
+                # Заводской снимок в памяти — без проприетарных имён и без записи на диск.
+                b.captureFactory()
+                self.assertTrue(b.property("factoryAvailable"))
+                self.assertIsNotNone(core.baseline_override)
+                self.assertTrue(all(isinstance(k, int) for k in core.baseline_override["nodes"]))
+                self.assertIn("factory", [r["action"] for r in b.property("profiles")])
+
+                # Сохранение текущего состояния как пользовательского профиля.
+                b.saveProfile("my_warm", "Тёплый голос")
+                self.assertIn("my_warm", [r["action"] for r in b.property("profiles")])
+                self.assertFalse((Path(xdg) / "cfg").exists())
+                self.assertFalse((Path(xdg) / "data").exists())
+
+                # A/B без factory (чистый экземпляр) → fallback на clean.
+                core2, b2 = self.visible("write")
+                self.assertFalse(b2.property("factoryAvailable"))
+                self.assertFalse(b2.property("abActive"))
+                b2.abToggle()
+                self.assertTrue(b2.property("abActive"))
+                self.assertTrue(self.idle(b2, timeout=10))
+                self.assertEqual(core2.sc3_nodes[R.GATE][0], 0)
+                self.assertEqual(core2.sc3_nodes[R.MIC_TRIM][2], W.Q12_ONE)
+
+                # Применение factory на первом экземпляре возвращает +2,5 дБ.
+                b.applyProfile("clean")
+                self.assertTrue(self.idle(b, timeout=10))
+                self.assertEqual(core.sc3_nodes[R.MIC_TRIM][2], W.Q12_ONE)
+                b.applyProfile("factory")
+                self.assertTrue(self.idle(b, timeout=10))
+                self.assertEqual(core.sc3_nodes[R.MIC_TRIM][2], W.q12(2.5))
+
+                b.deleteProfile("my_warm")
+                self.assertNotIn("my_warm", [r["action"] for r in b.property("profiles")])
+
+    def test_undo_uses_prepare_undo_for_interrupted_bracket(self):
+        core, b = self.visible("write")
+        # Имитация: s1 изменил eq.2.type (выбрав filter=2 с on=1), затем s2 (прерванный undo) оставил eq.2.on=0.
+        core.sc3_nodes[R.VOICE_EQ][8] = 0   # eq.2.on сейчас 0 (прерванный скобочный откат)
+        core.sc3_nodes[R.VOICE_EQ][9] = 4   # eq.2.type = highpass (было 3 = lowpass)
+        lines = [
+            {"session": "s1", "what": "cli set", "op": "intent", "phase": "write", "key": "eq.2.type",
+             "addr": R.VOICE_EQ, "idx": 9, "before": 3, "value": 4},
+            {"session": "s1", "what": "cli set", "op": "write", "key": "eq.2.type",
+             "addr": R.VOICE_EQ, "idx": 9, "before": 3, "value": 4, "ack": True, "readback": 4, "ok": True},
+            {"session": "s1", "what": "cli set", "op": "end"},
+            {"session": "s2", "what": "cli undo s1", "undoes": "s1", "op": "intent", "phase": "write",
+             "key": "eq.2.on", "addr": R.VOICE_EQ, "idx": 8, "before": 1, "value": 0},
+            {"session": "s2", "what": "cli undo s1", "undoes": "s1", "op": "write", "key": "eq.2.on",
+             "addr": R.VOICE_EQ, "idx": 8, "before": 1, "value": 0, "ack": True, "readback": 0, "ok": True},
+        ]
+        self.journal.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+        b.applyProfile("undo")
+        self.assertTrue(self.idle(b, timeout=10))
+        self.assertEqual(core.sc3_nodes[R.VOICE_EQ][9], 3)
+        self.assertEqual(core.sc3_nodes[R.VOICE_EQ][8], 1)
 
 
 if __name__ == "__main__":

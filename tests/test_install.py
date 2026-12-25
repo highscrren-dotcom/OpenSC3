@@ -15,6 +15,7 @@ from opensc3 import install as I
 
 PY = "/usr/bin/python3"
 LAUNCHER = I.launcher
+DAEMON_LAUNCHER = I.daemon_launcher
 STATES = ("connected", "disconnected", "muted", "onair", "onair-muted")
 
 
@@ -29,12 +30,15 @@ class Install(unittest.TestCase):
                   mock.patch.object(cli, "RULE", self.root / "etc" / "70-fifine-sc3.rules"),
                   mock.patch.object(cli, "SYSTEM_RULE", self.root / "usr" / "70-fifine-sc3.rules"),
                   # PATH и интерпретатор — подставные: `opensc3` в PATH есть или нет — решает self.which
-                  mock.patch.object(I, "launcher", lambda which, python: LAUNCHER(lambda n: self.which(n), PY))):
+                  mock.patch.object(I, "launcher", lambda which, python: LAUNCHER(lambda n: self.which(n), PY)),
+                  mock.patch.object(I, "daemon_launcher",
+                                    lambda which, python: DAEMON_LAUNCHER(lambda n: self.which(n), PY))):
             p.start()
             self.addCleanup(p.stop)
         self.which = lambda name: None
         self.desktop = self.data / "applications" / "opensc3.desktop"
         self.autostart = self.config / "autostart" / "opensc3.desktop"
+        self.service = self.config / "systemd" / "user" / "sc3d.service"
         self.manifest = self.data / "opensc3" / "installed.json"
 
     def sc3(self, *argv):
@@ -110,6 +114,34 @@ class Install(unittest.TestCase):
         self.assertIn(f"- {self.autostart}", out)
         self.assertEqual(set(self.tree()), self.ours())
 
+    def test_daemon_unit_only_by_flag_and_removed_on_reinstall_or_uninstall(self):
+        code, out, err = self.sc3("install", "--daemon")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.service.is_file())
+        text = self.service.read_text()
+        self.assertIn(f"\nExecStart={PY} -m opensc3.daemon\n", text)
+        self.assertIn(f"\nWorkingDirectory={I.ROOT}\n", text)
+        self.assertIn("systemctl --user enable --now sc3d.service", out)
+
+        self.which = lambda name: "/usr/bin/sc3d" if name == "sc3d" else None
+        code, out, _ = self.sc3("install", "--daemon")
+        self.assertEqual(code, 0)
+        self.assertIn(f"~ {self.service}", out)
+        updated = self.service.read_text()
+        self.assertIn("\nExecStart=/usr/bin/sc3d\n", updated)
+        self.assertNotIn("\nWorkingDirectory=", updated)
+
+        code, out, _ = self.sc3("install")
+        self.assertEqual(code, 0)
+        self.assertFalse(self.service.exists())
+        self.assertIn(f"- {self.service}", out)
+
+        self.assertEqual(self.sc3("install", "--daemon")[0], 0)
+        self.assertTrue(self.service.is_file())
+        self.assertEqual(self.sc3("uninstall")[0], 0)
+        self.assertFalse(self.service.exists())
+        self.assertFalse((self.config / "systemd").exists())
+
     def test_uninstall_removes_only_own(self):
         self.sc3("install", "--autostart")
         foreign = self.data / "icons/hicolor/22x22/status/other-app.svg"
@@ -184,6 +216,122 @@ class Install(unittest.TestCase):
             code, _, err = self.sc3("install")
         self.assertEqual((code, self.tree()), (1, {}))
         self.assertIn("не под sudo", err)
+
+    def test_manifest_rejects_path_traversal(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("keep")
+        traversal = str(self.data / ".." / "outside.txt")
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_text(json.dumps({
+            "files": {traversal: "a" * 64, "relative/file.txt": "b" * 64},
+            "dirs": [str(self.data / ".." / "dir")],
+        }))
+        self.assertFalse(I._inside(Path(traversal), (self.data, self.config)))
+        self.assertFalse(I._inside(Path("relative/file.txt"), (self.data, self.config)))
+        link_dir = self.data / "linkdir"
+        link_dir.symlink_to(self.root)
+        self.assertFalse(I._inside(link_dir / "outside.txt", (self.data, self.config)))
+        code, out, _ = self.sc3("uninstall")
+        self.assertEqual(code, 0)
+        self.assertIn("вне", out)
+        self.assertTrue(outside.exists())
+        self.assertEqual(outside.read_text(), "keep")
+
+    def test_manifest_rejects_bad_hashes_and_types(self):
+        self.manifest.parent.mkdir(parents=True)
+        target = self.data / "applications" / "link.desktop"
+        target.parent.mkdir(parents=True)
+        target.symlink_to(self.root / "real.desktop")
+        cases = (
+            {"files": {str(target): "!"}, "dirs": []},
+            {"files": {str(target): "A" * 64}, "dirs": []},
+            {"files": {str(target): "a" * 63}, "dirs": []},
+            {"files": {str(target): "a" * 64 + "\n"}, "dirs": []},
+            {"files": {str(target): 123}, "dirs": []},
+            {"files": {str(target): "a" * 64}, "dirs": [123]},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.manifest.write_text(json.dumps(payload))
+                with self.assertRaises(I.InstallError):
+                    I.read_manifest(self.manifest)
+                code, _, err = self.sc3("uninstall")
+                self.assertEqual(code, 1)
+                self.assertIn("манифест", err)
+                self.assertTrue(target.is_symlink())
+        # Non-str key in files dict via read_manifest mock (JSON keys are always str)
+        with mock.patch.object(json, "loads", return_value={"files": {1: "a" * 64}, "dirs": []}):
+            self.manifest.write_text("{}")
+            with self.assertRaises(I.InstallError):
+                I.read_manifest(self.manifest)
+
+    def test_manifest_symlink_refused(self):
+        real_manifest = self.root / "real-manifest.json"
+        real_manifest.write_text(json.dumps({"files": {}, "dirs": []}))
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.symlink_to(real_manifest)
+        for argv in (["install"], ["uninstall"]):
+            with self.subTest(target="existing", argv=argv):
+                code, _, err = self.sc3(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn("манифест", err)
+                self.assertTrue(self.manifest.is_symlink())
+                self.assertTrue(real_manifest.exists())
+        self.manifest.unlink()
+        self.manifest.symlink_to(self.root / "missing.json")
+        for argv in (["install"], ["uninstall"]):
+            with self.subTest(target="dangling", argv=argv):
+                code, _, err = self.sc3(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn("манифест", err)
+                self.assertTrue(self.manifest.is_symlink())
+
+    def test_put_uses_unpredictable_tmp_and_cleans_up(self):
+        target = self.data / "applications" / "sample.desktop"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"old")
+        seen: list[tuple[str, int]] = []
+        real_replace = os.replace
+
+        def spy_ok(src, dst):
+            seen.append((Path(src).name, os.stat(src).st_mode & 0o777))
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy_ok):
+            I._put(target, b"new")
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual(len(seen), 1)
+        tmp_name, mode = seen[0]
+        self.assertNotEqual(tmp_name, f".{target.name}.{I.APP_ID}-tmp")
+        self.assertTrue(tmp_name.startswith(f".{target.name}.{I.APP_ID}-"))
+        self.assertEqual(mode, 0o644)
+
+        with mock.patch("os.replace", side_effect=OSError("boom")), self.assertRaises(OSError):
+            I._put(target, b"broken")
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertEqual([p.name for p in target.parent.iterdir()], [target.name])
+
+    def test_desktop_entry_scopes_exec_to_desktop_entry_section(self):
+        tpl = (
+            "[Desktop Entry]\n"
+            "Name=OpenSC3\n"
+            "Exec=opensc3\n"
+            "Path=/old\n"
+            "StartupNotify=true\n"
+            "\n"
+            "[Desktop Action settings]\n"
+            "Name=Settings\n"
+            "Exec=opensc3 --settings\n"
+            "Path=/keep\n"
+            "StartupNotify=true\n"
+        )
+        out = I.desktop_entry(tpl, "/usr/bin/opensc3", Path("/src"), autostart=True)
+        self.assertIn("\nExec=/usr/bin/opensc3 --tray\nPath=/src\n", out)
+        self.assertNotIn("\nPath=/old\n", out)
+        self.assertIn("[Desktop Action settings]\nName=Settings\nExec=opensc3 --settings\nPath=/keep\nStartupNotify=true\n",
+                      out)
+        with self.assertRaises(I.InstallError):
+            I.desktop_entry("Exec=outside\n[Desktop Entry]\nName=OpenSC3\n", "/usr/bin/opensc3", None)
 
     def test_udev_rule_only_checked(self):
         _, out, _ = self.sc3("install", "--dry-run")

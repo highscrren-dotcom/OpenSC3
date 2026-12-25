@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize
-from PySide6.QtGui import QGuiApplication, QIcon, QPalette
+from PySide6.QtGui import QAction, QGuiApplication, QIcon, QPalette
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from opensc3.model import AppState
@@ -53,25 +53,86 @@ class Tray(QObject):
         self._shown: tuple[str, str, str] | None = None
 
         self.menu = QMenu()
-        profiles = self.menu.addAction("Профилей пока нет")
-        profiles.setEnabled(False)
-        self.menu.addSeparator()
-        self.mute = self.menu.addAction("Заглушить микрофон")
+        self._profile_actions = []
+        self._profile_sig: tuple = ()
+        self._profile_sep = self.menu.addSeparator()
+        self.mute = self.menu.addAction(self._tr("tray.mute_mic", "Заглушить микрофон"))
         self.mute.setCheckable(True)
         self.mute.triggered.connect(backend.setMicMute)
-        self.menu.addAction("Открыть окно SC3").triggered.connect(show_window)
+        self.show_act = self.menu.addAction(self._tr("tray.show", "Открыть окно SC3"))
+        self.show_act.triggered.connect(show_window)
         self.menu.addSeparator()
-        self.menu.addAction("Выход").triggered.connect(quit_app)
+        self.quit_act = self.menu.addAction(self._tr("tray.quit", "Выход"))
+        self.quit_act.triggered.connect(quit_app)
+        menu = self.menu
+        self.destroyed.connect(menu.deleteLater)
 
         self.icon = QSystemTrayIcon(self)
         self.icon.setContextMenu(self.menu)
         self.icon.activated.connect(
             lambda reason: toggle_window() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         backend.appStateChanged.connect(self.update)
+        if hasattr(backend, "profileChanged"):
+            backend.profileChanged.connect(self._sync_profiles)
+        if hasattr(backend, "settingsChanged"):
+            backend.settingsChanged.connect(self._sync_labels)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._theme_changed)
+        self._sync_labels()
         self.update(backend.state)
         if visible:  # тесты: без show() значок нигде не регистрируется
             self.icon.show()
+
+    def _tr(self, key: str, fallback: str) -> str:
+        tr_fn = getattr(self._backend, "tr", None)
+        if callable(tr_fn):
+            return tr_fn(key)
+        return fallback
+
+    def _sync_labels(self) -> None:
+        self.mute.setText(self._tr("tray.mute_mic", "Заглушить микрофон"))
+        self.show_act.setText(self._tr("tray.show", "Открыть окно SC3"))
+        self.quit_act.setText(self._tr("tray.quit", "Выход"))
+        self._sync_profiles()
+
+    def _apply_profile_action(self, action_id: str) -> None:
+        apply_fn = getattr(self._backend, "applyProfile", None)
+        if callable(apply_fn):
+            apply_fn(action_id)
+        else:
+            self._backend.profileAction(action_id)
+
+    def _sync_profiles(self) -> None:
+        rows = [r for r in (self._backend.property("profiles") or []) if r.get("action")]
+        lang = self._backend.property("lang") or "ru"
+        sig = (
+            lang,
+            tuple((r.get("name", ""), r.get("action", ""), bool(r.get("enabled")), bool(r.get("active")))
+                  for r in rows),
+        )
+        if sig == self._profile_sig:
+            return
+        self._profile_sig = sig
+        for act in self._profile_actions:
+            self.menu.removeAction(act)
+            act.deleteLater()
+        self._profile_actions.clear()
+        if not rows:
+            act = QAction(self._tr("profile.empty", "Профилей пока нет"), self.menu)
+            act.setEnabled(False)
+            self.menu.insertAction(self._profile_sep, act)
+            self._profile_actions.append(act)
+            return
+        for r in rows:
+            label = r.get("name", "")
+            act_id = r["action"]
+            act = QAction(label, self.menu)
+            act.setEnabled(bool(r.get("enabled")))
+            if r.get("active"):
+                act.setCheckable(True)
+                act.setChecked(True)
+            act.triggered.connect(lambda _checked=False, a=act_id: self._apply_profile_action(a))
+            self.menu.insertAction(self._profile_sep, act)
+            self._profile_actions.append(act)
 
     def _icon(self, name: str) -> QIcon:
         key = (name, panel_theme())

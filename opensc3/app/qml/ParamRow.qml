@@ -13,10 +13,75 @@ Item {
     property real fraction: row ? row.fraction || 0 : 0.5
     property real centre: row ? row.centre || 0 : 0
     property bool active: false        // the parameter being edited: accent bar
+    property bool interactive: false
+    property real minVal: 0
+    property real maxVal: 1
+    property real step: 0.01
+    property real rawValue: 0
+    readonly property bool dragging: dragArea.pressed
+    property real draftVal: rawValue
+    signal valueEdited(real val)
+    signal valueCommitted(real val)
+
+    onRawValueChanged: if (!dragArea.pressed) draftVal = rawValue
+
+    function clampSnap(v) {
+        const span = maxVal - minVal;
+        if (span <= 0) return minVal;
+        const s = step > 0 ? step : span / 100;
+        const snapped = Math.round((v - minVal) / s) * s + minVal;
+        const clamped = Math.max(minVal, Math.min(maxVal, snapped));
+        return Math.round(clamped * 1000) / 1000;
+    }
+    function valAtX(x) {
+        const frac = Math.max(0, Math.min(1, x / Math.max(1, track.width)));
+        return clampSnap(minVal + frac * (maxVal - minVal));
+    }
+
+    readonly property real shownFraction: {
+        if (interactive && dragArea.pressed && maxVal > minVal)
+            return Math.max(0, Math.min(1, (draftVal - minVal) / (maxVal - minVal)));
+        return Math.max(0, Math.min(1, fraction));
+    }
 
     implicitHeight: 31
-    readonly property real lo: Math.min(centre, fraction)
-    readonly property real hi: Math.max(centre, fraction)
+    readonly property real lo: Math.min(centre, shownFraction)
+    readonly property real hi: Math.max(centre, shownFraction)
+
+    activeFocusOnTab: interactive
+    Accessible.role: interactive ? Accessible.Slider : Accessible.StaticText
+    Accessible.name: param.label
+
+    Keys.onPressed: event => {
+        if (!param.interactive || param.maxVal <= param.minVal)
+            return;
+        let next = param.rawValue;
+        const s = param.step > 0 ? param.step : 0.01;
+        if (event.key === Qt.Key_Right || event.key === Qt.Key_Up)
+            next = param.clampSnap(param.rawValue + s);
+        else if (event.key === Qt.Key_Left || event.key === Qt.Key_Down)
+            next = param.clampSnap(param.rawValue - s);
+        else if (event.key === Qt.Key_Home)
+            next = param.minVal;
+        else if (event.key === Qt.Key_End)
+            next = param.maxVal;
+        else
+            return;
+        param.draftVal = next;
+        param.valueEdited(next);
+        param.valueCommitted(next);
+        event.accepted = true;
+    }
+
+    FocusRing {
+        visible: param.interactive && param.activeFocus
+        theme: param.theme
+        x: -3
+        y: 13
+        width: param.width + 6
+        height: 18
+        radius: 3
+    }
 
     Text {
         text: param.label
@@ -27,7 +92,7 @@ Item {
     Text {
         anchors.right: parent.right
         text: param.value
-        color: param.active ? param.theme.accent : param.theme.drawerText
+        color: param.active || param.dragging ? param.theme.accent : param.theme.drawerText
         font.family: param.theme.fontValue
         font.pixelSize: param.theme.uiTextSize
         font.bold: true
@@ -37,8 +102,8 @@ Item {
         id: track
         y: 21
         width: parent.width
-        height: 3
-        radius: param.theme.uiRadius === 0 ? 0 : 1.5
+        height: param.interactive ? 4 : 3
+        radius: param.theme.uiRadius === 0 ? 0 : height / 2
         color: param.theme.barTrack
     }
     Rectangle {
@@ -47,7 +112,8 @@ Item {
         width: Math.max(2, track.width * (param.hi - param.lo))
         height: track.height
         radius: track.radius
-        color: param.active ? param.theme.accent : param.theme.barFill
+        color: param.active || param.dragging || (param.interactive && dragArea.containsMouse)
+               ? param.theme.accent : param.theme.barFill
     }
     Rectangle {   // zero mark of a bipolar bar
         visible: param.centre > 0
@@ -56,5 +122,62 @@ Item {
         width: 1
         height: track.height + 4
         color: param.theme.drawerDim
+    }
+    Rectangle {   // thumb handle when interactive
+        visible: param.interactive
+        x: Math.max(0, Math.min(track.width - width, track.width * param.shownFraction - width / 2))
+        y: track.y + track.height / 2 - height / 2
+        width: dragArea.containsMouse || dragArea.pressed ? 11 : 9
+        height: width
+        radius: width / 2
+        color: dragArea.pressed ? param.theme.accentLight : param.theme.accent
+        border.width: 1
+        border.color: param.theme.graphBg
+    }
+    MouseArea {
+        id: dragArea
+        property real wheelAccum: 0
+        x: 0
+        y: 12
+        width: param.width
+        height: 20
+        enabled: param.interactive && param.maxVal > param.minVal
+        hoverEnabled: param.interactive
+        preventStealing: true
+        cursorShape: param.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
+        onPressed: mouse => {
+            param.forceActiveFocus();
+            const v = param.valAtX(mouse.x);
+            param.draftVal = v;
+            param.valueEdited(v);
+        }
+        onPositionChanged: mouse => {
+            if (!pressed) return;
+            const v = param.valAtX(mouse.x);
+            if (Math.abs(v - param.draftVal) >= 1e-6) {
+                param.draftVal = v;
+                param.valueEdited(v);
+            }
+        }
+        onReleased: mouse => {
+            const v = param.valAtX(mouse.x);
+            param.draftVal = v;
+            param.valueCommitted(v);
+        }
+        onWheel: wheel => {
+            wheelAccum += wheel.angleDelta.y;
+            const notches = wheelAccum >= 0 ? Math.floor(wheelAccum / 120) : Math.ceil(wheelAccum / 120);
+            if (notches !== 0) {
+                wheelAccum -= notches * 120;
+                const s = param.step > 0 ? param.step : 0.01;
+                const v = param.clampSnap(param.rawValue + notches * s);
+                if (Math.abs(v - param.rawValue) >= 1e-6) {
+                    param.draftVal = v;
+                    param.valueEdited(v);
+                    param.valueCommitted(v);
+                }
+            }
+            wheel.accepted = true;
+        }
     }
 }

@@ -1,25 +1,29 @@
 import QtQuick
 
-// Drop-down menu of sound profiles, hanging under the header's profile chip. The rows are
-// `sc3.profiles` ([{name, note, action?, enabled?, active?}]). In the app each row is an
-// action - «Подкаст — применить», «Вернуть как было», «Как с завода» (later) - behind the
-// write fuse: a click asks `sc3.profileAction(action)`, a disabled row is dim and
-// `sc3.profileHint` says why. Mock-up rows without `action` are plain profiles plus
-// «Новый профиль…» (design/panel/scenes/DemoState.qml).
+// Drop-down menu of sound profiles, hanging under the header's profile chip.
+// Supports both Track 2D rows ({slug, title, description, builtin, active, enabled})
+// and legacy/mock rows ({name, note, action?, enabled?, active?}).
 Item {
     id: menu
-    signal picked()                    // a row was clicked: the window closes the menu
+    signal picked()
+    signal openManager()
     required property Tokens theme
-    required property QtObject sc3     // Backend (app) or DemoState (mock-ups): same shape
-    property int forcedHover: -1       // mock-ups: row drawn as hovered
+    required property QtObject sc3
+    property int forcedHover: -1
     property int mouseHover: -1
+
+    function t(k, fallback) {
+        void(menu.sc3.lang);
+        const s = menu.sc3 && menu.sc3.tr ? menu.sc3.tr(k) : k;
+        return (!s || s === k) && fallback !== undefined ? fallback : s;
+    }
+
     readonly property int hovered: forcedHover >= 0 ? forcedHover : mouseHover
     readonly property var profiles: sc3.profiles || []
-    readonly property bool mock: profiles.length > 0 && profiles[0].action === undefined
     readonly property string hint: sc3.profileHint || ""
     readonly property real ts: theme.uiTextSize
 
-    implicitWidth: 300
+    implicitWidth: 310
     implicitHeight: box.height
 
     Shadow {
@@ -46,7 +50,6 @@ Item {
             y: 6
             width: parent.width - 12
 
-            // No profiles yet: say so instead of an empty box.
             Item {
                 visible: menu.profiles.length === 0
                 width: list.width
@@ -56,47 +59,56 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 3
                     Text {
-                        text: "Профилей пока нет"
+                        text: menu.t("profile.empty", "Профилей пока нет")
                         color: menu.theme.menuDim
                         font.family: menu.theme.fontUi
                         font.pixelSize: menu.ts + 1
                     }
                     Text {
-                        text: "появятся вместе с записью в SC3"
+                        text: menu.t("profile.empty_hint", "появятся вместе с записью в SC3")
                         color: menu.theme.menuDim
                         font.family: menu.theme.fontUi
                         font.pixelSize: menu.ts - 1
                     }
                 }
             }
+
             Repeater {
                 model: menu.profiles
                 delegate: Rectangle {
                     id: item
                     required property var modelData
                     required property int index
-                    readonly property bool active: modelData.active !== undefined ? modelData.active
-                                                                                  : modelData.name === menu.sc3.profile
+                    readonly property string slug: modelData.slug || ""
+                    readonly property string displayName: modelData.title || modelData.name || slug
+                    readonly property string displayNote: modelData.description || modelData.note || ""
+                    readonly property bool active: modelData.active !== undefined
+                        ? modelData.active
+                        : (displayName === menu.sc3.profile || (slug !== "" && slug === menu.sc3.profile))
                     readonly property bool allowed: modelData.enabled !== false
-                    objectName: "profileRow-" + (modelData.action || index)   // tests click it by name
+                    readonly property bool clickable: allowed && (!!modelData.action || slug !== "")
+                    objectName: "profileRow-" + (modelData.action || slug || index)
                     width: list.width
                     height: 50
                     radius: menu.theme.uiRadius
                     opacity: allowed ? 1 : 0.45
                     color: allowed && index === menu.hovered ? menu.theme.menuHover : "transparent"
+
                     MouseArea {
                         anchors.fill: parent
                         hoverEnabled: true
-                        cursorShape: item.allowed && item.modelData.action ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        cursorShape: item.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onContainsMouseChanged: menu.mouseHover = containsMouse ? item.index
                                                 : menu.mouseHover === item.index ? -1 : menu.mouseHover
                         onClicked: {
-                            if (!item.modelData.action || !item.allowed)
-                                return;
-                            // Close first: the action republishes `profiles`, and the Repeater rebuilds this row.
-                            const action = item.modelData.action;
+                            if (!item.clickable) return;
+                            const action = item.modelData.action || "";
+                            const targetSlug = item.slug;
                             menu.picked();
-                            menu.sc3.profileAction(action);
+                            if (action !== "" && menu.sc3.profileAction)
+                                menu.sc3.profileAction(action);
+                            else if (targetSlug !== "" && menu.sc3.applyProfile)
+                                menu.sc3.applyProfile(targetSlug);
                         }
                     }
                     Glyph {
@@ -110,75 +122,131 @@ Item {
                     }
                     Column {
                         x: 36
+                        width: parent.width - 46
                         anchors.verticalCenter: parent.verticalCenter
-                        spacing: 3
+                        spacing: 2
                         Text {
-                            text: item.modelData.name
+                            text: item.displayName
                             color: menu.theme.menuText
                             font.family: menu.theme.fontUi
-                            font.pixelSize: menu.ts + 1
+                            font.pixelSize: menu.ts + 0.5
                             font.bold: item.active
+                            elide: Text.ElideRight
+                            width: parent.width
                         }
                         Text {
-                            text: item.modelData.note
+                            visible: item.displayNote !== ""
+                            text: item.displayNote
                             color: menu.theme.menuDim
                             font.family: menu.theme.fontUi
-                            font.pixelSize: menu.ts - 1
+                            font.pixelSize: menu.ts - 1.5
+                            elide: Text.ElideRight
+                            width: parent.width
                         }
                     }
                 }
             }
-            Rectangle {   // separator
-                visible: menu.mock || menu.hint !== ""
+
+            Rectangle {
                 width: list.width
-                height: 13
+                height: 11
                 color: "transparent"
-                Rectangle { y: 6; x: 8; width: parent.width - 16; height: 1; color: menu.theme.menuBorder }
+                Rectangle { y: 5; x: 8; width: parent.width - 16; height: 1; color: menu.theme.menuBorder }
             }
-            // Why the rows are disabled (the write fuse, on air, not connected).
+
             Item {
-                visible: !menu.mock && menu.hint !== ""
+                visible: menu.hint !== ""
                 width: list.width
-                height: 34
+                height: 32
                 Glyph {
                     x: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    size: 15
+                    size: 14
                     stroke: 2.2
                     color: menu.theme.menuDim
                     strokePath: Icons.lockStroke
                     fillPath: Icons.lockFill
                 }
                 Text {
-                    x: 36
-                    width: parent.width - 44
+                    x: 34
+                    width: parent.width - 42
                     anchors.verticalCenter: parent.verticalCenter
                     text: menu.hint
                     elide: Text.ElideRight
                     color: menu.theme.menuDim
                     font.family: menu.theme.fontUi
-                    font.pixelSize: menu.ts - 1
+                    font.pixelSize: menu.ts - 1.5
                 }
             }
-            Item {
-                visible: menu.mock
+
+            // "Save current..."
+            Rectangle {
+                objectName: "saveProfileMenuItem"
                 width: list.width
-                height: 38
+                height: 36
+                radius: menu.theme.uiRadius
+                color: saveRowArea.containsMouse ? menu.theme.menuHover : "transparent"
                 Glyph {
                     x: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    size: 16
+                    size: 15
                     stroke: 2.2
                     color: menu.theme.menuText
                     strokePath: Icons.plus
                 }
                 Text {
-                    x: 36
+                    x: 34
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "Новый профиль…"
+                    text: menu.sc3.lang === "en" ? "Save current…" : "Сохранить текущий…"
                     color: menu.theme.menuText
                     font.family: menu.theme.fontUi
-                    font.pixelSize: menu.ts + 1
+                    font.pixelSize: menu.ts
+                }
+                MouseArea {
+                    id: saveRowArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        menu.picked();
+                        menu.openManager();
+                    }
+                }
+            }
+
+            // "Manage profiles..."
+            Rectangle {
+                objectName: "manageProfilesMenuItem"
+                width: list.width
+                height: 36
+                radius: menu.theme.uiRadius
+                color: manageRowArea.containsMouse ? menu.theme.menuHover : "transparent"
+                Glyph {
+                    x: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    size: 15
+                    stroke: 2.0
+                    color: menu.theme.accent
+                    strokePath: Icons.pencil
+                }
+                Text {
+                    x: 34
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: menu.t("profile.manage", "Управление профилями…")
+                    color: menu.theme.accent
+                    font.family: menu.theme.fontUi
+                    font.pixelSize: menu.ts
+                    font.bold: true
+                }
+                MouseArea {
+                    id: manageRowArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        menu.picked();
+                        menu.openManager();
+                    }
                 }
             }
         }

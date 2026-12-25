@@ -11,7 +11,6 @@ from opensc3.device import Sc3
 from opensc3.model import Live
 from tests.fake import FakeTransport
 
-Sc3.DELAY = 0
 COMMANDS = (["status"], ["dump"], ["descriptor"])
 
 
@@ -24,12 +23,13 @@ class Gate(unittest.TestCase):
 
     def fake_open(self):
         self.opened.append(1)
-        return Sc3(FakeTransport())
+        return Sc3(FakeTransport(), delay=0)
 
     def run_cli(self, argv, live):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("opensc3.obs.live_status", return_value=live), \
                 mock.patch("opensc3.guard.default_stamp", return_value=self.stamp), \
+                mock.patch("opensc3.ipc.default_socket_path", return_value=Path(self.tmp.name) / "no-sc3d.sock"), \
                 mock.patch.object(cli, "_open", self.fake_open), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(argv)
