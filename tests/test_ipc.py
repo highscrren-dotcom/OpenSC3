@@ -217,6 +217,15 @@ class IpcTransport(unittest.TestCase):
         self.assertFalse(cs.enqueue(b"state-3\n", droppable=False))
         self.assertTrue(cs.closed)
 
+    def test_event_stream_eof_raises_and_timeout_returns_none(self):
+        srv = ipc.IpcServer(self.sock_path, lambda m, p, c: {"ok": True}, epoch=9)
+        _loop, shutdown = _run_server_in_thread(srv)
+        with ipc.IpcClient(self.sock_path) as client, client.subscribe(("state",), timeout=0.1) as stream:
+            self.assertIsNone(stream.next(timeout=0.05))
+            shutdown()
+            with self.assertRaises(ipc.IpcUnavailable):
+                stream.next(timeout=0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

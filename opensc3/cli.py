@@ -286,7 +286,7 @@ def _ipc_run_write(client, method: str, params: dict, label: str) -> int:
             print("✓ задание принято")
             return 0
         while True:
-            ev = stream.next(timeout=15.0)
+            ev = stream.next(timeout=35.0)
             if ev is None:
                 print(f"✗ таймаут ожидания write.done от sc3d ({label})", file=sys.stderr)
                 return 1

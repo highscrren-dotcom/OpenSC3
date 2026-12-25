@@ -85,9 +85,17 @@ class WriteStopped(Exception):
 class ProgressJournal(W.Journal):
     """Журнал записи (`writes.jsonl`), дополнительно уведомляющий службу о каждом кадре и чтении назад."""
 
-    def __init__(self, path: Path | None, *, what: str, undoes: str | None, step) -> None:
+    def __init__(self, path: Path | None, *, what: str, undoes: str | None, step, on_intent=None) -> None:
         super().__init__(path, what=what, undoes=undoes)
         self.step = step
+        self.on_intent = on_intent
+
+    def intent(self, phase: str, w: W.Write) -> dict:
+        entry = super().intent(phase, w)
+        if self.on_intent is not None:
+            intent_count = sum(1 for x in self.entries if x.get("op") == "intent" and x.get("phase") == phase)
+            self.on_intent(phase, intent_count, w.param)
+        return entry
 
     def add(self, op: str, w: W.Write, ack: bool, back: W.WriteValue | None) -> dict:
         entry = super().add(op, w, ack, back)
@@ -236,6 +244,7 @@ class Daemon:
         self._section_blocks: dict[str, dict[str, Any]] = {}
         self._sections_loaded: set[str] = set()
         self._section_queue: list[tuple[str, int]] = []
+        self._section_failed: set[str] = set()
 
         # Планировщик слотов ACP и запись
         self._session = None
@@ -254,8 +263,11 @@ class Daemon:
         self._next_live_at = 0.0
         self._next_probe_at = 0.0
         self._last_audio_scan = -math.inf
+        self._last_mute_poll = -math.inf
+        self._mute_dirty = True
 
         self._active_job: _WriteJob | None = None
+        self._running_job: _WriteJob | None = None
         self._in_apply = False
         self._stopping = False
         self._job_seq = 0
@@ -445,12 +457,13 @@ class Daemon:
                 "cpuMhz": query_dict.get("cpu_mhz"),
             }
         with self._lock:
-            job = self._active_job
+            job = self._running_job or self._active_job
+            running = self._running_job is not None
             active_job = None if job is None else {
                 "job_id": job.job_id,
                 "what": job.what,
                 "title": job.title,
-                "running": self._in_apply,
+                "running": running,
                 "total": job.total,
             }
             blocked = self._blocked
@@ -895,34 +908,67 @@ class Daemon:
     def _handle_section_slot(self, section: str, ctrl: int) -> None:
         self._guard.mark_poll()
         self._last = self._mono()
+        if self._plan is not None:
+            self._plan.delay_mute(self._slot_interval())
+        ok = False
         try:
             if ctrl in P.SYSTEM:
                 body = self._session.read(ctrl)
                 if body is not None:
                     with self._state_lock:
                         self._section_blocks[f"{ctrl:#04x}"] = _format_block_summary(ctrl, body)
+                    ok = True
             else:
                 vals = self._session.node(ctrl)
                 if vals is not None and len(vals) >= R.NEED.get(ctrl, 0):
+                    tvals = tuple(vals)
                     with self._state_lock:
-                        new_nodes = {**self._state.sc3.nodes, ctrl: tuple(vals)}
-                        self._state = replace(
-                            self._state,
-                            sc3=replace(self._state.sc3, nodes=new_nodes, read_at=time.time()),
-                        )
-            self._fails = 0
+                        new_nodes = {**self._state.sc3.nodes, ctrl: tvals}
+                        sc3_up: dict[str, Any] = {"nodes": new_nodes, "read_at": time.time()}
+                        if ctrl == R.PITCH:
+                            voice = R.voice(vals)
+                            sc3_up["voice"] = voice
+                            if self._plan is not None:
+                                self._plan._seen["voice"] = voice
+                        elif ctrl == R.AUTOTUNE:
+                            ekey = R.electric_key(vals)
+                            sc3_up["electric_key"] = ekey
+                            if self._plan is not None:
+                                self._plan._seen["electric_key"] = ekey
+                        elif ctrl in R.DSP_NODES and self._plan is not None:
+                            self._plan.nodes[ctrl] = tvals
+                            if ctrl == R.MIC_TRIM:
+                                sc3_up["mic_trim"] = R.mic_trim(vals)
+                        self._state = replace(self._state, sc3=replace(self._state.sc3, **sc3_up))
+                    ok = True
+            if ok:
+                self._fails = 0
+            else:
+                self._fails += 1
+                self._section_failed.add(section)
+                if self._fails >= poll.MAX_FAILS:
+                    self._trip_circuit_breaker()
+                    return
         except Exception as exc:  # noqa: BLE001
             log.info("секция %s %#04x: %s", section, ctrl, exc)
             self._fails += 1
+            self._section_failed.add(section)
             if self._fails >= poll.MAX_FAILS:
                 self._trip_circuit_breaker()
                 return
+        if section == "_sync":
+            self._update_double_processing()
+            self._emit_state()
+            return
         done = all(sec != section for sec, _ in self._section_queue)
         if done:
-            with self._state_lock:
-                self._sections_loaded.add(section)
+            failed = section in self._section_failed
+            self._section_failed.discard(section)
+            if not failed:
+                with self._state_lock:
+                    self._sections_loaded.add(section)
         self._update_double_processing()
-        self._emit("section", {"section": section, "ctrl": ctrl, "done": done})
+        self._emit("section", {"section": section, "ctrl": ctrl, "done": done, "ok": ok})
         if done:
             self._emit_state()
 
@@ -1007,6 +1053,8 @@ class Daemon:
         with self._lock:
             self._drift_active = True
             self._applied_profile = ""
+        with self._state_lock:
+            self._state = replace(self._state, profile="")
         self._emit(
             "notice",
             {
@@ -1113,14 +1161,19 @@ class Daemon:
             job, self._active_job = self._active_job, None
             if job is None:
                 return
+            self._running_job = job
             cancelled = self._stop_req or self._stop.is_set()
-        if cancelled:
-            self._finish_job(job, status="cancelled", done_count=0, skipped=[], error="остановлено до начала записи")
-            return
-        t_start = self._mono()
-        self._apply_plan(job)
-        if self._plan is not None:
-            self._plan.delay_mute(self._mono() - t_start)
+        try:
+            if cancelled:
+                self._finish_job(job, status="cancelled", done_count=0, skipped=[], error="остановлено до начала записи")
+                return
+            t_start = self._mono()
+            self._apply_plan(job)
+            if self._plan is not None:
+                self._plan.delay_mute(self._mono() - t_start)
+        finally:
+            with self._lock:
+                self._running_job = None
 
     def _apply_plan(self, job: _WriteJob) -> None:
         """ЕДИНСТВЕННОЕ место службы, где зовётся `write.apply` (сторож: `tests/test_safety.py`, `DaemonSafety`)."""
@@ -1158,17 +1211,40 @@ class Daemon:
             if op == "rollback":
                 with self._lock:
                     self._stopping = True
-            if back is not None and self._plan is not None and param.addr in self._plan.nodes:
-                vals = list(self._plan.nodes[param.addr])
-                if param.idx < len(vals):
-                    vals[param.idx] = back
-                    self._plan.nodes[param.addr] = tuple(vals)
-                    up: dict[str, Any] = {"nodes": {param.addr: tuple(vals)}, "read_at": time.time()}
-                    if param.addr == R.MIC_TRIM and isinstance(back, int):
-                        up["mic_trim"] = R.mic_trim(vals)
-                    with self._state_lock:
-                        self._state = replace(self._state, sc3=poll.merge(self._state.sc3, up))
-                    self._emit_state()
+            if back is not None:
+                base_nodes = self._plan.nodes if self._plan is not None else {}
+                cur_tuple = base_nodes.get(param.addr) or self.state.sc3.nodes.get(param.addr)
+                if cur_tuple is not None:
+                    vals = list(cur_tuple)
+                    updated = False
+                    if isinstance(param, W.GroupParam) and isinstance(back, tuple):
+                        end = param.offset + param.count
+                        if end <= len(vals):
+                            vals[param.offset:end] = list(back)
+                            updated = True
+                    elif isinstance(back, int) and param.idx < len(vals):
+                        vals[param.idx] = back
+                        updated = True
+                    if updated:
+                        tvals = tuple(vals)
+                        if self._plan is not None and param.addr in self._plan.nodes:
+                            self._plan.nodes[param.addr] = tvals
+                        up: dict[str, Any] = {"nodes": {param.addr: tvals}, "read_at": time.time()}
+                        if param.addr == R.MIC_TRIM and isinstance(back, int):
+                            up["mic_trim"] = R.mic_trim(vals)
+                        elif param.addr == R.PITCH:
+                            voice = R.voice(vals)
+                            up["voice"] = voice
+                            if self._plan is not None:
+                                self._plan._seen["voice"] = voice
+                        elif param.addr == R.AUTOTUNE:
+                            ekey = R.electric_key(vals)
+                            up["electric_key"] = ekey
+                            if self._plan is not None:
+                                self._plan._seen["electric_key"] = ekey
+                        with self._state_lock:
+                            self._state = replace(self._state, sc3=poll.merge(self._state.sc3, up))
+                        self._emit_state()
             self._emit(
                 "write.progress",
                 {
@@ -1181,7 +1257,22 @@ class Daemon:
                 },
             )
 
-        journal = ProgressJournal(self._journal_path(), what=job.what, undoes=job.undoes, step=step)
+        def on_intent(phase: str, n: int, param) -> None:
+            self._emit(
+                "write.progress",
+                {
+                    "job_id": job.job_id,
+                    "title": f"{job.title} — откат" if phase == "rollback" else job.title,
+                    "op": "intent",
+                    "done": n,
+                    "total": max(total, n),
+                    "key": param.key,
+                },
+            )
+
+        journal = ProgressJournal(
+            self._journal_path(), what=job.what, undoes=job.undoes, step=step, on_intent=on_intent
+        )
         self._emit(
             "write.progress",
             {"job_id": job.job_id, "title": job.title, "op": "start", "done": 0, "total": total},
@@ -1217,6 +1308,19 @@ class Daemon:
 
         if self._plan is not None:
             self._plan.reread(R.DSP_NODES)
+        done_params = [d.write.param for d in res.done] if res is not None else [w.param for w in job.plan.writes]
+        written_extra = sorted({
+            p.addr for p in done_params
+            if p.addr not in R.DSP_NODES and p.addr not in P.NEVER
+        })
+        if written_extra:
+            with self._lock:
+                existing = set(self._section_queue)
+                for addr in written_extra:
+                    pair = ("_sync", addr)
+                    if pair not in existing:
+                        self._section_queue.append(pair)
+                        existing.add(pair)
         if err is None and res is not None:
             if job.profile_name is not None:
                 with self._lock:
@@ -1325,7 +1429,8 @@ class Daemon:
             now = self._mono()
             if self._pw_nodes is None or now - self._last_audio_scan >= AUDIO_INTERVAL * self._time_scale:
                 self._scan_audio()
-            else:
+            elif self._mute_dirty or now - self._last_mute_poll >= AUDIO_INTERVAL * self._time_scale:
+                self._mute_dirty = False
                 self._read_mute()
             self._sync_meter()
             if self.meter_running:
@@ -1351,12 +1456,14 @@ class Daemon:
                 self._state = replace(self._state, audio=replace(self._state.audio, present=nodes is not None))
         if changed:
             self._sync_meter()
+        self._mute_dirty = False
         self._read_mute(emit_on_change=True)
         self._update_double_processing()
         if changed:
             self._emit_state()
 
     def _read_mute(self, *, emit_on_change: bool = True) -> bool | None:
+        self._last_mute_poll = self._mono()
         nodes = self._pw_nodes
         if nodes is None:
             mute = None
@@ -1366,6 +1473,13 @@ class Daemon:
             except Exception as exc:  # noqa: BLE001
                 log.warning("PipeWire mute: %s", exc)
                 mute = None
+            if mute is None:
+                # PipeWire мог перезапуститься — сбросим кэш узлов, чтобы пересканировать на следующем тике
+                with self._state_lock:
+                    if self._pw_nodes is nodes:
+                        self._pw_nodes = None
+                        self._state = replace(self._state, audio=replace(self._state.audio, present=False))
+                self._sync_meter()
         changed = False
         with self._state_lock:
             if self._state.audio.pw_muted != mute:
@@ -1384,6 +1498,8 @@ class Daemon:
             self._core.set_mute(nodes, muted)
         except Exception as exc:  # noqa: BLE001
             raise ipc.IpcError(ipc.ERR_INTERNAL, "INTERNAL", f"PipeWire: {exc}") from None
+        self._mute_dirty = True
+        self._audio_wake.set()
         return self._read_mute(emit_on_change=True)
 
     def _sync_meter(self) -> None:
@@ -1754,6 +1870,8 @@ class Daemon:
             cfg_p = self.config.profiles
             slot_a = cfg_p.active or "podcast"
             slot_b = cfg_p.ab_slot_b or "factory"
+            if slot_b == "factory" and self._load_factory() is None:
+                slot_b = "clean"
             target_slot = "b" if self._ab_side == "a" else "a"
             target_name = slot_b if target_slot == "b" else slot_a
             job = self._prepare_profile_job(target_name, ab_slot=target_slot, idempotency_key=idem_key)
@@ -1791,24 +1909,30 @@ class Daemon:
         if method == "write.cancel":
             want_id = params.get("job_id")
             with self._lock:
-                job = self._active_job
+                queued_job = self._active_job
+                running_job = self._running_job
+                job = running_job or queued_job
                 in_apply = self._in_apply
                 if not in_apply and job is None:
                     return {"cancelled": False, "job_id": want_id}
                 if want_id is not None and job is not None and job.job_id != want_id:
-                    return {"cancelled": False, "job_id": want_id}
-                if not in_apply and job is not None:
+                    raise ipc.IpcError(
+                        ipc.ERR_INVALID_PARAM,
+                        "INVALID_PARAM",
+                        f"активно другое задание ({job.job_id}), а не {want_id!r}",
+                    )
+                if not in_apply and running_job is None and queued_job is not None:
                     self._active_job = None
                     self._stop.clear()
                     self._stop_req = False
-                    cancelled_id = job.job_id
+                    cancelled_id = queued_job.job_id
                 else:
                     self._stop_req = True
                     self._stop.set()
                     cancelled_id = job.job_id if job is not None else want_id
-            if not in_apply and job is not None:
+            if not in_apply and running_job is None and queued_job is not None:
                 self._finish_job(
-                    job, status="cancelled", done_count=0, skipped=[], error="отменено до начала записи"
+                    queued_job, status="cancelled", done_count=0, skipped=[], error="отменено до начала записи"
                 )
             self._wake.set()
             return {"cancelled": True, "job_id": cancelled_id}

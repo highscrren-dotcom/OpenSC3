@@ -669,6 +669,41 @@ class Shape(BackendCase):
         self.assertTrue(b.property("voiceCheckNote"))
         b.copyText("http://127.0.0.1:4477/")
 
+    def test_daemon_snapshot_dsp_metrics_and_trim_coalescing(self):
+        from pathlib import Path
+
+        from opensc3 import ipc
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+        from opensc3.model import AppState, Channel, Link, Live, Sc3State
+        b = Backend(FakeCore("write"), use_daemon=True, socket_path=Path("/tmp/nonexistent-sc3d.sock"))
+        try:
+            st = AppState(
+                sc3=Sc3State(link=Link.CONNECTED, firmware="V22", dsp_load=0.72, mic=Channel(trim_db=0.0)),
+                live=Live.OFF,
+            )
+            b._apply_ipc_snapshot({
+                "state": ipc.serialize_state(st),
+                "dsp_metrics": {"cpuPct": 72, "ramPct": 58},
+                "active_job": None,
+            })
+            self.assertEqual(b.property("dspLoadPct"), 72)
+            self.assertEqual(b.property("dspRamPct"), 58)
+
+            enqueued = []
+            b._ipc_enqueue = lambda m, p=None, **kw: enqueued.append((m, p))
+            b._daemon_connected = True
+            b._polling = True
+            b._write_enabled = True
+            b._write_tier = "dsp_safe"
+            b._state = st
+            b.setMicTrim(1.0)
+            b.setMicTrim(2.5)
+            b._flush_daemon_patch()
+            self.assertEqual(enqueued, [("params.patch", {"items": [["mic.trim", 2.5]]})])
+        finally:
+            b.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

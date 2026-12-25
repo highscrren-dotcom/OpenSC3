@@ -626,7 +626,10 @@ class EventStream:
                     continue
                 chunk = sock.recv(4096)
                 if not chunk:
-                    return None
+                    if self._closed:
+                        return None
+                    self._closed = True
+                    raise IpcUnavailable("соединение с sc3d закрыто")
                 self._buf.extend(chunk)
                 if len(self._buf) > DEFAULT_MAX_LINE * 4:
                     raise IpcUnavailable("поток событий превысил допустимый размер строки")
@@ -640,7 +643,10 @@ class EventStream:
                     sock.settimeout(old_timeout)
 
     def next(self, timeout: float | None = None) -> dict[str, Any] | None:
-        """Читает следующее событие (`{"event", "epoch", "seq", "data"}`); None — поток закрыт или таймаут."""
+        """Читает следующее событие (`{"event", "epoch", "seq", "data"}`); None — таймаут или локальное закрытие.
+
+        При обрыве/EOF со стороны службы поднимает `IpcUnavailable`.
+        """
         try:
             while True:
                 msg = self._read_msg(timeout=self.timeout if timeout is None else timeout)

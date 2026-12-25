@@ -539,7 +539,10 @@ class DaemonTests(unittest.TestCase):
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/nope", timeout=2.0)
-        self.assertEqual(ctx.exception.code, 404)
+        try:
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            ctx.exception.close()
 
         async def check_ws(path: str) -> dict:
             from websockets.asyncio.client import connect
@@ -619,6 +622,67 @@ class DaemonTests(unittest.TestCase):
             )
             self.assertEqual(saved["name"], "auto_v")
             self.assertTrue(saved["items"])
+
+    def test_milestone1_reliability_fixes(self):
+        self.assertIn(0xA6, R.SECTION_NODES["mic"])
+        mute_calls = 0
+
+        class CountingCore(FakeCore):
+            def get_mute(self, nodes):
+                nonlocal mute_calls
+                mute_calls += 1
+                return super().get_mute(nodes)
+
+        core = CountingCore("write", time_scale=40.0)
+        core.live = Live.OFF
+        cfg = C.update_config(C.Config(), {"safety": {"write_tier": "dsp_full"}})
+        h = self._start(cfg, core=core)
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("levels", "notice", "write"), timeout=2.0) as st:
+            self._wait_nodes(client)
+            # За 0.3 с с активным LevelMeter (25 Гц) get_mute не должен опрашиваться 25 раз/с
+            mute_calls = 0
+            time.sleep(0.32)
+            self.assertLessEqual(mute_calls, 2)
+
+            # write.cancel с неверным job_id отклоняется, пока задание стоит в очереди
+            orig_sleep = h.daemon._sleep
+            h.daemon._sleep = lambda _s: time.sleep(0.05)
+            try:
+                resp = client.call("profile.apply", {"name": "podcast"})
+                jid = resp["job_id"]
+                with self.assertRaises(ipc.IpcError) as bad_cancel:
+                    client.call("write.cancel", {"job_id": "wrong-id"})
+                self.assertEqual(bad_cancel.exception.code, ipc.ERR_INVALID_PARAM)
+                ok_cancel = client.call("write.cancel", {"job_id": jid})
+                self.assertTrue(ok_cancel["cancelled"])
+                self.assertEqual(ok_cancel["job_id"], jid)
+                self._wait_write_done(st, jid, timeout=4.0)
+            finally:
+                h.daemon._sleep = orig_sleep
+
+            # profile.ab_toggle без factory-эталона переключается на clean
+            ab = client.call("profile.ab_toggle")
+            self.assertTrue(ab["job_id"])
+            done_ab = self._wait_write_done(st, ab["job_id"], timeout=5.0)
+            self.assertEqual(done_ab["status"], "ok")
+
+            # Дрейф сбрасывает state.profile
+            h.daemon._handle_drift_event()
+            self.assertEqual(client.call("state.snapshot")["state"]["profile"], "")
+
+            # Программная запись 0x85 не вызывает ложный drift
+            drifts_before = 0
+            while st.next(timeout=0.02) is not None:
+                pass
+            pj = client.call("params.patch", {"items": [["pitch.semitones", -5.5], ["pitch.on", "on"]]})
+            done_p = self._wait_write_done(st, pj["job_id"], timeout=5.0)
+            self.assertEqual(done_p["status"], "ok")
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                ev = st.next(timeout=0.05)
+                if ev and ev.get("event") == "notice" and ev["data"].get("kind") == "drift":
+                    drifts_before += 1
+            self.assertEqual(drifts_before, 0)
 
 
 if __name__ == "__main__":

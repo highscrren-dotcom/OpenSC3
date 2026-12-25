@@ -68,7 +68,12 @@ class _FakePipeProc:
             self._writer_t.start()
         else:
             os.close(w_fd)
+            os.close(r_fd)
             self._writer_t = None
+            self.stdout = None
+            self.stdin = _MemWriter()
+            self._rc: int | None = None
+            return
         self.stdout = os.fdopen(r_fd, "rb", buffering=0)
         self.stdin = _MemWriter()
         self._rc: int | None = None

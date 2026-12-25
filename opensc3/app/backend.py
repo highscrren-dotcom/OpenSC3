@@ -1655,8 +1655,10 @@ class Backend(QObject):
     def _desired_topics(self) -> list[str]:
         return list(ipc.ALL_TOPICS) if self._visible else list(ipc.DEFAULT_TOPICS)
 
-    def _ipc_enqueue(self, method: str, params: dict | None = None, *, on_ok=None, error_prefix: str = "") -> None:
-        self._ipc_cmd_queue.put((method, dict(params or {}), on_ok, error_prefix))
+    def _ipc_enqueue(
+        self, method: str, params: dict | None = None, *, on_ok=None, on_err=None, error_prefix: str = ""
+    ) -> None:
+        self._ipc_cmd_queue.put((method, dict(params or {}), on_ok, on_err, error_prefix))
 
     def _ipc_cmd_loop(self) -> None:
         with ipc.IpcClient(self._socket_path, timeout=2.0) as client:
@@ -1667,11 +1669,13 @@ class Backend(QObject):
                     continue
                 if item is None:
                     break
-                method, params, on_ok, err_prefix = item
+                method, params, on_ok, on_err, err_prefix = item
                 try:
                     res = client.call(method, params)
                 except (ipc.IpcError, ipc.IpcUnavailable, OSError, TimeoutError) as exc:
                     msg = f"{err_prefix}: {exc}" if err_prefix else str(exc)
+                    if on_err is not None:
+                        on_err(exc)
                     self._ipcActionError.emit(msg)
                     continue
                 if on_ok is not None:
@@ -1813,10 +1817,14 @@ class Backend(QObject):
                 except ValueError:
                     continue
             self._blocks = new_blocks
+        dsp_metrics = data.get("dsp_metrics")
         if 0x02 in self._blocks:
             metrics = view.dsp_metrics(self._blocks[0x02])
             self._dsp_load_pct = _pct(metrics.get("cpuPct"))
             self._dsp_ram_pct = _pct(metrics.get("ramPct"))
+        elif isinstance(dsp_metrics, Mapping):
+            self._dsp_load_pct = _pct(dsp_metrics.get("cpuPct"))
+            self._dsp_ram_pct = _pct(dsp_metrics.get("ramPct"))
         elif st.sc3.dsp_load is not None:
             self._dsp_load_pct = _pct(st.sc3.dsp_load * 100.0)
         elif st.sc3.link is not Link.CONNECTED:
@@ -2082,7 +2090,9 @@ class Backend(QObject):
         db = poll.trim_step(float(db), *TRIM_DB)
         self._trim_target = db
         if self._use_daemon:
-            self._ipc_enqueue("params.patch", {"items": [["mic.trim", db]]}, error_prefix="поправка MIC")
+            self._daemon_patch_buf["mic.trim"] = db
+            if not self._daemon_patch_timer.isActive():
+                self._daemon_patch_timer.start()
             self._publish()
             return
         if self._control is not None:
@@ -2220,6 +2230,8 @@ class Backend(QObject):
             return
         if self._use_daemon:
             def _after_del(_res) -> None:
+                if self._active_profile_slug == clean_slug:
+                    self._active_profile_slug = ""
                 self._ipcNote.emit(f"Профиль «{clean_slug}» удалён")
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
             self._ipc_enqueue(
@@ -2401,6 +2413,15 @@ class Backend(QObject):
         if prof is None:
             self._set_note(f"Голос не найден: {name}", live=False)
             return
+        if why := self._write_refusal():
+            self._set_note(why, live=False)
+            return
+        if self._write_tier != "dsp_full":
+            self._set_note(i18n.tr("tier.blocked", self._lang, tier="dsp_full"), live=False)
+            return
+        if self._progress[0]:
+            self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
+            return
         self._active_voice_slug = prof.name
         self.patchParams([[k, v] for k, v in prof.items])
 
@@ -2416,6 +2437,8 @@ class Backend(QObject):
             return
         if self._use_daemon:
             def _after_del(_res) -> None:
+                if self._active_voice_slug == clean_slug:
+                    self._active_voice_slug = ""
                 self._ipcNote.emit(f"Голос «{clean_slug}» удалён")
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
             self._ipc_enqueue(
@@ -2457,11 +2480,11 @@ class Backend(QObject):
             self._set_note(f"запись уже идёт ({self._progress[0]})", live=False)
             return
         if self._use_daemon:
-            if next_active and fallback_clean:
-                self._ipc_enqueue("profile.apply", {"name": CLEAN}, error_prefix="A/B")
-            else:
-                self._ipc_enqueue("profile.ab_toggle", {}, error_prefix="A/B")
+            prev_active = self._ab_active
+            def _revert(_exc) -> None:
+                self._ab_active = prev_active
             self._ab_active = next_active
+            self._ipc_enqueue("profile.ab_toggle", {}, on_err=_revert, error_prefix="A/B")
             self._publish()
             return
         self.applyProfile(target)
