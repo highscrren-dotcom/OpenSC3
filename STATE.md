@@ -27,7 +27,12 @@
   - автодополнение оболочки `completions/{sc3.fish,sc3.bash,_sc3}` + `sc3 install --completions` (`install.py`, `cli.py`);
   - доработан `packaging/arch/PKGBUILD` / `.SRCINFO` (изолированный `XDG_RUNTIME_DIR` + `offscreen` в `check()`, установка `sc3d.service` и completions в `package()`);
   - руководство [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) (OBS, Waybar, KDE/Hyprland/Sway, completions), тесты в `test_app_main.py`, `test_app_backend.py` (поправлено ожидание `requestSectionNodes("voice")`), `test_daemon.py`, `test_app_qml.py`, `test_install.py`.
-- **Проверки (26.12):** `sc3 doctor` — **всё в порядке** (0 проблем); `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — 0 предупреждений; `bash -n`, `fish -n`, `zsh -n` для `completions/*` и `PKGBUILD` — OK; `sc3 install --daemon --completions --dry-run` — код 0; offscreen-рендеры `default` `1200x938` (348 КБ), `mic` `1200x1384` (460 КБ), `voice` `1200x1424` (444 КБ), `routing` `1200x1340` (421 КБ); `sc3d.service` — `active` (`connected`, эфир `OFF`, `kernel: clean`); `sc3 overlay --url` → `http://127.0.0.1:4466/`; `sc3 watch --once --format waybar` — валидный JSON; `sc3 profile list` (6) и `sc3 voice list` (9); полный прогон (при работающем `sc3d.service`) — **458/458 OK** за 66,27 с (0 ошибок, 0 пропусков, 0 предупреждений; включает `tests/test_safety.py`).
+- **Полировка и харденинг (26.12, ч. 2 — проверено):**
+  - `Card.qml`: ширина заголовка ограничена до `badgeRect` / правого края с `elide: Text.ElideRight`; компактные ключи `voice.card.{reverb,plate,freqshift,howling,pitch}` в `i18n.py` и `VoiceDrawer.qml` (все заголовки в правой колонке помещаются полностью);
+  - `profiles.py`: `RESERVED_VOICE_NAMES`, защита встроенных имён голосов в `validate_slug(..., kind=...)`, `save_profile`, `delete_profile`, `duplicate_profile`, копирование встроенных голосов через `load_voice_preset`;
+  - `daemon.py`: helper `_enqueue_section`, отказ в `profile.save` при пустом снимке и автопостановка секции `voice` в очередь для `kind="voice"`;
+  - автодополнения `fish`/`bash`/`zsh` установлены в `$HOME` командой `sc3 install --daemon --completions`.
+- **Проверки (26.12, ч. 2):** `sc3 doctor` — **всё в порядке** (0 проблем); `ruff check .` — чисто; offscreen-рендер `voice` `1200x1424` — без обрезки заголовков; `sc3d.service` — `active` (`connected`, эфир `OFF`, `kernel: clean`); полный прогон (при работающем `sc3d.service`) — **459/459 OK** за 66,02 с (0 ошибок, 0 пропусков, 0 предупреждений; включает `tests/test_safety.py`).
 
 ## Следующие шаги (по желанию владельца)
 

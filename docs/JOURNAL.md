@@ -5,6 +5,17 @@
 
 ---
 
+## 2026-12-26 (s1dPC, ч. 2) — Полировка заголовков `Card`, защита встроенных голосов и установка completions
+
+**Сделано.**
+- **UI:** в `Card.qml` заголовок ограничен шириной между `x: 14` и `badgeRect` (или правым краем) с `elide: Text.ElideRight`; в `i18n.py` добавлены компактные ключи `voice.card.{reverb,plate,freqshift,howling,pitch}`; в `VoiceDrawer.qml` все 5 правых карточек переведены на них.
+- **Профили и `sc3d`:** в `profiles.py` добавлен `RESERVED_VOICE_NAMES`, `validate_slug(..., kind=...)` защищает встроенные имена голосов в `save_profile`/`delete_profile`/`duplicate_profile`, а `duplicate_profile(..., kind="voice")` поддерживает копирование встроенных пресетов через `load_voice_preset`; в `daemon.py` выделен `_enqueue_section`, а `profile.save` без `items` отказывает при пустом снимке и для `kind="voice"` сам ставит секцию `voice` в очередь чтения.
+- **Тесты и установка:** расширены `tests/test_profiles.py`, `tests/test_daemon.py` и `tests/test_app_qml.py` (в тесте mock QML-окна проверены ключи `RU:voice.card.*` и границы заголовков); установлены автодополнения `fish`/`bash`/`zsh` через `python3 -B -m opensc3 install --daemon --completions`.
+
+**Проверки.** `ruff check .` — чисто; offscreen-скриншот `voice` (`1200x1424`) — все 6 заголовков (`Эхо`, `Реверб`, `Пластина`, `Сдвиг Гц`, `Антизавязка`, `Высота`) без обрезки; `sc3 install --daemon --completions` — OK; `sc3d.service` перезапущен (`active`, `connected`, эфир `OFF`, `kernel: clean`); `sc3 doctor` — всё в порядке; полный прогон — **459/459 OK за 66,02 с** (0 ошибок, 0 пропусков, 0 предупреждений).
+
+---
+
 ## 2026-12-26 (s1dPC) — Полный цикл профилей/голосов, D-Bus-управление, completions и упаковка
 
 **Статус:** реализовано и проверено (read-only вживую + полный офлайн-прогон, без `sudo`, `git push`, прошивки и живой записи ACP).

@@ -662,7 +662,7 @@ Drawer {
                 theme: drawer.theme
                 width: parent.cw
                 height: parent.chTop
-                title: drawer.t("voice.reverb", "Реверб") + " (0x8A)"
+                title: drawer.t("voice.card.reverb", "Реверб") + " (0x8A)"
                 ready: !!(drawer.fx && drawer.fx.reverb)
                 badge: ready && drawer.fx.reverb.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")
                 badgeOn: !!(drawer.fx && drawer.fx.reverb && drawer.fx.reverb.on)
@@ -719,7 +719,7 @@ Drawer {
                 theme: drawer.theme
                 width: parent.cw
                 height: parent.chMid
-                title: drawer.t("voice.plate", "Пластина") + " (0x8B)"
+                title: drawer.t("voice.card.plate", "Пластина") + " (0x8B)"
                 ready: !!(drawer.fx && drawer.fx.plate)
                 badge: ready && drawer.fx.plate.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")
                 badgeOn: !!(drawer.fx && drawer.fx.plate && drawer.fx.plate.on)
@@ -745,7 +745,7 @@ Drawer {
                 theme: drawer.theme
                 width: parent.cw
                 height: parent.chMid
-                title: drawer.t("voice.freqshift", "Сдвиг Гц") + " (0x83)"
+                title: drawer.t("voice.card.freqshift", "Сдвиг Гц") + " (0x83)"
                 ready: !!(drawer.fx && drawer.fx.freqshift)
                 badge: ready && drawer.fx.freqshift.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")
                 badgeOn: !!(drawer.fx && drawer.fx.freqshift && drawer.fx.freqshift.on)
@@ -773,7 +773,7 @@ Drawer {
                 theme: drawer.theme
                 width: parent.cw
                 height: parent.chBot
-                title: drawer.t("voice.howling", "Завязка") + " (0x84)"
+                title: drawer.t("voice.card.howling", "Антизавязка") + " (0x84)"
                 ready: !!(drawer.fx && drawer.fx.howling)
                 badge: ready && drawer.fx.howling.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")
                 badgeOn: !!(drawer.fx && drawer.fx.howling && drawer.fx.howling.on)
@@ -801,7 +801,7 @@ Drawer {
                 theme: drawer.theme
                 width: parent.cw
                 height: parent.chBot
-                title: drawer.t("voice.pitch", "Высота") + " (0x85)"
+                title: drawer.t("voice.card.pitch", "Высота") + " (0x85)"
                 ready: !!(drawer.fx && drawer.fx.pitch)
                 badge: ready && drawer.fx.pitch.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")
                 badgeOn: !!(drawer.fx && drawer.fx.pitch && drawer.fx.pitch.on)

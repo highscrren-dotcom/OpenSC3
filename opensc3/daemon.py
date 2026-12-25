@@ -1591,6 +1591,19 @@ class Daemon:
             return out
         raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "items должен быть объектом или списком пар")
 
+    def _enqueue_section(self, section: str) -> list[int]:
+        addrs = _section_addrs(section)
+        with self._lock:
+            existing = set(self._section_queue)
+            queued: list[int] = []
+            for addr in addrs:
+                pair = (section, addr)
+                if pair not in existing:
+                    self._section_queue.append(pair)
+                    queued.append(addr)
+        self._wake.set()
+        return queued
+
     # -- диспетчер JSON-RPC 2.0 ---------------------------------------------------------------------------
 
     async def _handle_rpc(self, method: str, params: dict[str, Any], _client: ipc.ClientSession) -> Any:
@@ -1702,6 +1715,20 @@ class Daemon:
                         description=str(params.get("description", "")),
                         tier=str(params.get("tier", "dsp_safe")),
                     )
+                    if not prof.items:
+                        if str(kind) == "voice":
+                            self._enqueue_section("voice")
+                            raise ipc.IpcError(
+                                ipc.ERR_INVALID_PARAM,
+                                "INVALID_PARAM",
+                                "голосовые узлы SC3 ещё не прочитаны; чтение секции voice поставлено в очередь — "
+                                "повторите через пару секунд",
+                            )
+                        raise ipc.IpcError(
+                            ipc.ERR_INVALID_PARAM,
+                            "INVALID_PARAM",
+                            "нет прочитанных узлов SC3 для сохранения профиля",
+                        )
                 path = PR.save_profile(prof, kind=str(kind), validate=True)
             except (OSError, ValueError, TypeError, W.WriteError) as exc:
                 raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
@@ -1858,17 +1885,7 @@ class Daemon:
             section = params.get("section")
             if not isinstance(section, str) or not section:
                 raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "требуется строковое имя секции section")
-            addrs = _section_addrs(section)
-            with self._lock:
-                existing = set(self._section_queue)
-                queued: list[int] = []
-                for addr in addrs:
-                    pair = (section, addr)
-                    if pair not in existing:
-                        self._section_queue.append(pair)
-                        queued.append(addr)
-            self._wake.set()
-            return {"section": section, "queued": queued}
+            return {"section": section, "queued": self._enqueue_section(section)}
 
         raise ipc.IpcError(ipc.ERR_METHOD_NOT_FOUND, "METHOD_NOT_FOUND", f"неизвестный метод: {method!r}")
 

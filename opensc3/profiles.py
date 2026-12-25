@@ -288,6 +288,8 @@ VOICE_PRESETS: dict[str, Profile] = {
     )
 }
 
+RESERVED_VOICE_NAMES = frozenset(VOICE_PRESETS)
+
 
 @dataclass(frozen=True)
 class Row:
@@ -341,15 +343,19 @@ def _resolve_dir(kind: str, base_dir: Path | None) -> Path:
     return profiles_dir() if kind == "profile" else voices_dir()
 
 
-def validate_slug(slug: str, *, allow_reserved: bool = True) -> str:
+def validate_slug(slug: str, *, allow_reserved: bool = True, kind: str = "profile") -> str:
     """Проверяет безопасное имя профиля (`^[a-z0-9][a-z0-9_-]{0,47}$`).
 
-    При `allow_reserved=False` дополнительно отклоняет встроенные имена (`podcast`, `clean`, `factory`).
+    При `allow_reserved=False` дополнительно отклоняет встроенные имена (`podcast`, `clean`, `factory`),
+    а для `kind="voice"` — ещё и имена встроенных голосов (`RESERVED_VOICE_NAMES`).
     """
     if not isinstance(slug, str) or not C.SLUG_RE.match(slug):
         raise ValueError(f"недопустимое имя профиля/голоса: {slug!r}")
-    if not allow_reserved and slug in RESERVED_NAMES:
-        raise ValueError(f"имя {slug!r} зарезервировано встроенным профилем")
+    if not allow_reserved:
+        if slug in RESERVED_NAMES:
+            raise ValueError(f"имя {slug!r} зарезервировано встроенным профилем")
+        if kind == "voice" and slug in VOICE_PRESETS:
+            raise ValueError(f"имя {slug!r} зарезервировано встроенным голосом")
     return slug
 
 
@@ -680,7 +686,7 @@ def save_profile(
 ) -> Path:
     """Сохраняет пользовательский профиль или голос атомарно (`0o600`), защищая встроенные имена."""
     dir_path = _resolve_dir(kind, base_dir)
-    slug = validate_slug(profile.name, allow_reserved=False)
+    slug = validate_slug(profile.name, allow_reserved=False, kind=kind)
     text = profile_to_toml(profile, validate=validate)
     path = _profile_path(dir_path, slug)
     return C._atomic_write_text(path, text, backup=False, max_backup_bytes=MAX_PROFILE_BYTES)
@@ -689,7 +695,7 @@ def save_profile(
 def delete_profile(slug: str, base_dir: Path | None = None, *, kind: str = "profile") -> None:
     """Удаляет пользовательский профиль/голос, отклоняя встроенные имена и симлинки."""
     dir_path = _resolve_dir(kind, base_dir)
-    valid_slug = validate_slug(slug, allow_reserved=False)
+    valid_slug = validate_slug(slug, allow_reserved=False, kind=kind)
     if dir_path.is_symlink():
         raise ValueError(f"отказ удалять из каталога-симлинка: {dir_path}")
     path = _profile_path(dir_path, valid_slug)
@@ -712,8 +718,11 @@ def duplicate_profile(
     factory_profile: Profile | None = None,
 ) -> Profile:
     """Копирует существующий профиль или голос под новым безопасным именем."""
-    src = load_profile(src_slug, base_dir=base_dir, kind=kind, factory_profile=factory_profile)
-    dst_slug = validate_slug(new_slug, allow_reserved=False)
+    if kind == "voice":
+        src = load_voice_preset(src_slug, base_dir=base_dir)
+    else:
+        src = load_profile(src_slug, base_dir=base_dir, kind=kind, factory_profile=factory_profile)
+    dst_slug = validate_slug(new_slug, allow_reserved=False, kind=kind)
     title = new_title if new_title is not None else f"{src.title} (копия)"
     copy = Profile(
         name=dst_slug,

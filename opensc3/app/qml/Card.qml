@@ -31,6 +31,8 @@ Rectangle {
         id: heading
         x: 14
         y: 11
+        width: Math.max(0, (badgeRect.visible ? badgeRect.x - 8 : card.width - 14) - x)
+        elide: Text.ElideRight
         text: card.title
         color: card.theme.drawerText
         font.family: card.theme.fontUi

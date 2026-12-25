@@ -886,6 +886,34 @@ class Track2DInteractive(unittest.TestCase):
                 self.assertTrue(any(e.get("fn") == "applyVoice" and e.get("slug") == "clear" for e in events))
                 self.assertTrue(any(e.get("fn") == "applyVoice" and e.get("slug") == "voice_radio" for e in events))
                 self.assertTrue(any(e.get("fn") == "deleteVoice" and e.get("slug") == "voice_radio" for e in events))
+
+                from pathlib import Path
+
+                card_src = (Path(__file__).resolve().parent.parent / "opensc3/app/qml/Card.qml").read_text(encoding="utf-8")
+                self.assertIn("elide: Text.ElideRight", card_src)
+
+                def _walk(item):
+                    yield item
+                    for ch in item.childItems():
+                        yield from _walk(ch)
+
+                expected = (
+                    "RU:voice.card.reverb (0x8A)",
+                    "RU:voice.card.plate (0x8B)",
+                    "RU:voice.card.freqshift (0x83)",
+                    "RU:voice.card.howling (0x84)",
+                    "RU:voice.card.pitch (0x85)",
+                )
+                seen = set()
+                for item in _walk(root):
+                    text = item.property("text")
+                    if text in expected:
+                        card = item.parentItem()
+                        self.assertIsNotNone(card)
+                        self.assertLessEqual(item.x() + item.width(), card.width() - 14 + 0.01, text)
+                        self.assertGreater(item.width(), 0, text)
+                        seen.add(text)
+                self.assertEqual(seen, set(expected))
             finally:
                 close()
             self.assertEqual(qml.problems, [])

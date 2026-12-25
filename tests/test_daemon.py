@@ -580,6 +580,46 @@ class DaemonTests(unittest.TestCase):
             self.assertTrue(any(v["name"] == "custom_v" for v in listed["voices"]))
             self.assertTrue(any(p["name"] == "pod_copy" for p in listed["profiles"]))
 
+    def test_profile_save_voice_empty_snapshot_and_reserved_name(self):
+        h = self._start()
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("section",), timeout=2.0) as stream:
+            self._wait_nodes(client)
+            with self.assertRaises(ipc.IpcError) as reserved_ctx:
+                client.call(
+                    "profile.save",
+                    {
+                        "name": "robot",
+                        "title": "Подмена",
+                        "kind": "voice",
+                        "tier": "dsp_full",
+                        "items": [["vcpro.on", "on"]],
+                    },
+                )
+            self.assertEqual(reserved_ctx.exception.code, ipc.ERR_INVALID_PARAM)
+
+            with self.assertRaises(ipc.IpcError) as empty_ctx:
+                client.call(
+                    "profile.save",
+                    {"name": "auto_v", "title": "Авто голос", "kind": "voice", "tier": "dsp_full"},
+                )
+            self.assertEqual(empty_ctx.exception.code, ipc.ERR_INVALID_PARAM)
+            self.assertIn("voice", empty_ctx.exception.message)
+
+            done = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not done:
+                ev = stream.next(timeout=0.1)
+                if ev and ev.get("event") == "section" and ev["data"].get("section") == "voice" and ev["data"].get("done"):
+                    done = True
+            self.assertTrue(done, "демон не поставил и не завершил чтение секции voice")
+
+            saved = client.call(
+                "profile.save",
+                {"name": "auto_v", "title": "Авто голос", "kind": "voice", "tier": "dsp_full"},
+            )
+            self.assertEqual(saved["name"], "auto_v")
+            self.assertTrue(saved["items"])
+
 
 if __name__ == "__main__":
     unittest.main()

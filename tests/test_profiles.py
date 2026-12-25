@@ -211,6 +211,21 @@ class CrudAndToml(unittest.TestCase):
             PR.delete_profile("warm-voice", base_dir=voices, kind="voice")
             self.assertEqual(PR.list_profiles(base_dir=voices, kind="voice"), [])
 
+            for reserved in ("robot", "clear"):
+                bad = PR.Profile(name=reserved, title="Bad", items=(("vcpro.on", "on"),), tier="dsp_full")
+                with self.assertRaises(ValueError):
+                    PR.save_profile(bad, base_dir=voices, kind="voice")
+                with self.assertRaises(ValueError):
+                    PR.delete_profile(reserved, base_dir=voices, kind="voice")
+                with self.assertRaises(ValueError):
+                    PR.duplicate_profile("robot", reserved, base_dir=voices, kind="voice")
+
+            copied = PR.duplicate_profile("robot", "my_robot", "Мой робот", base_dir=voices, kind="voice")
+            self.assertEqual(copied.name, "my_robot")
+            self.assertEqual(copied.title, "Мой робот")
+            self.assertFalse(copied.builtin)
+            self.assertEqual(copied.items, PR.VOICE_PRESETS["robot"].items)
+
     def test_export_import_and_validation(self):
         prof = PR.Profile(name="custom", title="Свой", items=(("gate.on", True), ("eq.1.type", "highpass")))
         text = PR.export_toml(prof)
