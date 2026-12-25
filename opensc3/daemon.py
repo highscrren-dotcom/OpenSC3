@@ -253,6 +253,7 @@ class Daemon:
         self._at = 0.0
         self._last = 0.0
         self._k = 0
+        self._sched_interval: float = 0.0
         self._fails = 0
         self._blocked = ""
         self._blocked_link: Link | None = None
@@ -728,6 +729,9 @@ class Daemon:
             self._maybe_queue_drift_reapply()
             self._update_poll()
 
+            if self._session is not None and self._active_poll_interval() < self._sched_interval:
+                self._schedule()
+
             if self._session is not None and self._mono() >= self._at:
                 self._slot()
 
@@ -914,6 +918,7 @@ class Daemon:
             self._plan.queue.append(R.QUERY)
         self._t0 = self._last = self._mono()
         self._k = 0
+        self._sched_interval = 0.0
         self._fails = 0
         self._drift_turn = 0
         with self._state_lock:
@@ -941,8 +946,13 @@ class Daemon:
         self._emit_state()
 
     def _schedule(self) -> None:
+        interval = self._active_poll_interval()
+        if interval != self._sched_interval:
+            self._t0 = self._last
+            self._k = 0
+            self._sched_interval = interval
         self._k, self._at = poll.next_slot(
-            self._t0, self._k, self._mono(), self._last, interval=self._active_poll_interval()
+            self._t0, self._k, self._mono(), self._last, interval=interval
         )
 
     def _next_ctrl_for_slot(self) -> tuple[str | None, int]:

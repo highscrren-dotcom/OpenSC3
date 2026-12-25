@@ -696,6 +696,36 @@ class DaemonTests(unittest.TestCase):
                     drifts_before += 1
             self.assertEqual(drifts_before, 0)
 
+    def test_schedule_resets_grid_on_interval_change(self):
+        cfg = C.update_config(C.Config(), {"polling": {"background_mode": "drift_only"}})
+        d = D.Daemon(
+            FakeCore("normal", time_scale=40.0),
+            socket_path=self.root / "sched.sock",
+            config_path=self.root / "sched.toml",
+            baseline_path=self.root / "sched-base.json",
+            journal_path=self.root / "sched.jsonl",
+            allow_overlay_ws=False,
+        )
+        d._cfg = cfg
+        d._mono = lambda: 350.0
+        d._t0 = 100.0
+        d._last = 350.0
+        d._k = 500
+        d._sched_interval = 0.5
+        d._client_count = 0
+        d._active_job = None
+
+        # Переход с 0,5 с (k=500) на 2,0 с (drift_only) обязан сбросить сетку, а не прыгать в 100 + 501 * 2 = 1102 с
+        d._schedule()
+        self.assertAlmostEqual(d._at, 352.0)
+        self.assertEqual(d._sched_interval, 2.0)
+
+        # Возврат к активному клиенту (0,5 с) обязан перестроить сетку на 350,5 с
+        d._client_count = 1
+        d._schedule()
+        self.assertAlmostEqual(d._at, 350.5)
+        self.assertEqual(d._sched_interval, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

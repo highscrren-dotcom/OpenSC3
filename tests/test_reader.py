@@ -136,7 +136,7 @@ class Reader(unittest.TestCase):
     def test_section_nodes_and_poll_cycle_unchanged(self):
         self.assertEqual(POLL_CYCLE, (0x07, 0x85, 0x07, 0x86, 0x07, 0xB6))
         self.assertEqual(set(SECTION_NODES), {"mic", "voice", "electric", "routing"})
-        self.assertEqual(SECTION_NODES["mic"], (0xA2, 0x82, 0xAC, 0xA5, 0x9E, 0x06, 0x07, 0x08))
+        self.assertEqual(SECTION_NODES["mic"], (0xA2, 0x82, 0xAC, 0xA5, 0xA6, 0x9E, 0x06, 0x07, 0x08))
         self.assertEqual(SECTION_NODES["voice"], (0x85, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x83, 0x84))
         self.assertEqual(SECTION_NODES["electric"], (0x86,))
         self.assertEqual(
