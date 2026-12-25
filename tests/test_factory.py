@@ -195,7 +195,10 @@ class FactoryProfile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "profiles"
             listed = PR.list_profiles(base_dir=base, factory_profile=prof)
-            self.assertEqual([p.name for p in listed], ["podcast", "clean", "factory"])
+            self.assertEqual(
+                [p.name for p in listed],
+                ["podcast", "stream", "radio", "studio", "clean", "factory"],
+            )
             copied = PR.duplicate_profile("factory", "my-factory", base_dir=base, factory_profile=prof)
             self.assertEqual(copied.items, prof.items)
             self.assertFalse(copied.builtin)

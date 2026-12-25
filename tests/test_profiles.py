@@ -32,7 +32,22 @@ def _sample_nodes() -> dict[int, list[int]]:
 class BuiltinsAndCompat(unittest.TestCase):
     def test_builtins_and_backwards_compat(self):
         self.assertIn("podcast", PR.PROFILES)
+        self.assertIn("stream", PR.PROFILES)
+        self.assertIn("radio", PR.PROFILES)
+        self.assertIn("studio", PR.PROFILES)
         self.assertIn("clean", PR.PROFILES)
+        for slug in ("podcast", "stream", "radio", "studio", "clean"):
+            prof = PR.PROFILES[slug]
+            plan = W.plan_write(prof.items, allowed_tier="dsp_safe")
+            self.assertTrue(plan.writes, slug)
+        for slug, vprof in PR.VOICE_PRESETS.items():
+            plan = W.plan_write(vprof.items, allowed_tier="dsp_full")
+            self.assertTrue(plan.writes, slug)
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "voices"
+            all_v = PR.list_voice_presets(base_dir=vdir)
+            self.assertEqual([v.name for v in all_v], list(PR.VOICE_PRESETS))
+            self.assertEqual(PR.load_voice_preset("robot", base_dir=vdir), PR.VOICE_PRESETS["robot"])
         self.assertTrue(PR.PODCAST.draft)
         self.assertTrue(PR.PODCAST.builtin)
         self.assertFalse(PR.CLEAN.draft)
@@ -61,7 +76,7 @@ class SlugValidation(unittest.TestCase):
         for bad in ("", "A", "MyProfile", "-lead", "_lead", "../etc", "a/b", "a..b", "a b", "ok\n", "a" * 49, "a\x00b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 PR.validate_slug(bad)
-        for reserved in ("podcast", "clean", "factory"):
+        for reserved in ("podcast", "stream", "radio", "studio", "clean", "factory"):
             self.assertEqual(PR.validate_slug(reserved), reserved)
             with self.assertRaises(ValueError):
                 PR.validate_slug(reserved, allow_reserved=False)
@@ -90,7 +105,10 @@ class CrudAndToml(unittest.TestCase):
 
             factory_prof = PR.Profile(name="factory", title="Как с завода", items=(("mic.trim", 0),), builtin=True)
             all_profs = PR.list_profiles(base_dir=base, factory_profile=factory_prof)
-            self.assertEqual([p.name for p in all_profs], ["podcast", "clean", "factory", "stream-1"])
+            self.assertEqual(
+                [p.name for p in all_profs],
+                ["podcast", "stream", "radio", "studio", "clean", "factory", "stream-1"],
+            )
 
             dup = PR.duplicate_profile("podcast", "podcast-v2", "Подкаст v2", base_dir=base)
             self.assertEqual(dup.name, "podcast-v2")
@@ -108,7 +126,7 @@ class CrudAndToml(unittest.TestCase):
     def test_builtin_protection(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "profiles"
-            for reserved in ("podcast", "clean", "factory"):
+            for reserved in ("podcast", "stream", "radio", "studio", "clean", "factory"):
                 p = PR.Profile(name=reserved, title="X", items=(("mic.trim", 0),))
                 with self.assertRaises(ValueError):
                     PR.save_profile(p, base_dir=base)
@@ -148,7 +166,10 @@ class CrudAndToml(unittest.TestCase):
 
             with self.assertLogs("opensc3.profiles", level="WARNING"):
                 profs = PR.list_profiles(base_dir=base)
-            self.assertEqual([p.name for p in profs], ["podcast", "clean", "good"])
+            self.assertEqual(
+                [p.name for p in profs],
+                ["podcast", "stream", "radio", "studio", "clean", "good"],
+            )
 
             with self.assertLogs("opensc3.profiles", level="WARNING"):
                 errs = PR.list_profile_errors(base_dir=base)

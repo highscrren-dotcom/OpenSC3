@@ -271,6 +271,7 @@ class Daemon:
         self._overlay_server = None
         self._overlay_clients: set[Any] = set()
         self._overlay_port: int | None = None
+        self._overlay_levels_tick = 0
         self._stop_event: asyncio.Event | None = None
 
         self._ipc = ipc.IpcServer(
@@ -477,11 +478,33 @@ class Daemon:
             "section_blocks": blocks,
         }
 
-    # -- оверлей WebSocket (строго read-only, только 127.0.0.1) -------------------------------------------
+    # -- оверлей HTTP + WebSocket (строго read-only, только 127.0.0.1) ------------------------------------
+
+    _OVERLAY_HTML_PATH = Path(__file__).resolve().parent / "app" / "overlay.html"
+    _OVERLAY_HTML_CACHE: bytes | None = None
+    _OVERLAY_CSP = (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "connect-src ws://127.0.0.1:* ws://localhost:*; img-src data:;"
+    )
+
+    @classmethod
+    def _load_overlay_html(cls) -> bytes:
+        if cls._OVERLAY_HTML_CACHE is None:
+            cls._OVERLAY_HTML_CACHE = cls._OVERLAY_HTML_PATH.read_bytes()
+        return cls._OVERLAY_HTML_CACHE
 
     def _overlay_payload(self) -> str:
-        st = self.state
+        with self._state_lock:
+            st = self._state
+            prof_label = self._applied_profile
+            query_dict = dict(self._query_dict) if self._query_dict is not None else None
+        dsp_load_pct = None
+        if query_dict is not None:
+            cpu_mhz = query_dict.get("cpu_mhz") or 0
+            if cpu_mhz:
+                dsp_load_pct = round(100 * query_dict["mcps"] / cpu_mhz)
         return json.dumps({
+            "type": "state",
             "link": st.sc3.link.value,
             "live": st.live.value,
             "mic_fader": st.sc3.mic.fader,
@@ -490,7 +513,11 @@ class Daemon:
             "line_in_fader": st.sc3.line_in.fader,
             "voice": st.sc3.voice,
             "electric_key": st.sc3.electric_key,
-            "profile": st.profile or self._applied_profile,
+            "profile": st.profile or prof_label,
+            "to_pc_db": st.audio.to_pc_db,
+            "from_pc_db": st.audio.from_pc_db,
+            "audio_present": st.audio.present,
+            "dsp_load_pct": dsp_load_pct,
         }, ensure_ascii=False, separators=(",", ":"))
 
     def _schedule_overlay_push(self) -> None:
@@ -498,6 +525,21 @@ class Daemon:
         if loop is None or loop.is_closed() or not self._overlay_clients:
             return
         payload = self._overlay_payload()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._broadcast_overlay(payload)))
+
+    def _schedule_overlay_levels(self, to_pc: float | None, from_pc: float | None) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self._overlay_clients:
+            return
+        self._overlay_levels_tick = (self._overlay_levels_tick + 1) & 1
+        if self._overlay_levels_tick:
+            return
+        payload = json.dumps(
+            {"type": "levels", "to_pc_db": to_pc, "from_pc_db": from_pc},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(lambda: asyncio.create_task(self._broadcast_overlay(payload)))
 
@@ -511,8 +553,44 @@ class Daemon:
         for ws in dead:
             self._overlay_clients.discard(ws)
 
+    def _handle_overlay_http(self, _connection, request):
+        from websockets.datastructures import Headers
+        from websockets.http11 import Response
+
+        upgrade = request.headers.get("Upgrade", "")
+        if upgrade.lower() == "websocket":
+            return None
+        path = request.path.split("?", 1)[0]
+        if path in ("/", "/index.html", "/overlay", "/overlay.html"):
+            body = self._load_overlay_html()
+            headers = Headers([
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Security-Policy", self._OVERLAY_CSP),
+                ("Content-Length", str(len(body))),
+            ])
+            return Response(200, "OK", headers, body)
+        if path == "/health":
+            body = json.dumps({"ok": True, "protocol": ipc.PROTOCOL_VERSION}).encode("utf-8")
+            headers = Headers([
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Length", str(len(body))),
+            ])
+            return Response(200, "OK", headers, body)
+        body = b"Not Found\n"
+        headers = Headers([
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Length", str(len(body))),
+        ])
+        return Response(404, "Not Found", headers, body)
+
     async def _handle_overlay_ws(self, ws) -> None:
         self._overlay_clients.add(ws)
+        self._audio_wake.set()
         try:
             await ws.send(self._overlay_payload())
             async for _msg in ws:
@@ -522,6 +600,7 @@ class Daemon:
             log.debug("оверлей WebSocket клиент отключён: %s", exc)
         finally:
             self._overlay_clients.discard(ws)
+            self._audio_wake.set()
 
     async def _sync_overlay_ws(self) -> None:
         cfg = self.config.obs
@@ -542,6 +621,7 @@ class Daemon:
                 self._handle_overlay_ws,
                 "127.0.0.1",
                 cfg.overlay_ws_port,
+                process_request=self._handle_overlay_http,
                 compression=None,
                 max_size=4096,
             )
@@ -1307,7 +1387,11 @@ class Daemon:
         return self._read_mute(emit_on_change=True)
 
     def _sync_meter(self) -> None:
-        want = self._levels_subs > 0 and self._pw_nodes is not None and not self._shutting_down
+        want = (
+            (self._levels_subs > 0 or bool(self._overlay_clients))
+            and self._pw_nodes is not None
+            and not self._shutting_down
+        )
         if want and self._meter is None:
             try:
                 meter = self._core.meter(self._pw_nodes)
@@ -1342,6 +1426,7 @@ class Daemon:
                 self._state, audio=replace(self._state.audio, to_pc_db=to_pc, from_pc_db=from_pc)
             )
         self._emit("levels", {"to_pc_db": to_pc, "from_pc_db": from_pc}, droppable=True)
+        self._schedule_overlay_levels(to_pc, from_pc)
 
     def _update_double_processing(self) -> None:
         cfg = self.config.pipewire

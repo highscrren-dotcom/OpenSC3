@@ -14,6 +14,13 @@ Drawer {
     property var recEqDraftBands: null
     property var pendingChanges: ({})  // staged changes when apply_mode === "manual_batch"
 
+    Component.onDestruction: {
+        if (drawer.sc3 && drawer.sc3.rtaEnabled && drawer.sc3.setRtaEnabled)
+            drawer.sc3.setRtaEnabled(false);
+        if (drawer.sc3 && drawer.sc3.voiceCheckState !== "idle" && drawer.sc3.stopVoiceCheck)
+            drawer.sc3.stopVoiceCheck();
+    }
+
     function t(k, fallback) {
         void(drawer.sc3.lang);
         const s = drawer.sc3 && drawer.sc3.tr ? drawer.sc3.tr(k) : k;
@@ -273,6 +280,54 @@ Drawer {
                 }
             }
             SmallBtn {
+                objectName: "rtaToggleBtn"
+                visible: drawer.activeTab === "pc"
+                activeBtn: Boolean(drawer.sc3.rtaEnabled)
+                enabledBtn: Boolean(drawer.sc3.audioPresent)
+                text: drawer.t("eq.rta", "RTA")
+                onClicked: {
+                    if (drawer.sc3 && drawer.sc3.setRtaEnabled)
+                        drawer.sc3.setRtaEnabled(!drawer.sc3.rtaEnabled);
+                }
+            }
+            SmallBtn {
+                objectName: "voiceCheckRecBtn"
+                visible: drawer.activeTab === "pc"
+                readonly property string vcState: String(drawer.sc3.voiceCheckState || "idle")
+                activeBtn: vcState === "recording"
+                danger: vcState === "recording"
+                enabledBtn: vcState === "recording"
+                    || (vcState === "idle" && Boolean(drawer.sc3.audioPresent) && drawer.sc3.live !== "on")
+                text: vcState === "recording"
+                    ? drawer.t("mic.voice_check.stop", "Стоп") + " " + Math.round((drawer.sc3.voiceCheckProgress || 0) * 100) + "%"
+                    : drawer.t("mic.voice_check.record", "Тест 5 с")
+                onClicked: {
+                    if (!drawer.sc3) return;
+                    if (vcState === "recording" && drawer.sc3.stopVoiceCheck)
+                        drawer.sc3.stopVoiceCheck();
+                    else if (drawer.sc3.startVoiceCheck)
+                        drawer.sc3.startVoiceCheck();
+                }
+            }
+            SmallBtn {
+                objectName: "voiceCheckPlayBtn"
+                visible: drawer.activeTab === "pc" && (Boolean(drawer.sc3.voiceCheckHasClip) || drawer.sc3.voiceCheckState === "playing")
+                readonly property string vcState: String(drawer.sc3.voiceCheckState || "idle")
+                activeBtn: vcState === "playing"
+                enabledBtn: vcState === "playing"
+                    || (vcState === "idle" && Boolean(drawer.sc3.voiceCheckHasClip) && drawer.sc3.live !== "on")
+                text: vcState === "playing"
+                    ? drawer.t("mic.voice_check.stop", "Стоп")
+                    : drawer.t("mic.voice_check.play", "Повтор")
+                onClicked: {
+                    if (!drawer.sc3) return;
+                    if (vcState === "playing" && drawer.sc3.stopVoiceCheck)
+                        drawer.sc3.stopVoiceCheck();
+                    else if (drawer.sc3.playVoiceCheck)
+                        drawer.sc3.playVoiceCheck();
+                }
+            }
+            SmallBtn {
                 visible: drawer.isManualBatch && drawer.pendingCount > 0
                 activeBtn: true
                 text: drawer.t("common.apply", "Применить") + " (" + drawer.pendingCount + ")"
@@ -322,6 +377,7 @@ Drawer {
                     selected: drawer.selectedSlot < 0 ? (drawer.eqData.selected ?? -1) : -1
                     selectedSlot: drawer.selectedSlot
                     editable: drawer.canWriteSafe
+                    spectrum: drawer.sc3.rtaEnabled ? (drawer.sc3.rtaBins || []) : []
                     width: parent.width
                     height: 128
                     onBandSelected: slotN => drawer.selectedSlot = slotN

@@ -849,6 +849,286 @@ def cmd_factory(a) -> int:
     return 0
 
 
+ELECTRIC_ALIASES: dict[str, str] = {
+    "ab": "a", "g#": "a", "a♭": "a", "g♯": "a",
+    "a": "A",
+    "bb": "b", "a#": "b", "b♭": "b", "a♯": "b",
+    "b": "B",
+    "c": "C",
+    "db": "d", "c#": "d", "d♭": "d", "c♯": "d",
+    "d": "D",
+    "eb": "e", "d#": "e", "e♭": "e", "d♯": "e",
+    "e": "E",
+    "f": "F",
+    "gb": "g", "f#": "g", "g♭": "g", "f♯": "g",
+    "g": "G",
+    "x": "X", "chrom": "X", "chromatic": "X", "хром": "X",
+}
+
+
+def resolve_electric_key(raw: str) -> str | None:
+    """Преобразует дружественное имя ноты (`Ab`, `C#`, `X`, `a`..`G`) в код прошивки; `off` → `None`."""
+    text = raw.strip()
+    if text.lower() in ("off", "выкл", "none", "0"):
+        return None
+    if len(text) == 1 and text in "aAbBCdDeEFgGX":
+        return text
+    alias = ELECTRIC_ALIASES.get(text.lower())
+    if alias is not None:
+        return alias
+    raise ValueError(f"неизвестная тональность ELECTRIC: {raw!r} (допустимо: off, aAbBCdDeEFgGX, Ab/C#/Eb/…, chromatic)")
+
+
+def format_waybar(snap: dict) -> dict:
+    """Формирует JSON-объект для Waybar custom-модуля из снимка или события `sc3d`."""
+    st = snap.get("state") if isinstance(snap.get("state"), dict) else snap
+    sc3 = st.get("sc3") or {}
+    audio = st.get("audio") or {}
+    mic = sc3.get("mic") or {}
+    link = str(sc3.get("link") or "disconnected")
+    live = str(st.get("live") or "unknown")
+    profile = str(snap.get("profile_label") or st.get("profile") or "")
+    voice = str(sc3.get("voice") or "")
+    ekey = str(sc3.get("electric_key") or "")
+    hw_muted = mic.get("muted") is True
+    pw_muted = audio.get("pw_muted") is True
+    classes: list[str] = [link]
+
+    if link != "connected":
+        text = "SC3 —"
+        alt = "disconnected"
+    elif hw_muted:
+        text = "SC3 MUTE HW"
+        alt = "muted-hw"
+        classes.append("muted")
+        classes.append("muted-hw")
+    elif pw_muted:
+        text = "SC3 MUTE"
+        alt = "muted-pw"
+        classes.append("muted")
+        classes.append("muted-pw")
+    else:
+        text = f"SC3 {profile}" if profile else "SC3 ON"
+        alt = "connected"
+        classes.append("active")
+
+    if live == "on":
+        text += " ●"
+        classes.append("onair")
+    elif live == "unknown":
+        classes.append("live-unknown")
+
+    tips = [f"SC3: {link}", f"Эфир: {live.upper()}"]
+    if profile:
+        tips.append(f"Профиль: {profile}")
+    if voice:
+        tips.append(f"Голос: {voice}")
+    if ekey:
+        tips.append(f"ELECTRIC: {ekey}")
+    dsp = snap.get("dsp_metrics") or {}
+    if isinstance(dsp, dict) and dsp.get("cpuPct") is not None:
+        tips.append(f"DSP: CPU {dsp['cpuPct']}%" + (f", RAM {dsp['ramPct']}%" if dsp.get("ramPct") is not None else ""))
+    if hw_muted:
+        tips.append("Микрофон заглушён на корпусе")
+    elif pw_muted:
+        tips.append("Микрофон заглушён в PipeWire")
+
+    return {"text": text, "tooltip": "\n".join(tips), "class": classes, "alt": alt}
+
+
+def cmd_watch(a) -> int:
+    from . import ipc
+    sock = Path(a.socket) if a.socket is not None else ipc.default_socket_path()
+    raw_topics = [t.strip() for t in str(a.topics).split(",") if t.strip()]
+    if not raw_topics:
+        raw_topics = ["state"]
+    for t in raw_topics:
+        if t not in ipc.ALL_TOPICS:
+            print(f"✗ неизвестная тема подписки: {t!r} (допустимо: {', '.join(ipc.ALL_TOPICS)})", file=sys.stderr)
+            return 1
+    try:
+        with ipc.IpcClient(sock, timeout=1.5) as client:
+            snap = client.call("state.snapshot")
+    except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError) as exc:
+        print(f"✗ sc3d не запущен ({sock}): {exc}", file=sys.stderr)
+        return 1
+
+    def _emit_snap(payload: dict) -> None:
+        if a.format == "waybar":
+            print(json.dumps(format_waybar(payload), ensure_ascii=False), flush=True)
+        else:
+            print(json.dumps({"event": "snapshot", "data": payload}, ensure_ascii=False), flush=True)
+
+    _emit_snap(snap if isinstance(snap, dict) else {})
+    if a.once:
+        return 0
+    try:
+        with ipc.EventStream(sock, topics=raw_topics, timeout=1.0) as stream:
+            while True:
+                ev = stream.next(timeout=1.0)
+                if ev is None:
+                    continue
+                if a.format == "waybar":
+                    if ev.get("event") == "state" and isinstance(ev.get("data"), dict):
+                        print(json.dumps(format_waybar(ev["data"]), ensure_ascii=False), flush=True)
+                else:
+                    print(json.dumps(ev, ensure_ascii=False), flush=True)
+    except KeyboardInterrupt:
+        return 0
+    except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError) as exc:
+        print(f"✗ поток sc3d прерван: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_ab(a) -> int:
+    from . import config as C
+    from .write import plan_write
+    tier = _cli_tier(a)
+    cfg = C.load_config()
+    slot_a = cfg.profiles.active or "podcast"
+    slot_b = cfg.profiles.ab_slot_b or "factory"
+    try:
+        target = _load_cli_profile(slot_b, tier=tier)
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        target = _load_cli_profile("clean", tier=tier)
+    plan = plan_write(target.items, allowed_tier=tier)
+    if a.write:
+        return _write(
+            plan,
+            f"ab {target.name}",
+            allowed_tier=tier,
+            direct=a.direct,
+            ipc_call=("profile.ab_toggle", {}),
+        )
+    print(f"A/B: слот A «{slot_a}» ↔ слот B «{slot_b}» (цель прямого прогона: {target.name})")
+    print("сухой прогон — к SC3 не обращаюсь (переключить: --write)")
+    _show_plan(plan, False)
+    return 0
+
+
+def cmd_voice(a) -> int:
+    from . import profiles as PR
+    from .write import WriteError, plan_write
+    if a.voice_action == "list":
+        for p in PR.list_voice_presets():
+            tag = "встроенный" if p.builtin else "пользовательский"
+            desc = f" — {p.description}" if p.description else ""
+            print(f"  {p.name:<14} {p.tier:<10} [{tag}] {p.title}{desc}")
+        return 0
+    try:
+        prof = PR.load_voice_preset(a.name)
+    except (FileNotFoundError, OSError, ValueError, TypeError) as exc:
+        print(f"✗ пресета голоса «{a.name}» нет или он повреждён: {exc}", file=sys.stderr)
+        return 1
+    if a.voice_action == "show":
+        print(f"{prof.title} ({prof.name}):")
+        for line in PR.lines(prof):
+            print("  " + line)
+        if prof.description:
+            print("• " + prof.description)
+        return 0
+    preview_tier = a.tier or "dsp_full"
+    try:
+        plan = plan_write(prof.items, allowed_tier=preview_tier)
+    except WriteError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    if a.write:
+        write_tier = _cli_tier(a)
+        write_plan = plan_write(prof.items, allowed_tier=write_tier)
+        return _write(
+            write_plan,
+            f"voice {prof.name}",
+            allowed_tier=write_tier,
+            direct=a.direct,
+            ipc_call=("params.patch", {"items": [[k, v] for k, v in prof.items]}),
+        )
+    print(f"сухой прогон голоса «{prof.title}» — к SC3 не обращаюсь (отправить: --write --tier dsp_full)")
+    _show_plan(plan, False)
+    return 0
+
+
+def cmd_electric(a) -> int:
+    from .write import WriteError, plan_write
+    try:
+        key = resolve_electric_key(a.key)
+    except ValueError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    if key is None:
+        items: list[tuple[str, object]] = [("autotune.on", "off")]
+    else:
+        items = [("pitch.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"), ("autotune.key", key)]
+        if a.snap is not None:
+            items.append(("autotune.snap", a.snap))
+        if a.accuracy is not None:
+            items.append(("autotune.accuracy", a.accuracy))
+        items.append(("autotune.on", "on"))
+    preview_tier = a.tier or "dsp_full"
+    try:
+        plan = plan_write(items, allowed_tier=preview_tier)
+    except WriteError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    if a.write:
+        write_tier = _cli_tier(a)
+        write_plan = plan_write(items, allowed_tier=write_tier)
+        return _write(
+            write_plan,
+            f"electric {a.key}",
+            allowed_tier=write_tier,
+            direct=a.direct,
+            ipc_call=("params.patch", {"items": [[k, v] for k, v in items]}),
+        )
+    print(f"сухой прогон ELECTRIC «{a.key}» — к SC3 не обращаюсь (отправить: --write --tier dsp_full)")
+    _show_plan(plan, False)
+    return 0
+
+
+def cmd_overlay(a) -> int:
+    import urllib.error
+    import urllib.request
+
+    from . import config as C
+    from . import ipc
+    sock = Path(a.socket) if a.socket is not None else ipc.default_socket_path()
+    enabled = False
+    port = 4466
+    try:
+        with ipc.IpcClient(sock, timeout=1.0) as client:
+            cfg = client.call("config.get")
+        obs = (cfg or {}).get("obs") or {}
+        enabled = bool(obs.get("overlay_ws_enabled", False))
+        port = int(obs.get("overlay_ws_port", 4466))
+    except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError, ValueError, TypeError):
+        local_cfg = C.load_config()
+        enabled = bool(local_cfg.obs.overlay_ws_enabled)
+        port = int(local_cfg.obs.overlay_ws_port)
+    url = f"http://127.0.0.1:{port}/"
+    if a.url:
+        print(url)
+        return 0
+    health_ok = False
+    health_note = ""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read(4096).decode("utf-8"))
+                health_ok = bool(isinstance(payload, dict) and payload.get("ok"))
+    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as exc:
+        health_note = str(exc)
+    print(f"OBS Browser Source URL: {url}")
+    print(f"  параметры: {url}?theme=transparent&lang=ru&compact=0&meter=1")
+    print(f"  в конфиге: {'включён' if enabled else 'выключен'} (obs.overlay_ws_enabled)")
+    if health_ok:
+        print("  проверка /health: ✓ отвечает")
+    else:
+        print(f"  проверка /health: ✗ недоступен{f' ({health_note})' if health_note else ''}")
+    if a.check:
+        return 0 if (enabled and health_ok) else 1
+    return 0
+
+
 def _udev_check() -> None:
     """Правило udev ставит владелец (sudo): `sc3 install` его только проверяет и печатает команды для fish."""
     import shlex
@@ -962,6 +1242,37 @@ def main(argv=None) -> int:
     fc_imp.add_argument("dump")
     fc_imp.add_argument("-o", "--output", default=None)
     fc_imp.set_defaults(fn=cmd_factory)
+    wt = sub.add_parser("watch", help="поток состояния sc3d (JSON или Waybar)")
+    wt.add_argument("--topics", default="state", help="темы через запятую (state,levels,job,config)")
+    wt.add_argument("--format", choices=("json", "waybar"), default="json")
+    wt.add_argument("--once", action="store_true", help="вывести снимок и завершиться")
+    wt.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
+    wt.set_defaults(fn=cmd_watch)
+    ab = sub.add_parser("ab", help="переключение A/B между активным профилем и слотом B")
+    ab.add_argument("--direct", action="store_true", help="работать напрямую, в обход sc3d")
+    ab.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
+    _send_flags(ab)
+    ab.set_defaults(fn=cmd_ab)
+    vo = sub.add_parser("voice", help="пресеты голосов и пользовательские голоса")
+    vo.add_argument("voice_action", choices=("list", "show", "apply"))
+    vo.add_argument("name", nargs="?")
+    vo.add_argument("--direct", action="store_true", help="работать напрямую, в обход sc3d")
+    vo.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
+    _send_flags(vo)
+    vo.set_defaults(fn=cmd_voice)
+    el = sub.add_parser("electric", help="автотюн ELECTRIC (включая хроматический X и off)")
+    el.add_argument("key", help="off, aAbBCdDeEFgGX, Ab/C#/Eb/…, chromatic")
+    el.add_argument("--snap", choices=("n", "u", "l"), default=None, help="привязка нот")
+    el.add_argument("--accuracy", type=int, choices=range(11), metavar="0..10", default=None)
+    el.add_argument("--direct", action="store_true", help="работать напрямую, в обход sc3d")
+    el.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
+    _send_flags(el)
+    el.set_defaults(fn=cmd_electric)
+    ov = sub.add_parser("overlay", help="URL и проверка локального оверлея OBS Browser Source")
+    ov.add_argument("--url", action="store_true", help="вывести только URL")
+    ov.add_argument("--check", action="store_true", help="вернуть 0 только если оверлей включён и отвечает")
+    ov.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
+    ov.set_defaults(fn=cmd_overlay)
     ins = sub.add_parser("install", help="ярлык, значки, автозапуск — для пользователя, без sudo")
     ins.add_argument("--autostart", action="store_true", help="ещё и автозапуск в трей (~/.config/autostart)")
     ins.add_argument("--daemon", action="store_true", help="ещё и служба пользователя sc3d (~/.config/systemd/user)")
@@ -975,6 +1286,10 @@ def main(argv=None) -> int:
         ap.error(f"для `profile {a.action}` требуется имя профиля")
     if a.cmd == "profile" and a.action in ("list", "show", "diff") and a.write:
         ap.error(f"--write не поддерживается для `profile {a.action}`")
+    if a.cmd == "voice" and a.voice_action != "list" and not a.name:
+        ap.error(f"для `voice {a.voice_action}` требуется имя пресета голоса")
+    if a.cmd == "voice" and a.voice_action in ("list", "show") and a.write:
+        ap.error(f"--write не поддерживается для `voice {a.voice_action}`")
     if getattr(a, "write", False) and getattr(a, "source", None):
         ap.error("--from — только для сухого прогона: перед записью снимок снимается с самого SC3")
     try:

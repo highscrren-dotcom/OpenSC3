@@ -831,11 +831,20 @@ class PipeWire(unittest.TestCase):
                 self.assertNotIn(bad, text, f"{bad} в {rel(f)}")
 
     def test_meter_writes_nowhere(self):
-        from opensc3.pipewire import record_cmd
+        from opensc3.pipewire import record_cmd, spectrum_cmd, voice_record_cmd
         for sink in (False, True):
             cmd = record_cmd("x", sink)
             self.assertEqual(cmd[-1], "-", "pw-record только в канал")
             self.assertIn("node.passive = true", cmd[-2])
+            self.assertIn("node.dont-fallback = true", cmd[-2])
+        scmd = spectrum_cmd("x")
+        self.assertEqual(scmd[-1], "-", "RTA pw-record только в канал")
+        self.assertIn("node.passive = true", scmd[-2])
+        self.assertIn("node.dont-fallback = true", scmd[-2])
+        vcmd = voice_record_cmd("x")
+        self.assertEqual(vcmd[-1], "-", "voice check pw-record только в канал")
+        self.assertIn("node.dont-fallback = true", vcmd[-2])
+        self.assertIn("node.dont-reconnect = true", vcmd[-2])
 
 
 if __name__ == "__main__":

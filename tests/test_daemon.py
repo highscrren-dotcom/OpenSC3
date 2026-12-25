@@ -91,7 +91,15 @@ def _extend_fake_nodes_for_tier2(core: FakeCore) -> None:
 
 
 class DaemonHarness:
-    def __init__(self, tmp: Path, cfg: C.Config | None = None, *, core: FakeCore | None = None, find_filter=None):
+    def __init__(
+        self,
+        tmp: Path,
+        cfg: C.Config | None = None,
+        *,
+        core: FakeCore | None = None,
+        find_filter=None,
+        allow_overlay_ws: bool = False,
+    ):
         self.tmp = tmp
         self.cfg_dir = tmp / "config"
         self.data_dir = tmp / "data"
@@ -111,7 +119,7 @@ class DaemonHarness:
             baseline_path=self.baseline_path,
             journal_path=self.journal_path,
             find_filter=find_filter,
-            allow_overlay_ws=False,
+            allow_overlay_ws=allow_overlay_ws,
         )
         self._thread: threading.Thread | None = None
 
@@ -162,8 +170,15 @@ class DaemonTests(unittest.TestCase):
         p_env.start()
         self.addCleanup(p_env.stop)
 
-    def _start(self, cfg: C.Config | None = None, *, core: FakeCore | None = None, find_filter=None) -> DaemonHarness:
-        h = DaemonHarness(self.root, cfg, core=core, find_filter=find_filter)
+    def _start(
+        self,
+        cfg: C.Config | None = None,
+        *,
+        core: FakeCore | None = None,
+        find_filter=None,
+        allow_overlay_ws: bool = False,
+    ) -> DaemonHarness:
+        h = DaemonHarness(self.root, cfg, core=core, find_filter=find_filter, allow_overlay_ws=allow_overlay_ws)
         h.start()
         self.addCleanup(h.stop)
         return h
@@ -489,6 +504,56 @@ class DaemonTests(unittest.TestCase):
         d._start_poll()
         self.assertIsNotNone(d._plan)
         self.assertIn(R.QUERY, d._plan.queue)
+
+    def test_overlay_http_and_ws_serve_html_and_levels(self):
+        import json
+        import re
+        import socket
+        import urllib.error
+        import urllib.request
+
+        # Pick a free local port
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        h = self._start(allow_overlay_ws=True)
+        with ipc.IpcClient(h.sock_path) as client:
+            client.call("config.update", {"obs": {"overlay_ws_enabled": True, "overlay_ws_port": port}})
+            self._wait_nodes(client)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2.0) as resp:
+            self.assertEqual(resp.status, 200)
+            ctype = resp.headers.get("Content-Type", "")
+            self.assertIn("text/html", ctype)
+            csp = resp.headers.get("Content-Security-Policy", "")
+            self.assertIn("default-src 'none'", csp)
+            html = resp.read().decode("utf-8")
+            self.assertIn("OpenSC3 Overlay", html)
+            self.assertIsNone(re.search(r"https?://", html))
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(payload["ok"])
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/nope", timeout=2.0)
+        self.assertEqual(ctx.exception.code, 404)
+
+        async def check_ws(path: str) -> dict:
+            from websockets.asyncio.client import connect
+            async with connect(f"ws://127.0.0.1:{port}{path}") as ws:
+                raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                return json.loads(raw)
+
+        for path in ("/", "/ws"):
+            data = asyncio.run(check_ws(path))
+            self.assertEqual(data["type"], "state")
+            self.assertIn("link", data)
+            self.assertIn("live", data)
+            self.assertIn("to_pc_db", data)
+            self.assertIn("dsp_load_pct", data)
 
 
 if __name__ == "__main__":

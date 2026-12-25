@@ -12,6 +12,13 @@ Item {
 
     property string wsPortDraft: ""
     property string companionDraft: ""
+    property bool urlCopied: false
+
+    Timer {
+        id: copiedTimer
+        interval: 1800
+        onTriggered: dlg.urlCopied = false
+    }
 
     function t(k, fallback) {
         void(dlg.sc3.lang);
@@ -406,6 +413,52 @@ Item {
                                 dlg.patchCfg("obs", "overlay_ws_port", port);
                         }
                     }
+                }
+                SettingRow {
+                    label: dlg.t("settings.obs.overlay_url", "URL оверлея (Browser Source)")
+                    Rectangle {
+                        width: 220; height: 28; radius: 4
+                        color: dlg.theme.graphBg
+                        border.width: 1
+                        border.color: dlg.theme.menuBorder
+                        TextInput {
+                            id: overlayUrlBox
+                            objectName: "overlayUrlBox"
+                            anchors.fill: parent
+                            anchors.leftMargin: 8; anchors.rightMargin: 8
+                            verticalAlignment: TextInput.AlignVCenter
+                            readOnly: true
+                            selectByMouse: true
+                            clip: true
+                            color: dlg.theme.menuText
+                            font.family: dlg.theme.fontValue
+                            font.pixelSize: dlg.ts - 1
+                            text: String(dlg.sc3.overlayUrl || ("http://127.0.0.1:" + dlg.cfg("obs", "overlay_ws_port", 4466) + "/"))
+                        }
+                    }
+                    OptBtn {
+                        objectName: "copyOverlayUrlBtn"
+                        text: dlg.urlCopied
+                            ? dlg.t("settings.obs.copied", "Скопировано")
+                            : dlg.t("settings.obs.copy_url", "Копировать URL")
+                        onClicked: {
+                            if (dlg.sc3 && dlg.sc3.copyText)
+                                dlg.sc3.copyText(overlayUrlBox.text);
+                            dlg.urlCopied = true;
+                            copiedTimer.restart();
+                        }
+                    }
+                }
+                Text {
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: dlg.t(
+                        "settings.obs.overlay_hint",
+                        "Параметры: ?theme=transparent|dark|light&compact=1&lang=ru|en&meter=0|1"
+                    )
+                    color: dlg.theme.menuDim
+                    font.family: dlg.theme.fontUi
+                    font.pixelSize: dlg.ts - 2
                 }
             }
 

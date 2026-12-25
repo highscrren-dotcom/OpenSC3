@@ -11,6 +11,7 @@ Item {
     property int selected: -1          // band being edited: filled handle (index in bands)
     property int selectedSlot: -1      // 1-based slot number highlight when interactive
     property bool editable: false
+    property var spectrum: []          // optional log-spaced RTA bins (0..1) behind the EQ curve
     property real fs: 44100
     property real range: 15
     signal bandSelected(int slotN)
@@ -159,6 +160,34 @@ Item {
                 color: eq.theme.drawerFaint
                 font.family: eq.theme.fontValue
                 font.pixelSize: 11
+            }
+        }
+    }
+
+    // Optional live RTA spectrum bars rendered behind the EQ curve
+    Item {
+        objectName: "eqSpectrumLayer"
+        visible: eq.spectrum && eq.spectrum.length > 0
+        x: eq.padL
+        width: eq.plotW
+        height: eq.plotH
+        clip: true
+        Repeater {
+            model: eq.spectrum ? eq.spectrum.length : 0
+            delegate: Rectangle {
+                required property int index
+                readonly property int n: eq.spectrum ? eq.spectrum.length : 1
+                readonly property real val: {
+                    const raw = eq.spectrum && index < eq.spectrum.length ? Number(eq.spectrum[index]) : 0;
+                    return isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+                }
+                readonly property real bw: eq.plotW / Math.max(1, n)
+                x: index * bw + 1
+                width: Math.max(1, bw - 2)
+                height: eq.plotH * val
+                y: eq.plotH - height
+                radius: eq.theme.uiRadius === 0 ? 0 : 1
+                color: Qt.alpha(eq.theme.accent, 0.22 + 0.16 * val)
             }
         }
     }

@@ -455,6 +455,12 @@ class FakeCore:
     def meter(self, nodes: FakeNodes) -> FakeMeter:
         return FakeMeter(self)
 
+    def spectrum(self, nodes: FakeNodes) -> FakeSpectrumAnalyzer:
+        return FakeSpectrumAnalyzer(self)
+
+    def voice_check(self, nodes: FakeNodes) -> FakeVoiceCheck:
+        return FakeVoiceCheck(self)
+
     def find_node_by_name(self, name: str) -> bool:
         return name in self.companion_nodes
 
@@ -465,3 +471,76 @@ class FakeCore:
 
     def journal_path(self) -> Path | None:
         return self.journal
+
+
+class FakeSpectrumAnalyzer:
+    """Подделка анализатора спектра: детерминированные 32 полосы в 0..1."""
+
+    def __init__(self, core: FakeCore, num_bins: int = 32) -> None:
+        self._core = core
+        self._num_bins = num_bins
+        self._running = False
+
+    def start(self) -> None:
+        self._running = True
+
+    def stop(self) -> None:
+        self._running = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def bins(self) -> list[float] | None:
+        if not self._running:
+            return None
+        t = self._core.clock()
+        out: list[float] = []
+        for i in range(self._num_bins):
+            speech = math.exp(-((i - 12.0) / 7.0) ** 2)
+            ripple = 0.5 + 0.5 * math.sin(t * 4.5 + i * 0.55)
+            out.append(max(0.0, min(1.0, 0.08 + 0.72 * speech * ripple)))
+        return out
+
+
+class FakeVoiceCheck:
+    """Подделка 5-секундной записи и повтора голоса в памяти (без процессов PipeWire)."""
+
+    def __init__(self, core: FakeCore, duration: float = 0.2) -> None:
+        self._core = core
+        self._duration = duration
+        self._state = "idle"
+        self._started_at = 0.0
+        self._has_clip = False
+        self._error = ""
+
+    def start_record(self) -> None:
+        self._state = "recording"
+        self._started_at = self._core.clock()
+        self._has_clip = False
+        self._error = ""
+
+    def start_play(self) -> None:
+        if not self._has_clip:
+            self._state = "idle"
+            self._error = "нет записанной пробы"
+            return
+        self._state = "playing"
+        self._started_at = self._core.clock()
+        self._error = ""
+
+    def stop(self) -> None:
+        if self._state == "recording":
+            self._has_clip = True
+        self._state = "idle"
+
+    def status(self) -> tuple[str, float, bool, str]:
+        if self._state in ("recording", "playing"):
+            frac = max(0.0, min(1.0, (self._core.clock() - self._started_at) / self._duration))
+            if frac >= 1.0:
+                if self._state == "recording":
+                    self._has_clip = True
+                self._state = "idle"
+                return ("idle", 0.0, self._has_clip, self._error)
+            return (self._state, frac, self._has_clip, self._error)
+        return (self._state, 0.0, self._has_clip, self._error)

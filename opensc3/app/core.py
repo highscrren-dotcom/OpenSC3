@@ -48,6 +48,19 @@ class Meter(Protocol):
     def peaks(self) -> tuple[float | None, float | None]: ...
 
 
+class Spectrum(Protocol):
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def bins(self) -> list[float] | None: ...
+
+
+class VoiceCheckProto(Protocol):
+    def start_record(self) -> None: ...
+    def start_play(self) -> None: ...
+    def stop(self) -> None: ...
+    def status(self) -> tuple[str, float, bool, str]: ...
+
+
 class Session(Protocol):
     """SC3, открытый для лёгкого опроса (решение 9): verify() уже пройден, интерфейс держится до close(). Это
     `device.Sc3` целиком: запись окна отдаёт его `write.apply` (там нужны ещё `types`, `node`, `turn` и `pace`)."""
@@ -78,6 +91,8 @@ class Core(Protocol):
     def get_mute(self, nodes: Any) -> bool | None: ...         # mute источника SC3 (голос в ПК)
     def set_mute(self, nodes: Any, muted: bool) -> None: ...
     def meter(self, nodes: Any) -> Meter: ...
+    def spectrum(self, nodes: Any) -> Spectrum: ...
+    def voice_check(self, nodes: Any) -> VoiceCheckProto: ...
     def settings(self) -> Settings: ...                        # настройки окна (QSettings владельца)
     def journal_path(self) -> Path | None: ...                 # журнал записи (общий с `sc3 undo`); None — в памяти
 
@@ -153,6 +168,14 @@ class RealCore:
     def meter(self, nodes: Any) -> Meter:
         from opensc3 import pipewire
         return pipewire.LevelMeter(nodes)
+
+    def spectrum(self, nodes: Any) -> Spectrum:
+        from opensc3 import pipewire
+        return pipewire.SpectrumAnalyzer(nodes.source_name)
+
+    def voice_check(self, nodes: Any) -> VoiceCheckProto:
+        from opensc3 import pipewire
+        return pipewire.VoiceCheck(nodes.source_name, nodes.sink_name)
 
     def settings(self) -> Settings:
         from PySide6.QtCore import QSettings

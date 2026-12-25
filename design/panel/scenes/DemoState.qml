@@ -69,6 +69,13 @@ QtObject {
     readonly property var voices: []
     readonly property var profileErrors: ({})
     readonly property bool abActive: false
+    property bool rtaEnabled: false
+    property var rtaBins: []
+    property string voiceCheckState: "idle"
+    property real voiceCheckProgress: 0.0
+    property bool voiceCheckHasClip: false
+    property string voiceCheckNote: ""
+    readonly property string overlayUrl: "http://127.0.0.1:4466/"
 
     function refresh() {}
     function toggleMicMute() {}
@@ -88,4 +95,9 @@ QtObject {
     function setLanguage(l) {}
     function requestSectionNodes(s) {}
     function clearNote() {}
+    function setRtaEnabled(on) { rtaEnabled = !!on; }
+    function startVoiceCheck() {}
+    function playVoiceCheck() {}
+    function stopVoiceCheck() {}
+    function copyText(text) {}
 }

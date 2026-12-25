@@ -81,8 +81,13 @@ WHY_START, WHY_CONNECT, WHY_SHOW, WHY_USER = "start", "connect", "show", "user"
 WRITE_OFF = "Запись в SC3 выключена — включите в настройках"
 TRIM_WHAT = "window mic.trim"   # `what` в журнале записи: так `sc3 undo` называет сеанс окна
 PATCH_TITLE = "Параметры DSP"
-PODCAST, CLEAN, UNDO, FACTORY = "podcast", "clean", "undo", "factory"   # встроенные действия меню профиля
-JOB_TITLE = {PODCAST: "Подкаст", CLEAN: "Без обработки", FACTORY: "Как с завода", UNDO: "Возврат"}
+PODCAST, STREAM, RADIO, STUDIO, CLEAN, UNDO, FACTORY = (
+    "podcast", "stream", "radio", "studio", "clean", "undo", "factory",
+)   # встроенные действия меню профиля
+JOB_TITLE = {
+    PODCAST: "Подкаст", STREAM: "Стрим", RADIO: "Радио", STUDIO: "Студия",
+    CLEAN: "Без обработки", FACTORY: "Как с завода", UNDO: "Возврат",
+}
 BUILTIN_VOICES = ("male", "female", "robot", "monster", "baby", "elder")
 
 
@@ -971,6 +976,7 @@ class AudioWorker(QObject):
     """Поток «sc3-audio»: PipeWire. SC3 по ACP отсюда не трогается."""
 
     nodesSeen = Signal(bool)
+    nodesInfoSeen = Signal(object)        # Sc3Nodes | None
     muteSeen = Signal(object)             # bool | None
     muteFailed = Signal(str)
     peaksSeen = Signal(object, object)    # dBFS в ПК, из ПК (None — нет данных)
@@ -1040,6 +1046,7 @@ class AudioWorker(QObject):
         if nodes != self._nodes:
             self._nodes = nodes
             self.nodesSeen.emit(nodes is not None)
+            self.nodesInfoSeen.emit(nodes)
             self._restart_meter()
         self._read_mute()
         self._check_filter_node()
@@ -1156,6 +1163,8 @@ class Backend(QObject):
     writeChanged = Signal()
     settingsChanged = Signal()
     levelsChanged = Signal()
+    rtaChanged = Signal()
+    voiceCheckChanged = Signal()
     clockChanged = Signal()
     appStateChanged = Signal(object)      # AppState — трею и всем, кто живёт в Python
 
@@ -1238,13 +1247,21 @@ class Backend(QObject):
     writeTitle = _prop("writeTitle", str, writeChanged)      # «» — записи нет
     writeDone = _prop("writeDone", int, writeChanged)
     writeTotal = _prop("writeTotal", int, writeChanged)     # 0 — сколько всего, неизвестно
+    # RTA-анализатор спектра, тест голоса (5 с в RAM) и URL OBS-оверлея
+    rtaEnabled = _prop("rtaEnabled", bool, rtaChanged)
+    rtaBins = _prop("rtaBins", "QVariantList", rtaChanged)
+    voiceCheckState = _prop("voiceCheckState", str, voiceCheckChanged)
+    voiceCheckProgress = _prop("voiceCheckProgress", float, voiceCheckChanged)
+    voiceCheckHasClip = _prop("voiceCheckHasClip", bool, voiceCheckChanged)
+    voiceCheckNote = _prop("voiceCheckNote", str, voiceCheckChanged)
+    overlayUrl = _prop("overlayUrl", str, settingsChanged)
 
     _DSP_KEYS = frozenset({"dsp", "dspLoadPct", "dspRamPct"})
     _PROFILE_KEYS = frozenset({
         "profile", "profiles", "profileHint", "factoryAvailable", "voices", "profileErrors", "abActive",
     })
     _WRITE_KEYS = frozenset({"writeTitle", "writeDone", "writeTotal"})
-    _SETTINGS_KEYS = frozenset({"writeEnabled", "writeTier", "lang", "config"})
+    _SETTINGS_KEYS = frozenset({"writeEnabled", "writeTier", "lang", "config", "overlayUrl"})
     _LEVEL_KEYS = frozenset({"levelIn", "levelOut"})
     _CLOCK_KEYS = frozenset({"onAirTime"})
     _PANEL_KEYS = frozenset({
@@ -1275,6 +1292,15 @@ class Backend(QObject):
         self._sticky_note = ""              # предупреждение о частичной записи в эфире — держим до сброса/записи
         self._levels = (0.0, 0.0)
         self._levels_t = self._mono()
+        self._pw_nodes = None
+        self._rta_enabled = False
+        self._rta_bins: list[float] = []
+        self._rta = None
+        self._voice_check = None
+        self._vc_state = "idle"
+        self._vc_progress = 0.0
+        self._vc_has_clip = False
+        self._vc_note = ""
         self._settings = core.settings()
         # Изолированные хранилища в памяти для подделки/тестов (никаких записей в ~/.config/opensc3/)
         self._mem_cfg = C.Config()
@@ -1354,6 +1380,12 @@ class Backend(QObject):
         self._note_timer.setSingleShot(True)
         self._note_timer.setInterval(NOTE_HOLD_MS)
         self._note_timer.timeout.connect(self._clear_transient_note)
+        self._rta_timer = QTimer(self)
+        self._rta_timer.setInterval(1000 // 15)
+        self._rta_timer.timeout.connect(self._tick_rta)
+        self._vc_timer = QTimer(self)
+        self._vc_timer.setInterval(100)
+        self._vc_timer.timeout.connect(self._tick_voice_check)
 
     def _probe_daemon(self) -> bool:
         try:
@@ -1410,6 +1442,7 @@ class Backend(QObject):
         self._audio.moveToThread(self._audio_thread)
         self._audio_thread.started.connect(self._audio.init)
         self._audio.nodesSeen.connect(self._on_nodes)
+        self._audio.nodesInfoSeen.connect(self._on_nodes_info)
         self._audio.muteSeen.connect(self._on_mute)
         self._audio.muteFailed.connect(self._on_mute_failed)
         self._audio.peaksSeen.connect(self._on_peaks)
@@ -1465,6 +1498,8 @@ class Backend(QObject):
         self._daemon_patch_buf.clear()
         self._clock.stop()
         self._note_timer.stop()
+        self._stop_rta()
+        self._stop_voice_check()
         if self._use_daemon:
             self._ipc_stop.set()
             self._ipc_resub.set()
@@ -1524,12 +1559,16 @@ class Backend(QObject):
             if stream is not None:
                 stream.close()
             if not visible:
+                self._stop_rta()
                 self._levels = (0.0, 0.0)
                 self._props["levelIn"], self._props["levelOut"] = (0.0, 0.0)
                 self.levelsChanged.emit()
+            else:
+                self._sync_rta()
             return
         self._meterRequest.emit(visible)
         self._visibleRequest.emit(visible)
+        self._sync_rta()
         if visible and not self._continuous:
             self._request_read(WHY_SHOW)
 
@@ -1733,6 +1772,23 @@ class Backend(QObject):
             log.warning("IPC state: %s", exc)
             return
         self._probe_link = st.sc3.link
+        raw_pw = data.get("pipewire")
+        if "pipewire" in data:
+            if isinstance(raw_pw, Mapping):
+                from opensc3.pipewire import Sc3Nodes
+                new_nodes = Sc3Nodes(
+                    source_id=raw_pw.get("source_id"),
+                    source_name=raw_pw.get("source_name"),
+                    sink_id=raw_pw.get("sink_id"),
+                    sink_name=raw_pw.get("sink_name"),
+                )
+            else:
+                new_nodes = None
+            if new_nodes != self._pw_nodes:
+                self._pw_nodes = new_nodes
+                self._sync_rta()
+        if st.live is Live.ON and self._vc_state != "idle":
+            self._stop_voice_check(note=i18n.tr("mic.voice_check.live_blocked", self._lang))
         self._daemon_double_processing = bool(data.get("double_processing", False))
         self._daemon_profile_label = str(data.get("profile_label", "") or "")
         if st.profile:
@@ -2311,6 +2367,9 @@ class Backend(QObject):
 
         rows = [
             _row(PR.PODCAST, i18n.tr("profile.podcast", lang), i18n.tr("profile.podcast.note", lang)),
+            _row(PR.STREAM, i18n.tr("profile.stream", lang), i18n.tr("profile.stream.note", lang)),
+            _row(PR.RADIO, i18n.tr("profile.radio", lang), i18n.tr("profile.radio.note", lang)),
+            _row(PR.STUDIO, i18n.tr("profile.studio", lang), i18n.tr("profile.studio.note", lang)),
             _row(PR.CLEAN, i18n.tr("profile.clean", lang), i18n.tr("profile.clean.note", lang)),
         ]
         if self._factory_available and self._factory_profile is not None:
@@ -2536,6 +2595,8 @@ class Backend(QObject):
             log.info("SC3: %s (%s)", link.value, detail)
 
     def _on_live(self, live: Live, since: float | None, note: str) -> None:
+        if live is Live.ON and self._vc_state != "idle":
+            self._stop_voice_check(note=i18n.tr("mic.voice_check.live_blocked", self._lang))
         st = replace(self._state, live=live, live_since=since if live is Live.ON else None)
         if self._sticky_note:
             st = replace(st, acp_note=self._sticky_note)
@@ -2557,9 +2618,202 @@ class Backend(QObject):
         audio = self._state.audio
         self._state = replace(self._state, audio=replace(audio, present=present) if present else AudioState())
         if not present:
+            self._pw_nodes = None
+            self._sync_rta()
             self._levels = (0.0, 0.0)
             self.levelsChanged.emit()
         self._publish()
+
+    def _on_nodes_info(self, nodes: object) -> None:
+        self._pw_nodes = nodes
+        self._sync_rta()
+
+    # --- RTA-анализатор спектра, тест голоса (5 с в RAM) и буфер обмена -------------------------------
+
+    def _emit_rta(self) -> None:
+        self._props["rtaEnabled"] = self._rta_enabled
+        self._props["rtaBins"] = list(self._rta_bins)
+        self.rtaChanged.emit()
+
+    def _stop_rta(self) -> None:
+        self._rta_timer.stop()
+        rta, self._rta = self._rta, None
+        if rta is not None:
+            try:
+                rta.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("RTA stop: %s", exc)
+        if self._rta_bins:
+            self._rta_bins = []
+            self._emit_rta()
+
+    def _sync_rta(self) -> None:
+        src = getattr(self._pw_nodes, "source_name", None) if self._pw_nodes is not None else None
+        want = bool(self._rta_enabled and self._visible and src)
+        if not want:
+            self._stop_rta()
+            return
+        if self._rta is not None and getattr(self._rta, "target", src) == src:
+            if not self._rta_timer.isActive():
+                self._rta_timer.start()
+            return
+        self._stop_rta()
+        try:
+            rta = self._core.spectrum(self._pw_nodes)
+            rta.start()
+            self._rta = rta
+            self._rta_timer.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("RTA start: %s", exc)
+            self._rta = None
+
+    def _tick_rta(self) -> None:
+        if self._rta is None:
+            self._rta_timer.stop()
+            return
+        try:
+            bins = self._rta.bins()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("RTA bins: %s", exc)
+            bins = None
+        new_bins = list(bins) if bins is not None else []
+        if new_bins != self._rta_bins:
+            self._rta_bins = new_bins
+            self._emit_rta()
+
+    @Slot(bool)
+    def setRtaEnabled(self, enabled: bool) -> None:
+        """Включить или выключить живой RTA-анализатор спектра поверх `EqGraph`."""
+        enabled = bool(enabled)
+        if enabled == self._rta_enabled:
+            return
+        self._rta_enabled = enabled
+        self._sync_rta()
+        self._emit_rta()
+
+    def _emit_voice_check(self) -> None:
+        self._props["voiceCheckState"] = self._vc_state
+        self._props["voiceCheckProgress"] = self._vc_progress
+        self._props["voiceCheckHasClip"] = self._vc_has_clip
+        self._props["voiceCheckNote"] = self._vc_note
+        self.voiceCheckChanged.emit()
+
+    def _ensure_voice_check(self):
+        src = getattr(self._pw_nodes, "source_name", None) if self._pw_nodes is not None else None
+        if not src:
+            return None
+        if self._voice_check is None or getattr(self._voice_check, "source", src) != src:
+            if self._voice_check is not None:
+                try:
+                    self._voice_check.stop()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("voice check stop: %s", exc)
+            self._voice_check = self._core.voice_check(self._pw_nodes)
+        return self._voice_check
+
+    def _stop_voice_check(self, *, note: str = "") -> None:
+        self._vc_timer.stop()
+        vc = self._voice_check
+        if vc is not None:
+            try:
+                vc.stop()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("voice check stop: %s", exc)
+            try:
+                st, prog, has_clip, err = vc.status()
+            except Exception:  # noqa: BLE001
+                st, prog, has_clip, err = "idle", 0.0, self._vc_has_clip, ""
+            self._vc_state = st
+            self._vc_progress = float(prog)
+            self._vc_has_clip = bool(has_clip)
+            self._vc_note = note or str(err)
+        else:
+            self._vc_state = "idle"
+            self._vc_progress = 0.0
+            self._vc_note = note
+        self._emit_voice_check()
+
+    def _tick_voice_check(self) -> None:
+        vc = self._voice_check
+        if vc is None:
+            self._vc_timer.stop()
+            return
+        try:
+            st, prog, has_clip, err = vc.status()
+        except Exception as exc:  # noqa: BLE001
+            st, prog, has_clip, err = "idle", 0.0, self._vc_has_clip, str(exc)
+        changed = (
+            st != self._vc_state
+            or abs(float(prog) - self._vc_progress) >= 0.005
+            or bool(has_clip) != self._vc_has_clip
+            or str(err) != self._vc_note
+        )
+        self._vc_state = st
+        self._vc_progress = float(prog)
+        self._vc_has_clip = bool(has_clip)
+        self._vc_note = str(err)
+        if st == "idle":
+            self._vc_timer.stop()
+        if changed:
+            self._emit_voice_check()
+
+    @Slot()
+    def startVoiceCheck(self) -> None:
+        """Записать короткую пробу голоса (до 5 с) в RAM для прослушки вне эфира."""
+        if self._state.live is Live.ON:
+            self._vc_note = i18n.tr("mic.voice_check.live_blocked", self._lang)
+            self._emit_voice_check()
+            return
+        vc = self._ensure_voice_check()
+        if vc is None:
+            self._vc_note = i18n.tr("mic.voice_check.no_audio", self._lang)
+            self._emit_voice_check()
+            return
+        try:
+            vc.start_record()
+            self._vc_state, self._vc_progress, self._vc_has_clip, self._vc_note = vc.status()
+            self._vc_timer.start()
+        except Exception as exc:  # noqa: BLE001
+            self._vc_state = "idle"
+            self._vc_progress = 0.0
+            self._vc_note = str(exc)
+        self._emit_voice_check()
+
+    @Slot()
+    def playVoiceCheck(self) -> None:
+        """Воспроизвести записанную пробу голоса из RAM."""
+        if self._state.live is Live.ON:
+            self._vc_note = i18n.tr("mic.voice_check.live_blocked", self._lang)
+            self._emit_voice_check()
+            return
+        vc = self._voice_check
+        if vc is None:
+            self._vc_note = i18n.tr("mic.voice_check.no_audio", self._lang)
+            self._emit_voice_check()
+            return
+        try:
+            vc.start_play()
+            self._vc_state, self._vc_progress, self._vc_has_clip, self._vc_note = vc.status()
+            if self._vc_state == "playing":
+                self._vc_timer.start()
+        except Exception as exc:  # noqa: BLE001
+            self._vc_state = "idle"
+            self._vc_progress = 0.0
+            self._vc_note = str(exc)
+        self._emit_voice_check()
+
+    @Slot()
+    def stopVoiceCheck(self) -> None:
+        """Остановить запись или воспроизведение пробы голоса."""
+        self._stop_voice_check()
+
+    @Slot(str)
+    def copyText(self, text: str) -> None:
+        """Скопировать строку (например, URL OBS-оверлея) в системный буфер обмена."""
+        from PySide6.QtGui import QGuiApplication
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(text))
 
     def _on_mute(self, muted: bool | None) -> None:
         if muted != self._state.audio.pw_muted:
@@ -2618,6 +2872,13 @@ class Backend(QObject):
         props["voices"] = self._voice_rows()
         props["profileHint"] = "" if self._progress[0] else self._write_refusal()
         props["writeTitle"], props["writeDone"], props["writeTotal"] = self._progress
+        props["rtaEnabled"] = self._rta_enabled
+        props["rtaBins"] = list(self._rta_bins)
+        props["voiceCheckState"] = self._vc_state
+        props["voiceCheckProgress"] = self._vc_progress
+        props["voiceCheckHasClip"] = self._vc_has_clip
+        props["voiceCheckNote"] = self._vc_note
+        props["overlayUrl"] = f"http://127.0.0.1:{self._cfg.obs.overlay_ws_port}/"
         return props
 
     def _publish(self) -> None:

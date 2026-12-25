@@ -397,8 +397,8 @@ class TrayMenu(BackendCase):
         self.assertEqual([(c[0], c[1]) for c in core.mute_calls], [(41, True)])
         self.assertIn("PipeWire", tray.icon.toolTip())
         texts = [a.text() for a in tray.menu.actions() if not a.isSeparator()]
-        self.assertEqual(texts, ["Подкаст", "Без обработки", "Вернуть как было", "Заглушить микрофон",
-                                 "Показать окно", "Выход"])
+        self.assertEqual(texts, ["Подкаст", "Стрим", "Радио", "Студия", "Без обработки", "Вернуть как было",
+                                 "Заглушить микрофон", "Показать окно", "Выход"])
         self.assertFalse(tray.menu.actions()[0].isEnabled())   # предохранитель выключен
         b.setWriteEnabled(True)
         b.set_window_visible(True)
@@ -409,10 +409,10 @@ class TrayMenu(BackendCase):
         b.setLanguage("en")
         self.assertTrue(wait_until(lambda: b.property("lang") == "en"))
         en_texts = [a.text() for a in tray.menu.actions() if not a.isSeparator()]
-        self.assertEqual(en_texts, ["Podcast", "Clean", "Undo last session", "Mute microphone",
-                                    "Show window", "Quit"])
+        self.assertEqual(en_texts, ["Podcast", "Stream", "Radio", "Studio", "Clean", "Undo last session",
+                                    "Mute microphone", "Show window", "Quit"])
         self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.DSP_NODES), timeout=3))
-        b.saveProfile("stream", "Stream Voice")
+        b.saveProfile("custom_stream", "Stream Voice")
         self.assertTrue(wait_until(lambda: any("Stream Voice" == a.text() for a in tray.menu.actions())))
 
 
@@ -589,8 +589,43 @@ class Shape(BackendCase):
             "setLanguage(QString)",
             "requestSectionNodes(QString)",
             "clearNote()",
+            "setRtaEnabled(bool)",
+            "startVoiceCheck()",
+            "playVoiceCheck()",
+            "stopVoiceCheck()",
+            "copyText(QString)",
         ):
             self.assertGreaterEqual(meta.indexOfMethod(slot), 0, slot)
+
+    def test_rta_voice_check_and_overlay_url(self):
+        from opensc3.model import Live
+        core, b = self.visible()
+        self.assertEqual(b.property("overlayUrl"), "http://127.0.0.1:4466/")
+        b.updateConfig({"obs": {"overlay_ws_port": 4477}})
+        self.assertTrue(wait_until(lambda: b.property("overlayUrl") == "http://127.0.0.1:4477/", timeout=2))
+
+        b.setRtaEnabled(True)
+        self.assertTrue(b.property("rtaEnabled"))
+        self.assertTrue(wait_until(lambda: len(b.property("rtaBins")) == 32, timeout=2))
+        b.set_window_visible(False)
+        self.assertTrue(wait_until(lambda: b.property("rtaBins") == [], timeout=2))
+        b.setRtaEnabled(False)
+        b.set_window_visible(True)
+
+        b.startVoiceCheck()
+        self.assertEqual(b.property("voiceCheckState"), "recording")
+        self.assertTrue(wait_until(lambda: b.property("voiceCheckHasClip") and b.property("voiceCheckState") == "idle", timeout=2))
+        b.playVoiceCheck()
+        self.assertEqual(b.property("voiceCheckState"), "playing")
+        self.assertTrue(wait_until(lambda: b.property("voiceCheckState") == "idle", timeout=2))
+
+        # Refused during Live.ON
+        core.live = Live.ON
+        self.assertTrue(wait_until(lambda: b.property("live") == "on", timeout=3))
+        b.startVoiceCheck()
+        self.assertEqual(b.property("voiceCheckState"), "idle")
+        self.assertTrue(b.property("voiceCheckNote"))
+        b.copyText("http://127.0.0.1:4477/")
 
 
 if __name__ == "__main__":

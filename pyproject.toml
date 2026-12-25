@@ -30,7 +30,7 @@ packages = ["opensc3", "opensc3.app"]
 
 [tool.setuptools.package-data]
 # QML окна, шрифт Arimo с лицензией (SIL OFL 1.1), значки трея — едут с пакетом
-"opensc3.app" = ["qml/*.qml", "qml/qmldir", "fonts/*.ttf", "fonts/*.txt", "icons/*.svg", "icons/png/*.png"]
+"opensc3.app" = ["overlay.html", "qml/*.qml", "qml/qmldir", "fonts/*.ttf", "fonts/*.txt", "icons/*.svg", "icons/png/*.png"]
 
 [tool.ruff]
 line-length = 120

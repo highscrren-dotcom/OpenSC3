@@ -32,7 +32,8 @@ SC3 ──USB── │ usb.py → device.py → AcpScheduler ─┬─ config/p
 
 - **Один владелец устройства** — служба `sc3d`. Окно и CLI говорят через Unix-сокет (при остановленном демоне
   поддерживается встроенный режим / `sc3 --direct`).
-- **Профили и голоса** (`PODCAST`, `CLEAN`, пользовательские `~/.config/opensc3/{profiles,voices}/*.toml`,
+- **Профили и голоса** (`PODCAST`, `STREAM`, `RADIO`, `STUDIO`, `CLEAN`, 9 пресетов голосов `VOICE_PRESETS`,
+  пользовательские `~/.config/opensc3/{profiles,voices}/*.toml`,
   эталон «Как с завода» `~/.local/share/opensc3/factory-v22.json` без имён Fifine) применяются при подключении SC3
   и при возврате с пресетов кнопок (`DriftMonitor`).
 - **LiveGuard:** пока идёт эфир или запись (или OBS не отвечает — fail-closed `UNKNOWN`), к SC3 по ACP не уходит

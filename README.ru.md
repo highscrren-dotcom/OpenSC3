@@ -16,8 +16,9 @@ MVsilicon BP1048B2). Под Linux FIFINE для SC3 ничего не выпус
   реальном времени, активный голос / нота ELECTRIC (автотюн), догадка аппаратных клавиш MUTE, уровни входа/выхода из
   PipeWire и живая загрузка DSP (CPU/RAM).
 - **Интерактивные ящики DSP:**
-  - **MIC:** перетаскиваемый 10-полосный параметрический EQ (`0xA2`) со строкой точной правки полосы, шумодав /
-    экспандер (`0x82`), поправка MIC (`0xAC`), мониторные EQ/DRC (`0xA5`/`0x9E`) и read-only диагностика аппаратного
+  - **MIC:** перетаскиваемый 10-полосный параметрический EQ (`0xA2`) со строкой точной правки полосы, живым
+    **RTA-спектром из PipeWire** (0 кадров к USB), **тестом голоса на 5 с в RAM** (вне эфира), шумодавом /
+    экспандером (`0x82`), поправкой MIC (`0xAC`), мониторными EQ/DRC (`0xA5`/`0x9E`) и read-only диагностикой аппаратного
     входа (`PGA1`/`ADC1`/`AGC1`).
   - **VOICE** (уровень `dsp_full`): 6 плиток пресетов, интерактивная 2D-площадка Pitch×Formant (`0x88`/`0x85`),
     Эхо (`0x89`), Реверберация (`0x8A`/`0x8B`), Сдвиг частоты (`0x83`), Подавитель завязки (`0x84`).
@@ -27,14 +28,18 @@ MVsilicon BP1048B2). Под Linux FIFINE для SC3 ничего не выпус
     предупреждение о нагрузке Line In и детектор двойной обработки с фильтром PipeWire.
 - **Служба `sc3d` (`systemd --user`):** единый владелец USB-интерфейса 4 с локальным Unix-сокетом
   (`$XDG_RUNTIME_DIR/opensc3/sc3d.sock`, права `0600`, `SO_PEERCRED`), автоприменение активного профиля при
-  подключении, слежение за перезаписью узлов кнопками корпуса (`DriftMonitor`) и опциональный read-only WebSocket
-  оверлея (`127.0.0.1:4466`, по умолчанию выключен). Без запущенного `sc3d` окно и CLI автоматически работают напрямую.
-- **Профили и эталон:** встроенные `PODCAST` и `CLEAN`, пользовательские профили и голоса в
-  `~/.config/opensc3/{profiles,voices}/*.toml`, быстрое сравнение `A/B`, динамическое меню трея и локальный эталон
-  «Как с завода» (`~/.local/share/opensc3/factory-v22.json`, только числа узлов без данных производителя).
+  подключении, слежение за перезаписью узлов кнопками корпуса (`DriftMonitor`) и опциональный read-only **оверлей OBS
+  Browser Source** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light&compact=1&lang=ru|en&meter=0|1`,
+  по умолчанию выключен). Без запущенного `sc3d` окно и CLI автоматически работают напрямую.
+- **Профили и эталон:** встроенные `PODCAST`, `STREAM`, `RADIO`, `STUDIO` и `CLEAN`, 9 встроенных пресетов голосов
+  (`clear`, `male`, `female`, `robot`, `monster`, `baby`, `elder`, `hall`, `radio_fx`), пользовательские профили и
+  голоса в `~/.config/opensc3/{profiles,voices}/*.toml`, быстрое сравнение `A/B`, динамическое меню трея и локальный
+  эталон «Как с завода» (`~/.local/share/opensc3/factory-v22.json`, только числа узлов без данных производителя).
 - **Mute микрофона** из окна и трея (через PipeWire — как mute в регуляторе громкости KDE).
 - **Командная строка** `sc3`: `doctor`, `status`, `state`, `dump`, `live`, `params`, `set`,
-  `profile list|show|diff|apply`, `undo`, `factory capture|import`, `daemon run|status`, `install [--daemon]`.
+  `profile list|show|diff|apply`, `undo`, `factory capture|import`, `daemon run|status`,
+  `watch [--format json|waybar]`, `ab`, `voice list|show|apply`, `electric <key|off>`, `overlay [--url|--check]`,
+  `install [--daemon]`.
 - **Помнит про эфир:** пока OBS ведёт трансляцию, запись, переподключается или не отвечает (fail-closed `UNKNOWN`),
   OpenSC3 к управляющему каналу микшера не обращается вовсе (read-only `obs-websocket`).
 

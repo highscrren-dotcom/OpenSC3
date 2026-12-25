@@ -28,7 +28,6 @@ MAX_TITLE_LEN = 120
 MAX_DESCRIPTION_LEN = 500
 VALID_KINDS = ("profile", "voice")
 VALID_TIERS = ("dsp_safe", "dsp_full")
-RESERVED_NAMES = frozenset({"podcast", "clean", "factory"})
 VOICE_NODE_MIN, VOICE_NODE_MAX = 0x83, 0x8B
 _PROFILE_DEFAULT_ADDRS = (W.MIC_TRIM, W.VOICE_EQ, W.GATE)
 
@@ -101,7 +100,193 @@ CLEAN = Profile(
     builtin=True,
 )
 
-PROFILES = {p.name: p for p in (PODCAST, CLEAN)}
+STREAM = Profile(
+    name="stream",
+    title="Стрим",
+    items=(
+        ("eq.1.type", "highpass"), ("eq.1.freq", 100), ("eq.1.q", 0.7), ("eq.1.gain", 0), ("eq.1.on", "on"),
+        ("eq.2.type", "lowpass"), ("eq.2.freq", 15000), ("eq.2.q", 0.7), ("eq.2.on", "on"),
+        ("eq.3.type", "peak"), ("eq.3.freq", 250), ("eq.3.q", 1.1), ("eq.3.gain", -3.5), ("eq.3.on", "on"),
+        ("eq.4.type", "highpass"), ("eq.4.freq", 100), ("eq.4.q", 0.7), ("eq.4.gain", 0), ("eq.4.on", "on"),
+        ("eq.5.type", "peak"), ("eq.5.freq", 3500), ("eq.5.q", 0.9), ("eq.5.gain", 3.5), ("eq.5.on", "on"),
+        ("eq.6.type", "highshelf"), ("eq.6.freq", 10000), ("eq.6.q", 0.7), ("eq.6.gain", 1.5), ("eq.6.on", "on"),
+        ("eq.7.on", "off"), ("eq.8.on", "off"), ("eq.9.on", "off"), ("eq.10.on", "off"),
+        ("gate.threshold", -42), ("gate.ratio", 3), ("gate.attack", 2), ("gate.release", 90), ("gate.on", "on"),
+        ("mic.trim", 6),
+    ),
+    notes=(
+        "Черновик: срез низа 100 Гц и акцент 3,5 кГц, чтобы голос пробивался поверх игр.",
+        "Кнопка голоса или ELECTRIC на панели перепишет профиль заводским пресетом.",
+    ),
+    draft=True,
+    description="Чёткий голос поверх громких игр: срез низа 100 Гц, акцент 3,5 кГц, плотный гейт.",
+    tier="dsp_safe",
+    builtin=True,
+)
+
+RADIO = Profile(
+    name="radio",
+    title="Радио",
+    items=(
+        ("eq.1.type", "highpass"), ("eq.1.freq", 65), ("eq.1.q", 0.7), ("eq.1.gain", 0), ("eq.1.on", "on"),
+        ("eq.2.type", "lowpass"), ("eq.2.freq", 14000), ("eq.2.q", 0.7), ("eq.2.on", "on"),
+        ("eq.3.type", "peak"), ("eq.3.freq", 120), ("eq.3.q", 0.9), ("eq.3.gain", 2.5), ("eq.3.on", "on"),
+        ("eq.4.type", "peak"), ("eq.4.freq", 450), ("eq.4.q", 1.2), ("eq.4.gain", -2.5), ("eq.4.on", "on"),
+        ("eq.5.type", "peak"), ("eq.5.freq", 3000), ("eq.5.q", 0.9), ("eq.5.gain", 3), ("eq.5.on", "on"),
+        ("eq.6.type", "highshelf"), ("eq.6.freq", 8000), ("eq.6.q", 0.7), ("eq.6.gain", 2), ("eq.6.on", "on"),
+        ("eq.7.on", "off"), ("eq.8.on", "off"), ("eq.9.on", "off"), ("eq.10.on", "off"),
+        ("gate.threshold", -48), ("gate.ratio", 2), ("gate.attack", 4), ("gate.release", 150), ("gate.on", "on"),
+        ("mic.trim", 5),
+    ),
+    notes=(
+        "Черновик: дикторский акцент низа 120 Гц и чистой середины без гула.",
+        "Кнопка голоса или ELECTRIC на панели перепишет профиль заводским пресетом.",
+    ),
+    draft=True,
+    description="Плотный дикторский тембр: тёплый низ 120 Гц, чистая середина, мягкий гейт.",
+    tier="dsp_safe",
+    builtin=True,
+)
+
+STUDIO = Profile(
+    name="studio",
+    title="Студия",
+    items=(
+        ("eq.1.type", "highpass"), ("eq.1.freq", 75), ("eq.1.q", 0.7), ("eq.1.gain", 0), ("eq.1.on", "on"),
+        ("eq.2.type", "lowpass"), ("eq.2.freq", 18000), ("eq.2.q", 0.7), ("eq.2.on", "on"),
+        ("eq.3.type", "peak"), ("eq.3.freq", 280), ("eq.3.q", 1.0), ("eq.3.gain", -1.5), ("eq.3.on", "on"),
+        ("eq.4.type", "peak"), ("eq.4.freq", 4500), ("eq.4.q", 0.8), ("eq.4.gain", 1.5), ("eq.4.on", "on"),
+        ("eq.5.type", "highshelf"), ("eq.5.freq", 11000), ("eq.5.q", 0.7), ("eq.5.gain", 1.5), ("eq.5.on", "on"),
+        ("eq.6.on", "off"), ("eq.7.on", "off"), ("eq.8.on", "off"), ("eq.9.on", "off"), ("eq.10.on", "off"),
+        ("gate.threshold", -52), ("gate.ratio", 2), ("gate.attack", 5), ("gate.release", 180), ("gate.on", "on"),
+        ("mic.trim", 4),
+    ),
+    notes=(
+        "Черновик: деликатная коррекция с широкой полосой до 18 кГц и мягким экспандером.",
+        "Кнопка голоса или ELECTRIC на панели перепишет профиль заводским пресетом.",
+    ),
+    draft=True,
+    description="Естественный ровный голос с деликатной коррекцией и мягким экспандером.",
+    tier="dsp_safe",
+    builtin=True,
+)
+
+PROFILES = {p.name: p for p in (PODCAST, STREAM, RADIO, STUDIO, CLEAN)}
+RESERVED_NAMES = frozenset({*PROFILES, "factory"})
+
+VOICE_PRESETS: dict[str, Profile] = {
+    p.name: p for p in (
+        Profile(
+            name="clear",
+            title="Обычный голос",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"),
+                ("echo.on", "off"), ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
+            ),
+            draft=False,
+            description="Отключает все голосовые и пространственные эффекты.",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="male",
+            title="Мужской",
+            items=(
+                ("autotune.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"), ("echo.on", "off"),
+                ("pitch.semitones", -3.0), ("pitch.on", "on"),
+            ),
+            draft=False,
+            description="Сдвиг высоты голоса на −3 полутона.",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="female",
+            title="Женский",
+            items=(
+                ("autotune.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"), ("echo.on", "off"),
+                ("pitch.semitones", 4.0), ("pitch.on", "on"),
+            ),
+            draft=False,
+            description="Сдвиг высоты голоса на +4 полутона.",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="robot",
+            title="Робот",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("vcpro.pitch", 100), ("vcpro.formant", 75), ("vcpro.on", "on"),
+            ),
+            draft=False,
+            description="Сдвиг формант (высота 100%, форманты 75%).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="monster",
+            title="Монстр",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("vcpro.pitch", 70), ("vcpro.formant", 65), ("vcpro.on", "on"),
+            ),
+            draft=False,
+            description="Низкий голос (высота 70%, форманты 65%).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="baby",
+            title="Ребёнок",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("vcpro.pitch", 145), ("vcpro.formant", 145), ("vcpro.on", "on"),
+            ),
+            draft=False,
+            description="Высокий голос (высота 145%, форманты 145%).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="elder",
+            title="Пожилой",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("vcpro.pitch", 88), ("vcpro.formant", 118), ("vcpro.on", "on"),
+            ),
+            draft=False,
+            description="Пониженная высота и приподнятые форманты (88% / 118%).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="hall",
+            title="Зал",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"),
+                ("plate.predelay", 18), ("plate.decay", 45), ("plate.wet", 25), ("plate.on", "on"),
+            ),
+            draft=False,
+            description="Лёгкий пластинчатый ревербератор (предзадержка 18 мс, хвост 45%, баланс 25%).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+        Profile(
+            name="radio_fx",
+            title="Рация",
+            items=(
+                ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"),
+                ("freqshift.delta", 12), ("freqshift.on", "on"),
+                ("echo.delay", 25), ("echo.atten", 3000), ("echo.on", "on"),
+            ),
+            draft=False,
+            description="Лёгкий сдвиг частоты (+12 Гц) и короткое эхо (25 мс).",
+            tier="dsp_full",
+            builtin=True,
+        ),
+    )
+}
 
 
 @dataclass(frozen=True)
@@ -428,12 +613,29 @@ def list_profiles(
     dir_path = _resolve_dir(kind, base_dir)
     out: list[Profile] = []
     if kind == "profile":
-        out.extend((PODCAST, CLEAN))
+        out.extend(PROFILES.values())
     if factory_profile is not None:
         out.append(factory_profile)
     user_profiles, _errors = _scan_user_dir(dir_path)
     out.extend(user_profiles)
     return out
+
+
+def list_voice_presets(base_dir: Path | None = None) -> list[Profile]:
+    """Возвращает встроенные пресеты голосов (`VOICE_PRESETS`) и пользовательские TOML-голоса."""
+    dir_path = _resolve_dir("voice", base_dir)
+    out: list[Profile] = list(VOICE_PRESETS.values())
+    user_voices, _errors = _scan_user_dir(dir_path)
+    out.extend(user_voices)
+    return out
+
+
+def load_voice_preset(slug: str, base_dir: Path | None = None) -> Profile:
+    """Загружает встроенный или пользовательский пресет голоса по имени."""
+    valid_slug = validate_slug(slug, allow_reserved=True)
+    if valid_slug in VOICE_PRESETS:
+        return VOICE_PRESETS[valid_slug]
+    return load_profile(valid_slug, base_dir=base_dir, kind="voice")
 
 
 def list_profile_errors(base_dir: Path | None = None, *, kind: str = "profile") -> dict[str, str]:

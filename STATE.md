@@ -16,7 +16,12 @@
   - `0x06`/`0x08` принимают запись без проверки `LEN` (`0x06` игнорирует индексы `6..8`) — остаются read-only;
   - `ELECTRIC`: единый индекс `0..11` (без `X`), расхождение подписей — разводка светодиодов на плате;
   - **загрузчик `0000:2244`:** внутри `TYPE_CODE`, однобанковый, без аппаратной кнопки recovery, без проверки CRC16 заголовка, автопереход на внешние носители (не PC USB). Переписывание с нуля отклонено (`DECISIONS.md`, решение 12).
-- **Проверки (25.12):** `sc3 doctor` — **всё в порядке** (0 проблем); `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — 0 предупреждений; полный прогон (при работающем `sc3d.service`) — **440/440 OK** за 53,28 с (0 ошибок, 0 пропусков, 0 предупреждений; включает `tests/test_safety.py`).
+- **Продуктовый апгрейд V22 (25.12):**
+  - встроенный read-only **OBS Browser Source оверлей** ([overlay.html](opensc3/app/overlay.html)) отдаётся `sc3d` по `http://127.0.0.1:4466/` (строгий CSP, без CDN/внешних URL, `?theme=transparent|dark|light|auto&compact=1&lang=ru|en&meter=0|1`, `/health`, WS на `/` и `/ws`, `LevelMeter` просыпается при подключении клиента);
+  - чисто-питоний **RTA-анализатор спектра** (`opensc3/spectrum.py`, 1024-точечный FFT, 32 лог-полосы, `2,03 мс/кадр`) поверх `EqGraph.qml` и **тест голоса на 5 с в RAM** (`pipewire.VoiceCheck`, без файлов на диске, блок в эфире) в `MicDrawer.qml`, URL оверлея и кнопка копирования в `SettingsDialog.qml`;
+  - библиотека пресетов: встроенные `dsp_safe` профили `PODCAST`, `STREAM`, `RADIO`, `STUDIO`, `CLEAN` и 9 `dsp_full` пресетов голосов (`VOICE_PRESETS`), динамический трей (RU/EN);
+  - CLI автоматизации и хоткеев: `sc3 watch [--format json|waybar]`, `sc3 ab`, `sc3 voice list|show|apply`, `sc3 electric <key|off>`, `sc3 overlay [--url|--check]`.
+- **Проверки (25.12):** `sc3 doctor` — **всё в порядке** (0 проблем); `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — 0 предупреждений; `FFT avg` — **2,03 мс/кадр**; offscreen-рендер `1200x938` (349 КБ) чистый; `sc3d.service` — `active` (`connected`, эфир `OFF`, `kernel: clean`); полный прогон (при работающем `sc3d.service`) — **454/454 OK** за 59,99 с (0 ошибок, 0 пропусков, 0 предупреждений; включает `tests/test_safety.py`).
 
 ## Следующие шаги (по желанию владельца)
 

@@ -17,6 +17,9 @@ BACKEND_ONLY = {
     # свойства Track 2D (DemoState.qml)
     "writeTier", "lang", "dspLoadPct", "dspRamPct", "doubleProcessingWarning",
     "daemonConnected", "factoryAvailable", "config", "voices", "profileErrors", "abActive",
+    # RTA, тест голоса (5 с в RAM) и URL OBS-оверлея
+    "rtaEnabled", "rtaBins", "voiceCheckState", "voiceCheckProgress",
+    "voiceCheckHasClip", "voiceCheckNote", "overlayUrl",
 }
 
 

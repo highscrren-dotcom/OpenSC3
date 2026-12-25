@@ -325,3 +325,394 @@ class LevelMeter:
     def peaks(self) -> tuple[float | None, float | None]:
         """(в ПК, из ПК): максимум с прошлого вызова или последнее значение, dBFS; None — нет свежих данных."""
         return tuple(self._streams[k].take() if k in self._streams else None for k in ("in", "out"))
+
+
+# -- RTA-анализатор спектра и тест голоса (только PipeWire, без записи на диск) -------------------------------
+
+RTA_RATE = 48000
+RTA_FPS = 15
+_RTA_SAMPLE = struct.Struct("<f")
+
+VOICE_CHECK_RATE = 48000
+VOICE_CHECK_MAX_SEC = 5.0
+VOICE_CHECK_MAX_BYTES = int(VOICE_CHECK_RATE * 2 * VOICE_CHECK_MAX_SEC)
+_VOICE_PLAY_CHUNK = 9600  # 0.1 с моно s16le @ 48 кГц
+
+
+def _check_target(target: str) -> str:
+    if not isinstance(target, str) or not target or "\x00" in target or "\n" in target or target.startswith("-"):
+        raise PipeWireError(f"некорректный target PipeWire: {target!r}")
+    return target
+
+
+def _spa_props(props: dict[str, str]) -> str:
+    return "{ " + " ".join(f"{k} = {v if v == 'true' else json.dumps(v, ensure_ascii=False)}" for k, v in props.items()) + " }"
+
+
+def spectrum_cmd(target: str, latency: str = "1024/48000") -> list[str]:
+    """Команда пассивного моно-потока f32 для RTA-анализатора спектра (вывод только в stdout `-`)."""
+    target = _check_target(target)
+    props = {
+        "node.name": "opensc3-rta",
+        "node.description": "OpenSC3: анализатор спектра",
+        "stream.monitor": "true",
+        "node.passive": "true",
+        "node.dont-fallback": "true",
+        "node.dont-reconnect": "true",
+        "node.latency": latency,
+    }
+    return ["stdbuf", "-o0", "pw-record", "--target", target, "--rate", str(RTA_RATE), "--channels", "1",
+            "--format", "f32", "--raw", "-P", _spa_props(props), "-"]
+
+
+def voice_record_cmd(target: str, latency: str = "1024/48000") -> list[str]:
+    """Команда короткой записи голоса s16le в память (вывод только в stdout `-`, без файлов на диске)."""
+    target = _check_target(target)
+    props = {
+        "node.name": "opensc3-voicecheck-rec",
+        "node.description": "OpenSC3: тест голоса (запись)",
+        "node.dont-fallback": "true",
+        "node.dont-reconnect": "true",
+        "node.latency": latency,
+    }
+    return ["stdbuf", "-o0", "pw-record", "--target", target, "--rate", str(VOICE_CHECK_RATE), "--channels", "1",
+            "--format", "s16", "--raw", "-P", _spa_props(props), "-"]
+
+
+def voice_play_cmd(target: str | None = None, latency: str = "1024/48000") -> list[str]:
+    """Команда воспроизведения записанной в RAM пробы голоса (чтение только из stdin `-`)."""
+    if target is not None:
+        target = _check_target(target)
+    props = {
+        "node.name": "opensc3-voicecheck-play",
+        "node.description": "OpenSC3: тест голоса (воспроизведение)",
+        "node.dont-reconnect": "true",
+        "node.latency": latency,
+    }
+    if target is not None:
+        props["node.dont-fallback"] = "true"
+    cmd = ["pw-play"]
+    if target is not None:
+        cmd += ["--target", target]
+    cmd += ["--rate", str(VOICE_CHECK_RATE), "--channels", "1", "--format", "s16",
+            "--raw", "-P", _spa_props(props), "-"]
+    return cmd
+
+
+def _reap_proc(proc, *, close_stdout: bool = False, close_stdin: bool = False) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+            proc.wait(timeout=1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if close_stdout and getattr(proc, "stdout", None):
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if close_stdin and getattr(proc, "stdin", None):
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+
+class SpectrumAnalyzer:
+    """Живой RTA-анализатор спектра (`num_bins` полос в `0..1`) из пассивного потока `pw-record`."""
+
+    def __init__(
+        self,
+        target: str,
+        *,
+        spawn=subprocess.Popen,
+        clock=time.monotonic,
+        num_bins: int = 32,
+    ) -> None:
+        from . import spectrum as SP
+
+        self._sp = SP
+        self.target = _check_target(target)
+        self.spawn = spawn
+        self.clock = clock
+        self.num_bins = int(num_bins)
+        self.cmd = spectrum_cmd(self.target)
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._proc = None
+        self._thread: threading.Thread | None = None
+        self._bins: list[float] | None = None
+        self._at: float | None = None
+
+    @property
+    def running(self) -> bool:
+        t = self._thread
+        return t is not None and t.is_alive() and not self._stop_ev.is_set()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+        t = threading.Thread(target=self._run, name="sc3-rta", daemon=True)
+        self._thread = t
+        t.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        with self._lock:
+            p = self._proc
+        if p is not None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        t, self._thread = self._thread, None
+        if t is not None:
+            t.join(timeout=3)
+        self._reap(close_stdout=t is None or not t.is_alive())
+        with self._lock:
+            self._bins = None
+            self._at = None
+
+    def bins(self) -> list[float] | None:
+        with self._lock:
+            if self._bins is None or self._at is None or self.clock() - self._at > STALE:
+                return None
+            return list(self._bins)
+
+    def _reap(self, *, close_stdout: bool = False) -> None:
+        with self._lock:
+            p, self._proc = self._proc, None
+        _reap_proc(p, close_stdout=close_stdout)
+
+    def _run(self) -> None:
+        sp = self._sp
+        delay = RETRY[0]
+        min_period = 1.0 / RTA_FPS
+        while not self._stop_ev.is_set():
+            got = False
+            p = None
+            try:
+                p = self.spawn(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, close_fds=True)
+            except OSError:
+                p = None
+            with self._lock:
+                self._proc = p
+                stopping = self._stop_ev.is_set()
+            if p is not None and stopping:
+                self._reap(close_stdout=True)
+                break
+            if p is not None:
+                try:
+                    raw_buf = b""
+                    ring: list[float] = []
+                    prev: list[float] | None = None
+                    last_calc = -math.inf
+                    fd = p.stdout.fileno() if p.stdout is not None else None
+                    while fd is not None and not self._stop_ev.is_set():
+                        try:
+                            chunk = os.read(fd, 8192)
+                        except (OSError, ValueError):
+                            chunk = b""
+                        if not chunk:
+                            break
+                        raw_buf += chunk
+                        n = len(raw_buf) // _RTA_SAMPLE.size
+                        if n:
+                            ring.extend(v for (v,) in _RTA_SAMPLE.iter_unpack(raw_buf[: n * _RTA_SAMPLE.size]))
+                            raw_buf = raw_buf[n * _RTA_SAMPLE.size:]
+                            if len(ring) > sp.FFT_SIZE:
+                                del ring[: len(ring) - sp.FFT_SIZE]
+                            now = self.clock()
+                            if len(ring) >= sp.FFT_SIZE and now - last_calc >= min_period:
+                                last_calc = now
+                                raw_bins = sp.compute_spectrum(ring, sample_rate=RTA_RATE, num_bins=self.num_bins)
+                                smoothed = sp.smooth_bins(prev, raw_bins)
+                                prev = smoothed
+                                got = True
+                                with self._lock:
+                                    self._bins = smoothed
+                                    self._at = now
+                finally:
+                    self._reap(close_stdout=True)
+            delay = RETRY[0] if got else min(delay * 2, RETRY[1])
+            self._stop_ev.wait(delay)
+
+
+class VoiceCheck:
+    """Короткая запись (по умолчанию до 5 с) и повтор голоса в RAM без создания файлов."""
+
+    def __init__(
+        self,
+        source: str,
+        sink: str | None = None,
+        *,
+        max_seconds: float = VOICE_CHECK_MAX_SEC,
+        spawn=subprocess.Popen,
+        clock=time.monotonic,
+    ) -> None:
+        self.source = _check_target(source)
+        self.sink = _check_target(sink) if sink is not None else None
+        self.max_seconds = max(0.5, float(max_seconds))
+        self.max_bytes = int(VOICE_CHECK_RATE * 2 * self.max_seconds)
+        self.spawn = spawn
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._proc = None
+        self._thread: threading.Thread | None = None
+        self._clip = b""
+        self._state = "idle"
+        self._progress = 0.0
+        self._error = ""
+
+    def status(self) -> tuple[str, float, bool, str]:
+        with self._lock:
+            return (self._state, self._progress, bool(self._clip), self._error)
+
+    def start_record(self) -> None:
+        self.stop()
+        with self._lock:
+            self._clip = b""
+            self._state = "recording"
+            self._progress = 0.0
+            self._error = ""
+        self._stop_ev.clear()
+        t = threading.Thread(target=self._run_record, name="sc3-voicecheck-rec", daemon=True)
+        self._thread = t
+        t.start()
+
+    def start_play(self) -> None:
+        self.stop()
+        with self._lock:
+            if not self._clip:
+                self._error = "нет записанной пробы"
+                self._state = "idle"
+                self._progress = 0.0
+                return
+            clip = self._clip
+            self._state = "playing"
+            self._progress = 0.0
+            self._error = ""
+        self._stop_ev.clear()
+        t = threading.Thread(target=self._run_play, args=(clip,), name="sc3-voicecheck-play", daemon=True)
+        self._thread = t
+        t.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        with self._lock:
+            p = self._proc
+        if p is not None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        t, self._thread = self._thread, None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=3)
+        alive = t is not None and t is not threading.current_thread() and t.is_alive()
+        with self._lock:
+            p2, self._proc = self._proc, None
+            self._state = "idle"
+            self._progress = 0.0
+        _reap_proc(p2, close_stdout=not alive, close_stdin=not alive)
+
+    def _run_record(self) -> None:
+        buf = bytearray()
+        err = ""
+        p = None
+        try:
+            cmd = voice_record_cmd(self.source)
+            p = self.spawn(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError as exc:
+            err = f"pw-record: {exc}"
+        with self._lock:
+            self._proc = p
+            stopping = self._stop_ev.is_set()
+        if p is not None and not stopping:
+            try:
+                fd = p.stdout.fileno() if p.stdout is not None else None
+                while fd is not None and not self._stop_ev.is_set() and len(buf) < self.max_bytes:
+                    need = min(8192, self.max_bytes - len(buf))
+                    try:
+                        chunk = os.read(fd, need)
+                    except (OSError, ValueError) as exc:
+                        err = f"ошибка чтения аудио: {exc}"
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    with self._lock:
+                        self._progress = min(1.0, len(buf) / self.max_bytes)
+            finally:
+                with self._lock:
+                    proc, self._proc = self._proc, None
+                _reap_proc(proc, close_stdout=True)
+        elif p is not None:
+            with self._lock:
+                proc, self._proc = self._proc, None
+            _reap_proc(proc, close_stdout=True)
+        with self._lock:
+            if buf:
+                self._clip = bytes(buf)
+            elif not err and not self._stop_ev.is_set():
+                err = "не удалось записать звук с микрофона"
+            self._error = err
+            self._state = "idle"
+            self._progress = 0.0
+
+    def _run_play(self, clip: bytes) -> None:
+        err = ""
+        p = None
+        try:
+            cmd = voice_play_cmd(self.sink)
+            p = self.spawn(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError as exc:
+            err = f"pw-play: {exc}"
+        with self._lock:
+            self._proc = p
+            stopping = self._stop_ev.is_set()
+        if p is not None and not stopping:
+            try:
+                total = len(clip)
+                pos = 0
+                stdin = p.stdin
+                while stdin is not None and pos < total and not self._stop_ev.is_set():
+                    end = min(total, pos + _VOICE_PLAY_CHUNK)
+                    try:
+                        stdin.write(clip[pos:end])
+                        stdin.flush()
+                    except (OSError, ValueError, BrokenPipeError) as exc:
+                        if not self._stop_ev.is_set():
+                            err = f"ошибка воспроизведения: {exc}"
+                        break
+                    pos = end
+                    with self._lock:
+                        self._progress = min(1.0, pos / total)
+                if stdin is not None:
+                    try:
+                        stdin.close()
+                    except OSError:
+                        pass
+            finally:
+                with self._lock:
+                    proc, self._proc = self._proc, None
+                _reap_proc(proc, close_stdin=True)
+        elif p is not None:
+            with self._lock:
+                proc, self._proc = self._proc, None
+            _reap_proc(proc, close_stdin=True)
+        with self._lock:
+            self._error = err
+            self._state = "idle"
+            self._progress = 0.0

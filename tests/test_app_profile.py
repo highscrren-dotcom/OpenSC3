@@ -159,7 +159,7 @@ class Podcast(Case):
         from opensc3.app.backend import WRITE_OFF
         core, b = self.visible("normal")
         rows = b.property("profiles")
-        self.assertEqual([r["action"] for r in rows], ["podcast", "clean", "undo"])
+        self.assertEqual([r["action"] for r in rows], ["podcast", "stream", "radio", "studio", "clean", "undo"])
         self.assertFalse(any(r["enabled"] for r in rows))
         self.assertEqual(b.property("profileHint"), WRITE_OFF)
         b.profileAction("podcast")

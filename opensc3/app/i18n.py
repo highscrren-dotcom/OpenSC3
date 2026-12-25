@@ -72,6 +72,21 @@ STRINGS: dict[str, dict[str, str]] = {
     "profile.manager_title": {"ru": "Менеджер профилей", "en": "Profile manager"},
     "profile.podcast": {"ru": "Подкаст", "en": "Podcast"},
     "profile.podcast.note": {"ru": "EQ голоса, гейт и поправка MIC", "en": "Voice EQ, gate and MIC trim"},
+    "profile.stream": {"ru": "Стрим", "en": "Stream"},
+    "profile.stream.note": {
+        "ru": "Срез низа 100 Гц, акцент 3,5 кГц, плотный гейт",
+        "en": "100 Hz cut, 3.5 kHz presence, tight gate",
+    },
+    "profile.radio": {"ru": "Радио", "en": "Radio"},
+    "profile.radio.note": {
+        "ru": "Тёплый низ 120 Гц, чистая середина, мягкий гейт",
+        "en": "Warm 120 Hz low end, clear mids, gentle gate",
+    },
+    "profile.studio": {"ru": "Студия", "en": "Studio"},
+    "profile.studio.note": {
+        "ru": "Ровный голос до 18 кГц с деликатным экспандером",
+        "en": "Natural response up to 18 kHz with gentle expander",
+    },
     "profile.clean": {"ru": "Без обработки", "en": "Clean"},
     "profile.clean.note": {"ru": "чистый сигнал микрофона", "en": "unprocessed microphone signal"},
     "profile.factory": {"ru": "Как с завода", "en": "Factory snapshot"},
@@ -151,6 +166,21 @@ STRINGS: dict[str, dict[str, str]] = {
 
     # --- Редактор полос EQ ---
     "eq.title": {"ru": "Эквалайзер голоса", "en": "Voice equalizer"},
+    "eq.rta": {"ru": "RTA", "en": "RTA"},
+    "eq.rta_hint": {"ru": "Живой спектр микрофона (PipeWire)", "en": "Live mic spectrum (PipeWire)"},
+    "mic.voice_check.record": {"ru": "Тест 5 с", "en": "Test 5s"},
+    "mic.voice_check.stop": {"ru": "Стоп", "en": "Stop"},
+    "mic.voice_check.play": {"ru": "Повтор", "en": "Play"},
+    "mic.voice_check.recording": {"ru": "Запись…", "en": "Recording…"},
+    "mic.voice_check.playing": {"ru": "Повтор…", "en": "Playing…"},
+    "mic.voice_check.live_blocked": {
+        "ru": "Тест голоса недоступен во время эфира",
+        "en": "Voice check is unavailable while on air",
+    },
+    "mic.voice_check.no_audio": {
+        "ru": "SC3 не найден в PipeWire для теста голоса",
+        "en": "SC3 not found in PipeWire for voice check",
+    },
     "eq.on": {"ru": "вкл", "en": "on"},
     "eq.off": {"ru": "выкл", "en": "off"},
     "eq.pregain": {"ru": "Предусиление", "en": "Pregain"},
@@ -412,6 +442,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "Local overlay WebSocket",
     },
     "settings.obs.overlay_ws_port": {"ru": "Порт WebSocket оверлея", "en": "Overlay WebSocket port"},
+    "settings.obs.overlay_url": {"ru": "URL оверлея (Browser Source)", "en": "Overlay URL (Browser Source)"},
+    "settings.obs.copy_url": {"ru": "Копировать URL", "en": "Copy URL"},
+    "settings.obs.copied": {"ru": "Скопировано", "en": "Copied"},
+    "settings.obs.overlay_hint": {
+        "ru": "Параметры: ?theme=transparent|dark|light&compact=1&lang=ru|en&meter=0|1",
+        "en": "Query options: ?theme=transparent|dark|light&compact=1&lang=en|ru&meter=0|1",
+    },
     "settings.obs.live_status": {"ru": "Статус эфира: {status}", "en": "Live status: {status}"},
     "settings.pipewire.companion_node": {
         "ru": "Имя узла внешнего фильтра",

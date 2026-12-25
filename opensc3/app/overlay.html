@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="ru" data-theme="transparent">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>OpenSC3 Overlay</title>
+<style>
+  :root {
+    --sc3-card-light: rgba(248, 249, 251, 0.92);
+    --sc3-card-dark: rgba(18, 20, 24, 0.88);
+    --sc3-border-light: rgba(15, 23, 42, 0.14);
+    --sc3-border-dark: rgba(255, 255, 255, 0.14);
+    --sc3-text-light: #15181e;
+    --sc3-text-dark: #f2f4f7;
+    --sc3-dim-light: rgba(21, 24, 30, 0.62);
+    --sc3-dim-dark: rgba(242, 244, 247, 0.62);
+    --sc3-track-light: rgba(15, 23, 42, 0.12);
+    --sc3-track-dark: rgba(255, 255, 255, 0.12);
+    --sc3-accent-light: #b96e00;
+    --sc3-accent-dark: #f0a83a;
+    --sc3-page-bg-light: #e9ecf0;
+    --sc3-page-bg-dark: #0e1014;
+
+    --sc3-card: var(--sc3-card-light);
+    --sc3-border: var(--sc3-border-light);
+    --sc3-text: var(--sc3-text-light);
+    --sc3-dim: var(--sc3-dim-light);
+    --sc3-track: var(--sc3-track-light);
+    --sc3-accent: var(--sc3-accent-light);
+    --sc3-page-bg: var(--sc3-page-bg-light);
+
+    --sc3-ok: #22c55e;
+    --sc3-warn: #f59e0b;
+    --sc3-bad: #ef4444;
+    --sc3-muted-bg: rgba(239, 68, 68, 0.22);
+    --sc3-pw-muted-bg: rgba(245, 158, 11, 0.22);
+    --sc3-ok-bg: rgba(34, 197, 94, 0.18);
+    --sc3-onair-bg: rgba(239, 68, 68, 0.92);
+    --sc3-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --sc3-mono: ui-monospace, "JetBrains Mono", "Liberation Mono", monospace;
+
+    color-scheme: dark light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --sc3-card: var(--sc3-card-dark);
+      --sc3-border: var(--sc3-border-dark);
+      --sc3-text: var(--sc3-text-dark);
+      --sc3-dim: var(--sc3-dim-dark);
+      --sc3-track: var(--sc3-track-dark);
+      --sc3-accent: var(--sc3-accent-dark);
+      --sc3-page-bg: var(--sc3-page-bg-dark);
+    }
+  }
+
+  @supports (color: light-dark(white, black)) {
+    :root {
+      --sc3-card: light-dark(var(--sc3-card-light), var(--sc3-card-dark));
+      --sc3-border: light-dark(var(--sc3-border-light), var(--sc3-border-dark));
+      --sc3-text: light-dark(var(--sc3-text-light), var(--sc3-text-dark));
+      --sc3-dim: light-dark(var(--sc3-dim-light), var(--sc3-dim-dark));
+      --sc3-track: light-dark(var(--sc3-track-light), var(--sc3-track-dark));
+      --sc3-accent: light-dark(var(--sc3-accent-light), var(--sc3-accent-dark));
+      --sc3-page-bg: light-dark(var(--sc3-page-bg-light), var(--sc3-page-bg-dark));
+    }
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --sc3-card: var(--sc3-card-dark);
+    --sc3-border: var(--sc3-border-dark);
+    --sc3-text: var(--sc3-text-dark);
+    --sc3-dim: var(--sc3-dim-dark);
+    --sc3-track: var(--sc3-track-dark);
+    --sc3-accent: var(--sc3-accent-dark);
+    --sc3-page-bg: var(--sc3-page-bg-dark);
+  }
+
+  html[data-theme="light"] {
+    color-scheme: light;
+    --sc3-card: var(--sc3-card-light);
+    --sc3-border: var(--sc3-border-light);
+    --sc3-text: var(--sc3-text-light);
+    --sc3-dim: var(--sc3-dim-light);
+    --sc3-track: var(--sc3-track-light);
+    --sc3-accent: var(--sc3-accent-light);
+    --sc3-page-bg: var(--sc3-page-bg-light);
+  }
+
+  html[data-theme="transparent"] {
+    color-scheme: dark;
+    --sc3-card: var(--sc3-card-dark);
+    --sc3-border: var(--sc3-border-dark);
+    --sc3-text: var(--sc3-text-dark);
+    --sc3-dim: var(--sc3-dim-dark);
+    --sc3-track: var(--sc3-track-dark);
+    --sc3-accent: var(--sc3-accent-dark);
+    --sc3-page-bg: transparent;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--sc3-page-bg);
+    color: var(--sc3-text);
+    font-family: var(--sc3-font);
+    overflow: hidden;
+  }
+
+  .overlay-host {
+    container-type: inline-size;
+    container-name: overlay;
+    width: 100%;
+    padding: 8px;
+  }
+
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--sc3-card);
+    border: 1px solid var(--sc3-border);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    backdrop-filter: blur(8px);
+    min-width: 0;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: var(--sc3-dim);
+  }
+
+  .dot.ok { background: var(--sc3-ok); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+  .dot.warn { background: var(--sc3-warn); }
+  .dot.bad { background: var(--sc3-bad); box-shadow: 0 0 10px rgba(239, 68, 68, 0.8); }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1.2;
+    text-transform: uppercase;
+    white-space: nowrap;
+    flex: 0 0 auto;
+    border: 1px solid transparent;
+  }
+
+  .pill-mic-ok {
+    color: #bbf7d0;
+    background: var(--sc3-ok-bg);
+    border-color: rgba(34, 197, 94, 0.45);
+  }
+
+  html[data-theme="light"] .pill-mic-ok { color: #166534; }
+
+  .pill-mic-hw {
+    color: #fecaca;
+    background: var(--sc3-muted-bg);
+    border-color: rgba(239, 68, 68, 0.55);
+  }
+
+  html[data-theme="light"] .pill-mic-hw { color: #991b1b; }
+
+  .pill-mic-pw {
+    color: #fde68a;
+    background: var(--sc3-pw-muted-bg);
+    border-color: rgba(245, 158, 11, 0.55);
+  }
+
+  html[data-theme="light"] .pill-mic-pw { color: #92400e; }
+
+  .pill-mic-off {
+    color: var(--sc3-dim);
+    background: var(--sc3-track);
+    border-color: var(--sc3-border);
+  }
+
+  .pill-onair {
+    color: #fff;
+    background: var(--sc3-onair-bg);
+    border-color: rgba(255, 255, 255, 0.25);
+    animation: sc3-pulse 1.8s ease-in-out infinite;
+  }
+
+  .pill-unknown {
+    color: #fde68a;
+    background: var(--sc3-pw-muted-bg);
+    border-color: rgba(245, 158, 11, 0.55);
+  }
+
+  html[data-theme="light"] .pill-unknown { color: #92400e; }
+
+  @keyframes sc3-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.72; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pill-onair { animation: none; }
+  }
+
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--sc3-dim);
+  }
+
+  .chip {
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--sc3-track);
+    border: 1px solid var(--sc3-border);
+    color: var(--sc3-text);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 150px;
+  }
+
+  .chip-accent {
+    color: var(--sc3-accent);
+    border-color: rgba(240, 168, 58, 0.45);
+  }
+
+  .meter-wrap {
+    position: relative;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--sc3-track);
+    overflow: hidden;
+  }
+
+  .meter-fill {
+    position: absolute;
+    inset: 0;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, #22c55e 0%, #22c55e 68%, #f59e0b 86%, #ef4444 100%);
+    will-change: transform;
+  }
+
+  .meter-peak {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    left: 0;
+    transform: translateX(-2px);
+    background: var(--sc3-text);
+    opacity: 0.85;
+    will-change: transform;
+  }
+
+  .meter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .db-label {
+    font-family: var(--sc3-mono);
+    font-size: 10px;
+    color: var(--sc3-dim);
+    width: 48px;
+    text-align: right;
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .status-line {
+    font-size: 11px;
+    color: var(--sc3-warn);
+  }
+
+  .hidden { display: none !important; }
+
+  /* Compact mode via ?compact=1 or narrow container */
+  .overlay-host.compact .card {
+    padding: 6px 10px;
+    gap: 5px;
+    border-radius: 999px;
+  }
+  .overlay-host.compact .meta,
+  .overlay-host.compact .db-label {
+    display: none;
+  }
+  .overlay-host.compact .meter-wrap {
+    height: 4px;
+  }
+
+  /* Fallback media query for browsers without container queries */
+  @media (max-width: 340px) {
+    .overlay-host .meta,
+    .overlay-host .db-label {
+      display: none;
+    }
+    .overlay-host .card {
+      padding: 6px 10px;
+      gap: 6px;
+    }
+  }
+
+  @supports (container-type: inline-size) {
+    @media (max-width: 340px) {
+      .overlay-host .meta,
+      .overlay-host .db-label {
+        display: flex;
+      }
+    }
+    @container overlay (max-width: 340px) {
+      .card {
+        padding: 6px 10px;
+        gap: 6px;
+      }
+      .meta,
+      .db-label {
+        display: none;
+      }
+    }
+  }
+</style>
+</head>
+<body>
+<div id="host" class="overlay-host" role="status" aria-live="polite">
+  <div class="card">
+    <div class="row">
+      <span id="micPill" class="pill pill-mic-off">
+        <span id="micDot" class="dot"></span>
+        <span id="micText">MIC</span>
+      </span>
+      <span id="livePill" class="pill pill-onair hidden">ON AIR</span>
+      <div class="meta">
+        <span id="profileChip" class="chip hidden"></span>
+        <span id="voiceChip" class="chip chip-accent hidden"></span>
+        <span id="keyChip" class="chip chip-accent hidden"></span>
+      </div>
+    </div>
+    <div id="meterRow" class="meter-row">
+      <div class="meter-wrap" style="flex: 1 1 auto;">
+        <div id="meterFill" class="meter-fill"></div>
+        <div id="meterPeak" class="meter-peak"></div>
+      </div>
+      <span id="dbLabel" class="db-label">— дБ</span>
+    </div>
+    <div id="connNote" class="status-line hidden"></div>
+  </div>
+</div>
+<script>
+(() => {
+  "use strict";
+
+  const params = new URLSearchParams(window.location.search);
+  const rawTheme = (params.get("theme") || "transparent").toLowerCase();
+  const theme = ["transparent", "dark", "light", "auto"].includes(rawTheme) ? rawTheme : "transparent";
+  document.documentElement.setAttribute("data-theme", theme);
+
+  const lang = (params.get("lang") || "ru").toLowerCase() === "en" ? "en" : "ru";
+  document.documentElement.lang = lang;
+
+  const I18N = {
+    ru: {
+      micOn: "MIC",
+      muteHw: "MUTE HW",
+      mutePw: "MUTE PW",
+      disconnected: "НЕТ СВЯЗИ",
+      onAir: "В ЭФИРЕ",
+      liveUnknown: "ЭФИР ?",
+      reconnecting: "Переподключение к sc3d…",
+      dbUnit: "дБ",
+    },
+    en: {
+      micOn: "MIC",
+      muteHw: "MUTE HW",
+      mutePw: "MUTE PW",
+      disconnected: "OFFLINE",
+      onAir: "ON AIR",
+      liveUnknown: "LIVE ?",
+      reconnecting: "Reconnecting to sc3d…",
+      dbUnit: "dB",
+    },
+  };
+  const T = I18N[lang];
+
+  const host = document.getElementById("host");
+  if (params.get("compact") === "1") {
+    host.classList.add("compact");
+  }
+  const showMeter = params.get("meter") !== "0";
+  const meterRow = document.getElementById("meterRow");
+  if (!showMeter) {
+    meterRow.classList.add("hidden");
+  }
+
+  const micPill = document.getElementById("micPill");
+  const micDot = document.getElementById("micDot");
+  const micText = document.getElementById("micText");
+  const livePill = document.getElementById("livePill");
+  const profileChip = document.getElementById("profileChip");
+  const voiceChip = document.getElementById("voiceChip");
+  const keyChip = document.getElementById("keyChip");
+  const meterFill = document.getElementById("meterFill");
+  const meterPeak = document.getElementById("meterPeak");
+  const dbLabel = document.getElementById("dbLabel");
+  const connNote = document.getElementById("connNote");
+
+  const LOCAL_WS_RE = /^ws:\/\/(127\.0\.0\.1|localhost):\d{1,5}(\/.*)?$/;
+  function resolveWsUrl() {
+    const custom = params.get("ws") || "";
+    if (LOCAL_WS_RE.test(custom)) {
+      return custom;
+    }
+    if (window.location.protocol === "http:" && window.location.host) {
+      return `ws://${window.location.host}/ws`;
+    }
+    return "ws://127.0.0.1:4466/ws";
+  }
+
+  const wsUrl = resolveWsUrl();
+
+  function setChip(el, text) {
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = clean;
+      el.classList.remove("hidden");
+    }
+  }
+
+  let meterTarget = 0;
+  let meterCurrent = 0;
+  let peakLevel = 0;
+  let peakHoldUntil = 0;
+  let lastDb = null;
+
+  function dbToUnit(db) {
+    if (typeof db !== "number" || !Number.isFinite(db)) return 0;
+    return Math.max(0, Math.min(1, (db + 60) / 60));
+  }
+
+  function applyLevel(db) {
+    if (typeof db === "number" && Number.isFinite(db)) {
+      lastDb = db;
+      meterTarget = dbToUnit(db);
+      const now = performance.now();
+      if (meterTarget >= peakLevel) {
+        peakLevel = meterTarget;
+        peakHoldUntil = now + 900;
+      }
+      dbLabel.textContent = db <= -99 ? `−∞ ${T.dbUnit}` : `${db.toFixed(0)} ${T.dbUnit}`;
+    } else {
+      lastDb = null;
+      meterTarget = 0;
+      dbLabel.textContent = `— ${T.dbUnit}`;
+    }
+  }
+
+  function applyState(msg) {
+    const connected = msg.link === "connected";
+    micPill.className = "pill";
+    micDot.className = "dot";
+
+    if (!connected) {
+      micPill.classList.add("pill-mic-off");
+      micText.textContent = T.disconnected;
+    } else if (msg.mic_muted === true) {
+      micPill.classList.add("pill-mic-hw");
+      micDot.classList.add("bad");
+      micText.textContent = T.muteHw;
+    } else if (msg.pw_muted === true) {
+      micPill.classList.add("pill-mic-pw");
+      micDot.classList.add("warn");
+      micText.textContent = T.mutePw;
+    } else {
+      micPill.classList.add("pill-mic-ok");
+      micDot.classList.add("ok");
+      micText.textContent = T.micOn;
+    }
+
+    if (msg.live === "on") {
+      livePill.textContent = T.onAir;
+      livePill.className = "pill pill-onair";
+    } else if (msg.live === "unknown") {
+      livePill.textContent = T.liveUnknown;
+      livePill.className = "pill pill-unknown";
+    } else {
+      livePill.className = "pill hidden";
+    }
+
+    setChip(profileChip, msg.profile || "");
+    setChip(voiceChip, msg.voice || "");
+    setChip(keyChip, msg.electric_key ? `♪ ${msg.electric_key}` : "");
+
+    if (Object.prototype.hasOwnProperty.call(msg, "to_pc_db")) {
+      applyLevel(msg.to_pc_db);
+    }
+  }
+
+  function animate(now) {
+    const alpha = meterTarget >= meterCurrent ? 0.45 : 0.14;
+    meterCurrent += (meterTarget - meterCurrent) * alpha;
+    if (meterCurrent < 0.001 && meterTarget === 0) meterCurrent = 0;
+
+    if (now > peakHoldUntil && peakLevel > meterCurrent) {
+      peakLevel = Math.max(meterCurrent, peakLevel - 0.012);
+    }
+
+    if (showMeter) {
+      meterFill.style.transform = `scaleX(${meterCurrent.toFixed(4)})`;
+      const pct = Math.max(0, Math.min(100, peakLevel * 100));
+      meterPeak.style.left = `${pct.toFixed(2)}%`;
+      meterPeak.style.opacity = peakLevel > 0.01 && lastDb !== null ? "0.85" : "0";
+    }
+    window.requestAnimationFrame(animate);
+  }
+  window.requestAnimationFrame(animate);
+
+  let retryMs = 1000;
+  let retryTimer = null;
+
+  function connect() {
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (_err) {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.addEventListener("open", () => {
+      retryMs = 1000;
+      connNote.classList.add("hidden");
+      connNote.textContent = "";
+    });
+
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch (_err) {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "levels") {
+        applyLevel(msg.to_pc_db);
+      } else {
+        applyState(msg);
+      }
+    });
+
+    ws.addEventListener("close", () => {
+      connNote.textContent = T.reconnecting;
+      connNote.classList.remove("hidden");
+      scheduleReconnect();
+    });
+
+    ws.addEventListener("error", () => {
+      try { ws.close(); } catch (_err) {}
+    });
+  }
+
+  function scheduleReconnect() {
+    if (retryTimer !== null) return;
+    const wait = retryMs;
+    retryMs = Math.min(10000, retryMs * 2);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, wait);
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>

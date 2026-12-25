@@ -517,6 +517,18 @@ QtObject {
     function requestSectionNodes(s) { _rec({ fn: "requestSectionNodes", section: s }); }
     function clearNote() { _rec({ fn: "clearNote" }); }
     function stopWrite() { _rec({ fn: "stopWrite" }); }
+    property bool rtaEnabled: false
+    property var rtaBins: []
+    property string voiceCheckState: "idle"
+    property real voiceCheckProgress: 0.0
+    property bool voiceCheckHasClip: false
+    property string voiceCheckNote: ""
+    property string overlayUrl: "http://127.0.0.1:4466/"
+    function setRtaEnabled(on) { rtaEnabled = !!on; _rec({ fn: "setRtaEnabled", on: !!on }); }
+    function startVoiceCheck() { _rec({ fn: "startVoiceCheck" }); }
+    function playVoiceCheck() { _rec({ fn: "playVoiceCheck" }); }
+    function stopVoiceCheck() { _rec({ fn: "stopVoiceCheck" }); }
+    function copyText(text) { _rec({ fn: "copyText", text: text }); }
 }
 """
 
@@ -758,6 +770,49 @@ class Track2DInteractive(unittest.TestCase):
                 spin(0.02)
                 self._click_item(win, mix_btn)
                 self.assertEqual(root.property("section"), "routing")
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_mic_drawer_rta_voice_check_and_settings_overlay_url(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "mic"')
+            try:
+                spin(0.03)
+                rta_btn = self._find_item(root, "rtaToggleBtn")
+                rec_btn = self._find_item(root, "voiceCheckRecBtn")
+                eq = self._find_item(root, "micEqGraph")
+                spec_layer = self._find_item(root, "eqSpectrumLayer")
+                self.assertIsNotNone(rta_btn)
+                self.assertIsNotNone(rec_btn)
+                self.assertIsNotNone(eq)
+                self.assertIsNotNone(spec_layer)
+                sc3.setProperty("rtaBins", [0.1 + 0.02 * i for i in range(32)])
+                self._click_item(win, rta_btn)
+                self.assertTrue(sc3.property("rtaEnabled"))
+                self.assertTrue(spec_layer.isVisible())
+                sc3.setProperty("voiceCheckHasClip", True)
+                spin(0.02)
+                play_btn = self._find_item(root, "voiceCheckPlayBtn")
+                self.assertIsNotNone(play_btn)
+                self.assertTrue(play_btn.isVisible())
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        with QmlProblems() as qml:
+            win, root, _sc3, close = self._create_mock_window("settingsDialogOpen: true")
+            try:
+                spin(0.03)
+                tab_obs = self._find_item(root, "settingsTab-obs")
+                if tab_obs is not None:
+                    self._click_item(win, tab_obs)
+                url_box = self._find_item(root, "overlayUrlBox")
+                copy_btn = self._find_item(root, "copyOverlayUrlBtn")
+                self.assertIsNotNone(url_box)
+                self.assertIsNotNone(copy_btn)
+                self.assertEqual(url_box.property("text"), "http://127.0.0.1:4466/")
+                self._click_item(win, copy_btn)
             finally:
                 close()
             self.assertEqual(qml.problems, [])

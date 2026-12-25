@@ -5,6 +5,20 @@
 
 ---
 
+## 2026-12-25 (s1dPC, ч. 2) — Продуктовый апгрейд V22: OBS-оверлей, RTA + тест голоса, пресеты и CLI
+
+Реализован пакет улучшений на стоковой прошивке V22 без `sudo`, без `git push`, без прошивки и без живой записи в SC3; полный прогон тестов выполнен один раз в конце серии.
+
+**Сделано.**
+- **OBS Browser Source оверлей:** самодостаточный `opensc3/app/overlay.html` (без внешних URL/CDN, `color-scheme`/`light-dark()` + fallback, container queries + media fallback, `prefers-reduced-motion`, валидация localhost WS, плавный VU-бар с peak-hold); в `opensc3/daemon.py` добавлены HTTP-роуты `/`, `/health`, `404` через `process_request` со строгим CSP, расширенный payload (`type=state`, `to_pc_db`, `from_pc_db`, `audio_present`, `dsp_load_pct`), троттлинг уровней (~12,5 Гц) и активация `LevelMeter` при наличии клиентов оверлея.
+- **RTA и тест голоса (только PipeWire, 0 кадров к USB):** `opensc3/spectrum.py` (radix-2 FFT на 1024 точки, 32 лог-полосы, среднее время **2,03 мс/кадр**), `SpectrumAnalyzer` и `VoiceCheck` (запись до 5 с в RAM без файлов на диске) в `opensc3/pipewire.py`, интеграция в `core.py`/`fake.py`/`backend.py`, слой спектра в `EqGraph.qml`, кнопки `RTA`/`Тест 5 с`/`Повтор` и автоостановка в `MicDrawer.qml`, строка URL и копирование в `SettingsDialog.qml`, переводы RU/EN в `i18n.py`.
+- **Пресеты и CLI:** добавлены встроенные `dsp_safe` профили `STREAM`, `RADIO`, `STUDIO` и 9 `dsp_full` пресетов голосов `VOICE_PRESETS` (`opensc3/profiles.py`, `list_voice_presets`/`load_voice_preset`); добавлены команды `sc3 watch [--format json|waybar]`, `sc3 ab`, `sc3 voice list|show|apply`, `sc3 electric <key|off>`, `sc3 overlay [--url|--check]` (`opensc3/cli.py`).
+- **Тесты и доки:** добавлены `tests/test_spectrum.py` и `tests/test_cli_automation.py`, расширены `tests/test_daemon.py`, `tests/test_profiles.py`, `tests/test_app_backend.py`, `tests/test_app_qml.py`, `tests/test_safety.py`; обновлены `README.md`, `README.ru.md`, `docs/PLAN.md`, `STATE.md`.
+
+**Проверки.** `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — 0 предупреждений; `sc3 doctor` — всё в порядке; `sc3d.service` перезапущен (`active`, `connected`, эфир `OFF`, `kernel: clean`); `sc3 overlay --url` → `http://127.0.0.1:4466/`; `sc3 watch --once --format waybar` — валидный JSON; offscreen-рендер `1200x938` (349 КБ); полный прогон — **454/454 OK за 59,99 с**.
+
+---
+
 ## 2026-12-25 (s1dPC) — Полный аудит, стабилизация, `sc3d`, интерактивный UI и оценка прошивки
 
 Аудит 5 параллельными субагентами (`docs/AUDIT.md`), затем реализация Треков 1–3 без единого обращения к физическому SC3, без `sudo` и без коммитов.
