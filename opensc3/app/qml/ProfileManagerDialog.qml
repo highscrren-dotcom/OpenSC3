@@ -14,6 +14,25 @@ Item {
     property string slugInput: ""
     property string titleInput: ""
     property string slugError: ""
+    property string diffSlug: ""
+    property string diffTitle: ""
+    property var diffRows: []
+    property bool importOpen: false
+    property string importText: ""
+    property string importSlugHint: ""
+    property string importError: ""
+    property string statusBanner: ""
+
+    Timer {
+        id: bannerTimer
+        interval: 2600
+        onTriggered: dlg.statusBanner = ""
+    }
+
+    function showBanner(msg) {
+        dlg.statusBanner = msg;
+        bannerTimer.restart();
+    }
 
     function t(k, fallback) {
         void(dlg.sc3.lang);
@@ -21,8 +40,15 @@ Item {
         return (!s || s === k) && fallback !== undefined ? fallback : s;
     }
 
+    function rowSlug(p) {
+        if (!p) return "";
+        if (p.slug) return String(p.slug);
+        if (p.action && p.action !== "undo") return String(p.action);
+        return "";
+    }
+
     readonly property real ts: theme.uiTextSize
-    readonly property var profiles: sc3.profiles || []
+    readonly property var profiles: (sc3.profiles || []).filter(p => p && p.action !== "undo")
     readonly property var errKeys: Object.keys(sc3.profileErrors || ({}))
     readonly property string slotB: (sc3.config && sc3.config.profiles && sc3.config.profiles.ab_slot_b) || "factory"
     readonly property bool writable: (sc3.writeTier || "off") !== "off"
@@ -30,10 +56,32 @@ Item {
     function slotBChoices() {
         const out = ["factory"];
         for (const p of profiles) {
-            const sl = p.slug || "";
+            const sl = rowSlug(p);
             if (sl !== "" && out.indexOf(sl) < 0) out.push(sl);
         }
         return out;
+    }
+    function nextCloneSlug(baseSlug) {
+        const existing = {};
+        for (const p of profiles) {
+            const sl = rowSlug(p);
+            if (sl) existing[sl] = true;
+        }
+        const root = String(baseSlug || "profile").slice(0, 40);
+        let cand = root + "_copy";
+        let idx = 2;
+        while (existing[cand] && idx < 100) {
+            cand = root + "_copy_" + idx;
+            idx += 1;
+        }
+        return cand.slice(0, 48);
+    }
+    function openDiffFor(slug, title) {
+        dlg.importOpen = false;
+        dlg.importError = "";
+        dlg.diffSlug = slug;
+        dlg.diffTitle = title;
+        dlg.diffRows = (sc3 && sc3.profileDiff) ? (sc3.profileDiff(slug) || []) : [];
     }
     function cycleSlotB() {
         const list = slotBChoices();
@@ -137,14 +185,36 @@ Item {
                 font.pixelSize: dlg.ts + 4
                 font.bold: true
             }
-            DlgBtn {
-                objectName: "closeProfileManagerBtn"
+            Row {
                 anchors.right: parent.right
                 anchors.rightMargin: 16
                 anchors.verticalCenter: parent.verticalCenter
-                implicitWidth: 32
-                text: "×"
-                onClicked: dlg.closeRequested()
+                spacing: 8
+                Text {
+                    visible: dlg.statusBanner !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: dlg.statusBanner
+                    color: dlg.theme.statusOk
+                    font.family: dlg.theme.fontUi
+                    font.pixelSize: dlg.ts - 1.5
+                }
+                DlgBtn {
+                    objectName: "openImportTomlBtn"
+                    primary: dlg.importOpen
+                    text: dlg.t("common.import", "Импорт") + " TOML"
+                    onClicked: {
+                        dlg.diffSlug = "";
+                        dlg.diffRows = [];
+                        dlg.importError = "";
+                        dlg.importOpen = !dlg.importOpen;
+                    }
+                }
+                DlgBtn {
+                    objectName: "closeProfileManagerBtn"
+                    implicitWidth: 32
+                    text: "×"
+                    onClicked: dlg.closeRequested()
+                }
             }
             Rectangle {
                 anchors.bottom: parent.bottom
@@ -198,10 +268,215 @@ Item {
                 }
             }
 
+            // Inline Diff Panel
+            Rectangle {
+                id: diffPanel
+                objectName: "profileDiffPanel"
+                visible: dlg.diffSlug !== ""
+                readonly property var changedRows: (dlg.diffRows || []).filter(r => r && !r.same)
+                width: parent.width
+                height: Math.min(132, 34 + Math.max(1, changedRows.length) * 18)
+                radius: 6
+                color: dlg.theme.drawerCard
+                border.width: 1
+                border.color: Qt.alpha(dlg.theme.accent, 0.55)
+                clip: true
+                Item {
+                    id: diffHead
+                    width: parent.width
+                    height: 28
+                    Text {
+                        x: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: dlg.t("profile.diff_title", "Сравнение: {name}").replace("{name}", dlg.diffTitle || dlg.diffSlug)
+                            + " · "
+                            + (diffPanel.changedRows.length === 0
+                               ? dlg.t("profile.diff_empty", "Все параметры совпадают")
+                               : dlg.t("profile.diff_count", "Отличается {changed} из {total}")
+                                   .replace("{changed}", diffPanel.changedRows.length)
+                                   .replace("{total}", (dlg.diffRows || []).length))
+                        color: dlg.theme.accent
+                        font.family: dlg.theme.fontUi
+                        font.pixelSize: dlg.ts - 1.5
+                        font.bold: true
+                    }
+                    DlgBtn {
+                        anchors.right: parent.right
+                        anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        implicitWidth: 24
+                        implicitHeight: 22
+                        text: "×"
+                        onClicked: {
+                            dlg.diffSlug = "";
+                            dlg.diffRows = [];
+                        }
+                    }
+                }
+                Flickable {
+                    y: diffHead.height
+                    width: parent.width
+                    height: parent.height - diffHead.height - 4
+                    contentWidth: width
+                    contentHeight: diffCol.implicitHeight
+                    clip: true
+                    Column {
+                        id: diffCol
+                        x: 10
+                        width: parent.width - 20
+                        spacing: 2
+                        Repeater {
+                            model: diffPanel.changedRows
+                            delegate: Text {
+                                required property var modelData
+                                width: diffCol.width
+                                elide: Text.ElideRight
+                                text: "≠ " + modelData.key + ": " + modelData.now + " → " + modelData.target
+                                color: dlg.theme.menuText
+                                font.family: dlg.theme.fontValue
+                                font.pixelSize: dlg.ts - 2
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Inline Import TOML Panel
+            Rectangle {
+                id: importPanel
+                objectName: "profileImportPanel"
+                visible: dlg.importOpen
+                width: parent.width
+                height: 150
+                radius: 6
+                color: dlg.theme.drawerCard
+                border.width: 1
+                border.color: Qt.alpha(dlg.theme.accent, 0.55)
+                Column {
+                    x: 10; y: 8
+                    width: parent.width - 20
+                    spacing: 6
+                    Row {
+                        width: parent.width
+                        spacing: 8
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: dlg.t("profile.import_title", "Импорт профиля (TOML)")
+                            color: dlg.theme.menuText
+                            font.family: dlg.theme.fontUi
+                            font.pixelSize: dlg.ts - 1
+                            font.bold: true
+                        }
+                        Rectangle {
+                            width: 150; height: 24; radius: 4
+                            color: dlg.theme.graphBg
+                            border.width: 1
+                            border.color: impSlugBox.activeFocus ? dlg.theme.accent : dlg.theme.menuBorder
+                            TextInput {
+                                id: impSlugBox
+                                anchors.fill: parent
+                                anchors.leftMargin: 6; anchors.rightMargin: 6
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: dlg.theme.menuText
+                                font.family: dlg.theme.fontValue
+                                font.pixelSize: dlg.ts - 2
+                                clip: true
+                                text: dlg.importSlugHint
+                                onTextEdited: {
+                                    dlg.importSlugHint = text.toLowerCase();
+                                    dlg.importError = "";
+                                }
+                            }
+                            Text {
+                                visible: impSlugBox.text === "" && !impSlugBox.activeFocus
+                                x: 6; anchors.verticalCenter: parent.verticalCenter
+                                text: "slug (опционально)"
+                                color: dlg.theme.drawerFaint
+                                font.family: dlg.theme.fontUi
+                                font.pixelSize: dlg.ts - 2.5
+                            }
+                        }
+                        Text {
+                            visible: dlg.importError !== ""
+                            width: parent.width - 420
+                            elide: Text.ElideRight
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: dlg.importError
+                            color: dlg.theme.warn
+                            font.family: dlg.theme.fontUi
+                            font.pixelSize: dlg.ts - 2
+                        }
+                        DlgBtn {
+                            objectName: "confirmImportTomlBtn"
+                            primary: true
+                            implicitHeight: 24
+                            text: dlg.t("common.import", "Импорт")
+                            enabledBtn: dlg.importText.trim() !== ""
+                            onClicked: {
+                                if (!dlg.sc3 || !dlg.sc3.importProfileToml) return;
+                                const err = dlg.sc3.importProfileToml(dlg.importText, dlg.importSlugHint);
+                                if (err) {
+                                    dlg.importError = err;
+                                } else {
+                                    dlg.importText = "";
+                                    dlg.importSlugHint = "";
+                                    dlg.importError = "";
+                                    dlg.importOpen = false;
+                                    dlg.showBanner(dlg.t("profile.import_ok", "Профиль импортирован"));
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: parent.width
+                        height: 100
+                        radius: 4
+                        color: dlg.theme.graphBg
+                        border.width: 1
+                        border.color: impEdit.activeFocus ? dlg.theme.accent : dlg.theme.menuBorder
+                        clip: true
+                        Flickable {
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            contentWidth: width
+                            contentHeight: Math.max(height, impEdit.paintedHeight)
+                            clip: true
+                            TextEdit {
+                                id: impEdit
+                                objectName: "importTomlEdit"
+                                width: parent.width
+                                color: dlg.theme.menuText
+                                font.family: dlg.theme.fontValue
+                                font.pixelSize: dlg.ts - 2
+                                wrapMode: TextEdit.WrapAnywhere
+                                text: dlg.importText
+                                onTextChanged: {
+                                    if (dlg.importText !== text) {
+                                        dlg.importText = text;
+                                        dlg.importError = "";
+                                    }
+                                }
+                            }
+                            Text {
+                                visible: impEdit.text === "" && !impEdit.activeFocus
+                                text: dlg.t("profile.import_placeholder", "Вставьте TOML профиля…")
+                                color: dlg.theme.drawerFaint
+                                font.family: dlg.theme.fontUi
+                                font.pixelSize: dlg.ts - 2
+                            }
+                        }
+                    }
+                }
+            }
+
             // Profile list
             Rectangle {
                 width: parent.width
-                height: parent.height - (dlg.errKeys.length > 0 ? errCol.implicitHeight + 26 : 0) - 146
+                height: Math.max(120, parent.height
+                    - (dlg.errKeys.length > 0 ? errCol.implicitHeight + 26 : 0)
+                    - (diffPanel.visible ? diffPanel.height + 12 : 0)
+                    - (importPanel.visible ? importPanel.height + 12 : 0)
+                    - 146)
                 radius: 6
                 color: dlg.theme.graphBg
                 border.width: 1
@@ -234,7 +509,7 @@ Item {
                             delegate: Rectangle {
                                 id: pRow
                                 required property var modelData
-                                readonly property string slug: modelData.slug || ""
+                                readonly property string slug: dlg.rowSlug(modelData)
                                 readonly property string title: modelData.title || modelData.name || slug
                                 readonly property string desc: modelData.description || modelData.note || ""
                                 readonly property bool isBuiltin: !!modelData.builtin
@@ -249,7 +524,7 @@ Item {
 
                                 Column {
                                     x: 12
-                                    width: parent.width - 210
+                                    width: Math.max(120, parent.width - actionRow.width - 28)
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 2
                                     Row {
@@ -298,10 +573,44 @@ Item {
                                 }
 
                                 Row {
+                                    id: actionRow
                                     anchors.right: parent.right
                                     anchors.rightMargin: 10
                                     anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 6
+                                    spacing: 5
+                                    DlgBtn {
+                                        objectName: "profileDiffBtn-" + pRow.slug
+                                        visible: pRow.slug !== ""
+                                        implicitWidth: 64
+                                        text: dlg.t("profile.diff", "Diff")
+                                        onClicked: dlg.openDiffFor(pRow.slug, pRow.title)
+                                    }
+                                    DlgBtn {
+                                        objectName: "profileCloneBtn-" + pRow.slug
+                                        visible: pRow.slug !== ""
+                                        implicitWidth: 64
+                                        text: dlg.t("common.clone", "Копия")
+                                        onClicked: {
+                                            if (!dlg.sc3 || !dlg.sc3.duplicateProfile) return;
+                                            const copySlug = dlg.nextCloneSlug(pRow.slug);
+                                            dlg.sc3.duplicateProfile(pRow.slug, copySlug, pRow.title + " (copy)");
+                                            dlg.showBanner(dlg.t("profile.cloned", "Профиль продублирован"));
+                                        }
+                                    }
+                                    DlgBtn {
+                                        objectName: "profileExportBtn-" + pRow.slug
+                                        visible: pRow.slug !== ""
+                                        implicitWidth: 52
+                                        text: "TOML"
+                                        onClicked: {
+                                            if (!dlg.sc3 || !dlg.sc3.exportProfileToml) return;
+                                            const txt = dlg.sc3.exportProfileToml(pRow.slug);
+                                            if (txt && dlg.sc3.copyText) {
+                                                dlg.sc3.copyText(txt);
+                                                dlg.showBanner(dlg.t("profile.export_copied", "TOML скопирован в буфер"));
+                                            }
+                                        }
+                                    }
                                     DlgBtn {
                                         text: dlg.t("profile.apply", "Применить")
                                         primary: true
@@ -315,6 +624,7 @@ Item {
                                         }
                                     }
                                     DlgBtn {
+                                        objectName: "profileDeleteBtn-" + pRow.slug
                                         visible: !pRow.isBuiltin && pRow.slug !== ""
                                         text: dlg.t("common.delete", "Удалить")
                                         danger: true

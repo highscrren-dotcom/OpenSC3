@@ -142,6 +142,18 @@ class Install(unittest.TestCase):
         self.assertFalse(self.service.exists())
         self.assertFalse((self.config / "systemd").exists())
 
+    def test_completions_only_by_flag_and_removed_on_uninstall(self):
+        fish_dst = self.config / "fish" / "completions" / "sc3.fish"
+        bash_dst = self.data / "bash-completion" / "completions" / "sc3"
+        zsh_dst = self.data / "zsh" / "site-functions" / "_sc3"
+        code, _out, err = self.sc3("install", "--completions")
+        self.assertEqual(code, 0, err)
+        for dst in (fish_dst, bash_dst, zsh_dst):
+            self.assertTrue(dst.is_file(), str(dst))
+        self.assertEqual(self.sc3("uninstall")[0], 0)
+        for dst in (fish_dst, bash_dst, zsh_dst):
+            self.assertFalse(dst.exists(), str(dst))
+
     def test_uninstall_removes_only_own(self):
         self.sc3("install", "--autostart")
         foreign = self.data / "icons/hicolor/22x22/status/other-app.svg"

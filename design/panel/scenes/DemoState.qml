@@ -88,6 +88,13 @@ QtObject {
     function applyProfile(s) {}
     function saveProfile(s, t) {}
     function deleteProfile(s) {}
+    function profileDiff(s) { return []; }
+    function duplicateProfile(src, sl, t) {}
+    function exportProfileToml(s) { return ""; }
+    function importProfileToml(txt, hint) { return ""; }
+    function saveVoice(sl, t) {}
+    function applyVoice(sl) {}
+    function deleteVoice(sl) {}
     function abToggle() {}
     function captureFactory() {}
     function setWriteTier(t) {}

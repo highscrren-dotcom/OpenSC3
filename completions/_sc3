@@ -1,0 +1,131 @@
+#compdef sc3
+
+_sc3() {
+  local -a cmds profiles voices keys tiers
+  cmds=(
+    'doctor:Проверить подключение, udev и зависимости'
+    'status:Сводка состояния SC3'
+    'descriptor:HID-дескриптор интерфейса 4'
+    'dump:Полный дамп узлов (только чтение)'
+    'listen:Слушать события кнопок'
+    'live:Статус эфира/записи OBS'
+    'state:Состояние в JSON'
+    'params:Список записываемых параметров'
+    'set:Установить параметр'
+    'profile:Профили звука'
+    'undo:Откатить последний сеанс записи'
+    'daemon:Служба пользователя sc3d'
+    'factory:Эталонный снимок без имён прошивки'
+    'watch:Поток событий sc3d (JSON / Waybar)'
+    'ab:Переключение A/B профилей'
+    'voice:Пресеты голосов'
+    'electric:Автотюн ELECTRIC'
+    'overlay:URL и проверка оверлея OBS'
+    'install:Установить ярлык, значки, службу, автодополнение'
+    'uninstall:Удалить установленные файлы по манифесту'
+  )
+  profiles=(podcast stream radio studio clean factory)
+  voices=(clear male female robot monster baby elder hall radio_fx)
+  keys=(off Ab A Bb B C Db D Eb E F Gb G X chromatic)
+  tiers=(dsp_safe dsp_full)
+
+  if (( CURRENT == 2 )); then
+    _describe 'command' cmds
+    return
+  fi
+
+  case "$words[2]" in
+    status|state)
+      _arguments '--direct[В обход sc3d]'
+      ;;
+    dump)
+      _arguments '(-o --output)'{-o,--output}'[Файл вывода]:file:_files'
+      ;;
+    set)
+      _arguments \
+        '--from[Дамп JSON]:file:_files' \
+        '--direct[В обход sc3d]' \
+        "--tier[Уровень допуска]:tier:($tiers)" \
+        '--dry-run[Только план]' \
+        '--write[Отправить в SC3]'
+      ;;
+    profile)
+      if (( CURRENT == 3 )); then
+        _values 'action' list show diff apply
+      else
+        _arguments \
+          "1:profile:($profiles)" \
+          '--from[Дамп JSON]:file:_files' \
+          '--direct[В обход sc3d]' \
+          "--tier[Уровень допуска]:tier:($tiers)" \
+          '--dry-run[Только план]' \
+          '--write[Отправить в SC3]'
+      fi
+      ;;
+    undo|ab)
+      _arguments \
+        '--direct[В обход sc3d]' \
+        "--tier[Уровень допуска]:tier:($tiers)" \
+        '--dry-run[Только план]' \
+        '--write[Отправить в SC3]'
+      ;;
+    daemon)
+      if (( CURRENT == 3 )); then
+        _values 'action' run status
+      else
+        _arguments '--socket[Путь к сокету sc3d]:file:_files' '--fake[Сценарий]:scenario:(normal muted hw-muted on-air)'
+      fi
+      ;;
+    factory)
+      if (( CURRENT == 3 )); then
+        _values 'action' capture import
+      else
+        _arguments '(-o --output)'{-o,--output}'[Файл снимка]:file:_files' '*:dump:_files'
+      fi
+      ;;
+    watch)
+      _arguments \
+        '--topics[Темы]:topics:(state levels job config)' \
+        '--format[Формат]:format:(json waybar)' \
+        '--once[Один снимок и выход]' \
+        '--socket[Путь к сокету sc3d]:file:_files'
+      ;;
+    voice)
+      if (( CURRENT == 3 )); then
+        _values 'action' list show apply
+      else
+        _arguments \
+          "1:voice:($voices)" \
+          '--direct[В обход sc3d]' \
+          "--tier[Уровень допуска]:tier:($tiers)" \
+          '--dry-run[Только план]' \
+          '--write[Отправить в SC3]'
+      fi
+      ;;
+    electric)
+      _arguments \
+        "1:key:($keys)" \
+        '--snap[Привязка нот]:snap:(n u l)' \
+        '--accuracy[Точность]:acc:(0 1 2 3 4 5 6 7 8 9 10)' \
+        '--direct[В обход sc3d]' \
+        "--tier[Уровень допуска]:tier:($tiers)" \
+        '--dry-run[Только план]' \
+        '--write[Отправить в SC3]'
+      ;;
+    overlay)
+      _arguments '--url[Только URL]' '--check[Проверить /health]' '--socket[Путь к сокету sc3d]:file:_files'
+      ;;
+    install)
+      _arguments \
+        '--autostart[Автозапуск в трей]' \
+        '--daemon[Служба пользователя sc3d]' \
+        '--completions[Автодополнение fish/bash/zsh]' \
+        '--dry-run[Только список]'
+      ;;
+    uninstall)
+      _arguments '--dry-run[Только список]'
+      ;;
+  esac
+}
+
+_sc3 "$@"

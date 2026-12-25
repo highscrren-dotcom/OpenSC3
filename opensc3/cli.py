@@ -1156,7 +1156,7 @@ def cmd_install(a) -> int:
     if not _not_root():
         return 1
     try:
-        rc = I.install(I.plan(autostart=a.autostart, daemon=a.daemon), dry_run=a.dry_run)
+        rc = I.install(I.plan(autostart=a.autostart, daemon=a.daemon, completions=a.completions), dry_run=a.dry_run)
     except I.InstallError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1
@@ -1276,6 +1276,7 @@ def main(argv=None) -> int:
     ins = sub.add_parser("install", help="ярлык, значки, автозапуск — для пользователя, без sudo")
     ins.add_argument("--autostart", action="store_true", help="ещё и автозапуск в трей (~/.config/autostart)")
     ins.add_argument("--daemon", action="store_true", help="ещё и служба пользователя sc3d (~/.config/systemd/user)")
+    ins.add_argument("--completions", action="store_true", help="автодополнение оболочки (fish, bash, zsh)")
     ins.add_argument("--dry-run", action="store_true", help="только список: что и куда, ничего не пишет")
     ins.set_defaults(fn=cmd_install)
     uni = sub.add_parser("uninstall", help="убрать поставленное `sc3 install` (по манифесту)")

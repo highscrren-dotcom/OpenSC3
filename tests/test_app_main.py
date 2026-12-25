@@ -28,15 +28,15 @@ class ParseArgs(unittest.TestCase):
         self.assertTrue(a.verbose)
 
         b = app_main.parse_args([
-            "--fake", "write", "--screenshot", "out.png", "--section", "mic",
-            "--software", "--tip", "profiles", "--apply", "podcast", "--settle", "1500",
+            "--fake", "write", "--screenshot", "out.png", "--section", "routing",
+            "--software", "--tip", "profiles", "--apply", "stream", "--settle", "1500",
         ])
         self.assertEqual(b.fake, "write")
         self.assertEqual(b.screenshot, Path("out.png"))
-        self.assertEqual(b.section, "mic")
+        self.assertEqual(b.section, "routing")
         self.assertTrue(b.software)
         self.assertEqual(b.tip, "profiles")
-        self.assertEqual(b.shot_profile, "podcast")
+        self.assertEqual(b.shot_profile, "stream")
         self.assertEqual(b.settle, 1500)
 
 
@@ -118,9 +118,36 @@ class SingleInstanceAndSigint(unittest.TestCase):
         from PySide6.QtDBus import QDBusConnection, QDBusConnectionInterface
         reg_ok = QDBusConnectionInterface.RegisterServiceReply.ServiceRegistered.value
         bus, _iface, order = self._mock_dbus(reg_value=reg_ok)
+        calls = []
+        controls = {
+            "toggle": lambda: calls.append(("toggle",)),
+            "toggle_mic_mute": lambda: calls.append(("toggleMicMute",)),
+            "set_mic_mute": lambda m: calls.append(("setMicMute", m)),
+            "apply_profile": lambda s: calls.append(("applyProfile", s)),
+            "ab_toggle": lambda: calls.append(("abToggle",)),
+            "open_section": lambda sec: calls.append(("openSection", sec)),
+        }
         with mock.patch.object(QDBusConnection, "sessionBus", return_value=bus):
-            self.assertIs(app_main.claim_single_instance(lambda: None), True)
+            self.assertIs(app_main.claim_single_instance(lambda: calls.append(("activate",)), controls), True)
         self.assertEqual(order, ["registerObject", "registerService"])
+        act = app_main.claim_single_instance.activator
+        act.activate()
+        act.toggle()
+        act.toggleMicMute()
+        act.setMicMute(True)
+        act.applyProfile("stream")
+        act.abToggle()
+        act.openSection("routing")
+        act.openSection("invalid_section")
+        self.assertEqual(calls, [
+            ("activate",),
+            ("toggle",),
+            ("toggleMicMute",),
+            ("setMicMute", True),
+            ("applyProfile", "stream"),
+            ("abToggle",),
+            ("openSection", "routing"),
+        ])
 
     def test_second_instance_activates_first(self):
         from PySide6 import QtDBus

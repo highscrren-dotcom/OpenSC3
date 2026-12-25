@@ -41,6 +41,12 @@ ROOT = PKG.parent                                  # каталог с исхо�
 DESKTOP = ROOT / "data" / f"{APP_ID}.desktop"
 APP_ICON = ROOT / "data" / f"{APP_ID}.svg"
 DAEMON_UNIT = ROOT / "packaging" / "systemd" / "sc3d.service"
+COMPLETIONS = ROOT / "completions"
+COMPLETION_FILES = (
+    ("sc3.fish", "config", Path("fish/completions/sc3.fish"), "автодополнение fish"),
+    ("sc3.bash", "data", Path("bash-completion/completions/sc3"), "автодополнение bash"),
+    ("_sc3", "data", Path("zsh/site-functions/_sc3"), "автодополнение zsh"),
+)
 TRAY_ICONS = PKG / "app" / "icons"                 # sc3-<состояние>-<px>.svg
 TRAY_SIZES = (22, 32)
 HEADER = "# Поставил `sc3 install` (OpenSC3); убрать — `sc3 uninstall`. Изменённый здесь файл они не трогают."
@@ -190,8 +196,9 @@ def desktop_entry(template: str, exec_value: str, workdir: Path | None, *, autos
     return "\n".join(out) + "\n"
 
 
-def plan(*, autostart: bool = False, daemon: bool = False, env: Mapping[str, str] = os.environ,
-         which: Callable[[str], str | None] = shutil.which, python: str = sys.executable) -> Plan:
+def plan(*, autostart: bool = False, daemon: bool = False, completions: bool = False,
+         env: Mapping[str, str] = os.environ, which: Callable[[str], str | None] = shutil.which,
+         python: str = sys.executable) -> Plan:
     """Что и куда ставить. Ничего не пишет."""
     for src in (DESKTOP, APP_ICON):
         if not src.is_file():
@@ -224,6 +231,13 @@ def plan(*, autostart: bool = False, daemon: bool = False, env: Mapping[str, str
         d_text = daemon_unit(DAEMON_UNIT.read_text(encoding="utf-8"), d_exec, d_workdir)
         items.append(Item(config / "systemd" / "user" / "sc3d.service",
                           d_text.encode("utf-8"), "служба пользователя sc3d"))
+    if completions:
+        roots_map = {"config": config, "data": data}
+        for src_name, root_key, dst_rel, label in COMPLETION_FILES:
+            src = COMPLETIONS / src_name
+            if not src.is_file():
+                raise InstallError(f"нет файла автодополнения {src}")
+            items.append(Item(roots_map[root_key] / dst_rel, src.read_bytes(), label))
     return Plan(tuple(items), manifest_path(env), (data, config), ex, workdir)
 
 

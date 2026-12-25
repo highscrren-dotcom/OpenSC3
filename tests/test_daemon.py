@@ -555,6 +555,31 @@ class DaemonTests(unittest.TestCase):
             self.assertIn("to_pc_db", data)
             self.assertIn("dsp_load_pct", data)
 
+    def test_profile_duplicate_and_voices_list(self):
+        h = self._start()
+        with ipc.IpcClient(h.sock_path) as client:
+            dup = client.call("profile.duplicate", {"src": "podcast", "name": "pod_copy", "title": "Копия"})
+            self.assertEqual(dup["name"], "pod_copy")
+            self.assertEqual(dup["title"], "Копия")
+            self.assertFalse(dup["builtin"])
+            with self.assertRaises(ipc.IpcError) as ctx:
+                client.call("profile.duplicate", {"src": "podcast", "name": "clean"})
+            self.assertEqual(ctx.exception.code, ipc.ERR_INVALID_PARAM)
+            client.call(
+                "profile.save",
+                {
+                    "name": "custom_v",
+                    "title": "Мой голос",
+                    "kind": "voice",
+                    "tier": "dsp_full",
+                    "items": [["vcpro.on", "on"], ["vcpro.pitch", 110], ["vcpro.formant", 90]],
+                },
+            )
+            listed = client.call("profile.list")
+            self.assertIn("voices", listed)
+            self.assertTrue(any(v["name"] == "custom_v" for v in listed["voices"]))
+            self.assertTrue(any(p["name"] == "pod_copy" for p in listed["profiles"]))
+
 
 if __name__ == "__main__":
     unittest.main()

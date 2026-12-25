@@ -19,8 +19,9 @@ Only firmware **V22** is supported.
   - **MIC:** draggable 10-band parametric EQ (`0xA2`) with inline band editor, optional live PipeWire **RTA spectrum**
     overlay (0 USB frames), **5s RAM-only voice check** (off-air record/playback), noise gate/expander (`0x82`), mic trim
     (`0xAC`), monitor EQ/DRC (`0xA5`/`0x9E`), and read-only hardware frontend diagnostics (`PGA1`/`ADC1`/`AGC1`).
-  - **VOICE** (`dsp_full` tier): 6 preset tiles, interactive 2D Pitch×Formant pad (`0x88`/`0x85`), Echo (`0x89`),
-    Reverb (`0x8A`/`0x8B`), Freq Shifter (`0x83`), Howling (`0x84`).
+  - **VOICE** (`dsp_full` tier): 6 preset tiles, quick presets (`clear`, `hall`, `radio_fx`), saved user voice CRUD
+    (apply/delete), interactive 2D Pitch×Formant pad (`0x88`/`0x85`), Echo (`0x89`), Reverb (`0x8A`/`0x8B`), Freq Shifter
+    (`0x83`), Howling (`0x84`).
   - **ELECTRIC** (`dsp_full` tier): 12-key wheel plus **chromatic `X`** mode (unavailable on the hardware panel),
     snap mode (`n`/`u`/`l`), and accuracy.
   - **Routing / Mix:** USB vs Monitor vs Line In trim overview (`0xAC`/`0xAD`/`0xAE`/`0xAF`/`0xB0`, `0xA7`–`0xAB`),
@@ -33,12 +34,15 @@ Only firmware **V22** is supported.
   not running.
 - **Profiles & baseline:** built-in `PODCAST`, `STREAM`, `RADIO`, `STUDIO`, and `CLEAN` profiles plus 9 built-in voice
   presets (`clear`, `male`, `female`, `robot`, `monster`, `baby`, `elder`, `hall`, `radio_fx`), user profiles and voices
-  in `~/.config/opensc3/{profiles,voices}/*.toml`, quick `A/B` toggle, dynamic tray menu, and local `"Factory"`
-  baseline (`~/.local/share/opensc3/factory-v22.json`, numeric node values only — no vendor data bundled).
-- **Microphone mute** from the window or tray (PipeWire, same as KDE's volume applet).
+  in `~/.config/opensc3/{profiles,voices}/*.toml`, Profile Manager with **Diff / Clone / TOML import-export**, quick
+  `A/B` toggle, dynamic tray menu, and local `"Factory"` baseline (`~/.local/share/opensc3/factory-v22.json`, numeric
+  node values only — no vendor data bundled).
+- **Microphone mute & D-Bus remote control:** mute from the window, tray (PipeWire), or session D-Bus
+  (`dev.s1dd1.opensc3` / `/Panel`: `activate`, `toggle`, `toggleMicMute`, `setMicMute`, `applyProfile`, `abToggle`,
+  `openSection`). Ready recipes for OBS, Waybar, KDE, Hyprland, and Sway: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) (Russian).
 - **CLI** `sc3`: `doctor`, `status`, `state`, `dump`, `live`, `params`, `set`, `profile list|show|diff|apply`,
   `undo`, `factory capture|import`, `daemon run|status`, `watch [--format json|waybar]`, `ab`, `voice list|show|apply`,
-  `electric <key|off>`, `overlay [--url|--check]`, `install [--daemon]`.
+  `electric <key|off>`, `overlay [--url|--check]`, `install [--daemon] [--autostart] [--completions]`.
 - **Stream-aware:** while OBS is streaming, recording, or reconnecting — or when OBS status is unknown (fail-closed)
   — OpenSC3 sends zero control frames to the SC3 (read-only `obs-websocket`).
 

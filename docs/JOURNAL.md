@@ -5,6 +5,23 @@
 
 ---
 
+## 2026-12-26 (s1dPC) — Полный цикл профилей/голосов, D-Bus-управление, completions и упаковка
+
+**Статус:** реализовано и проверено (read-only вживую + полный офлайн-прогон, без `sudo`, `git push`, прошивки и живой записи ACP).
+
+**Сделано.**
+- **Профили и голоса:** в `daemon.py` добавлены `voices` в `profile.list` и RPC `profile.duplicate`; в `backend.py` — `"slug"` в `_profile_rows`, разбор `voices` из IPC, слоты `profileDiff`, `duplicateProfile`, `exportProfileToml`, `importProfileToml`, `saveVoice`, `applyVoice` (через `patchParams`), `deleteVoice`; обновлены `i18n.py` и `DemoState.qml`.
+- **UI:** в `ProfileManagerDialog.qml` убрана строка `undo`, добавлены `rowSlug`, inline-панели Diff и импорта TOML, кнопки Clone/TOML; в `VoiceDrawer.qml` добавлены `autotune.on=off`/`vc.on=off` на плитки, быстрые пресеты `clear`/`hall`/`radio_fx`, сохранение через `saveVoice` и строки Apply/Delete для пользовательских голосов.
+- **D-Bus и трей:** в `opensc3/app/main.py` добавлены слоты `toggle`, `toggleMicMute`, `setMicMute`, `applyProfile`, `abToggle`, `openSection`, расширены `--section`/`--apply`; в `Main.qml` добавлена живая привязка `config.ui.close_to_tray` через `trayAvailable`.
+- **Completions, упаковка, доки и тесты:** созданы `completions/{sc3.fish,sc3.bash,_sc3}` и `docs/INTEGRATIONS.md`; добавлен флаг `sc3 install --completions`; обновлены `packaging/arch/{PKGBUILD,.SRCINFO}` (изолированный `check()`, `sc3d.service` и completions в `package()`), `README.md`, `README.ru.md`, `STATE.md`; дописаны тесты в `test_app_main.py`, `test_app_backend.py`, `test_daemon.py`, `test_app_qml.py`, `test_install.py`.
+
+**Что поправили на проверке.**
+- В первом прогоне упал 1 из 458 тестов (`test_app_backend.py::Shape::test_profile_lifecycle_and_voices_crud`): тест вызывал `saveVoice` без предварительного `requestSectionNodes("voice")`, поэтому голосовые узлы `0x83..0x8B` ещё не были загружены. В тесте добавлено `b.requestSectionNodes("voice")` и ожидание `R.SECTION_NODES["voice"]`; повторный полный прогон зелёный.
+
+**Проверки.** `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — 0 предупреждений; `sc3 doctor` — всё в порядке; `bash -n`, `fish -n`, `zsh -n` для `completions/*` и `packaging/arch/PKGBUILD` — OK; `sc3 install --daemon --completions --dry-run` — код 0; offscreen-рендеры: панель `1200x938` (348 КБ), `mic` `1200x1384` (460 КБ), `voice` `1200x1424` (444 КБ), `routing` `1200x1340` (421 КБ); `sc3d.service` перезапущен (`active`, `connected`, эфир `OFF`, `kernel: clean`); `sc3 overlay --url` → `http://127.0.0.1:4466/`; `sc3 watch --once --format waybar` — валидный JSON; `sc3 profile list` (6 профилей) и `sc3 voice list` (9 пресетов); полный прогон — **458/458 OK за 66,27 с** (0 ошибок, 0 пропусков, 0 предупреждений). Замечание на будущее: на скриншоте `voice` в правой колонке чуть обрезаны длинные заголовки старых карточек `Пластинчатый реверб (0x8…)` и `Подавление завязки (0x84…)`.
+
+---
+
 ## 2026-12-25 (s1dPC, ч. 2) — Продуктовый апгрейд V22: OBS-оверлей, RTA + тест голоса, пресеты и CLI
 
 Реализован пакет улучшений на стоковой прошивке V22 без `sudo`, без `git push`, без прошивки и без живой записи в SC3; полный прогон тестов выполнен один раз в конце серии.

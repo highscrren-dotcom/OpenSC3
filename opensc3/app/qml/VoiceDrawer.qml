@@ -46,17 +46,22 @@ Drawer {
     // Physical chassis silkscreen labels kept English (BRIEF.md #10).
     readonly property var factory: [
         { key: "Male", name: t("voice.preset.male", "Мужской"),
-          patch: [["pitch.on", "on"], ["pitch.semitones", -3.0], ["vcpro.on", "off"], ["echo.on", "off"]] },
+          patch: [["autotune.on", "off"], ["vc.on", "off"], ["vcpro.on", "off"], ["echo.on", "off"], ["pitch.semitones", -3.0], ["pitch.on", "on"]] },
         { key: "Female", name: t("voice.preset.female", "Женский"),
-          patch: [["pitch.on", "on"], ["pitch.semitones", 4.0], ["vcpro.on", "off"], ["echo.on", "off"]] },
+          patch: [["autotune.on", "off"], ["vc.on", "off"], ["vcpro.on", "off"], ["echo.on", "off"], ["pitch.semitones", 4.0], ["pitch.on", "on"]] },
         { key: "Robot", name: t("voice.preset.robot", "Робот"),
-          patch: [["vcpro.on", "on"], ["vcpro.pitch", 100], ["vcpro.formant", 75], ["pitch.on", "off"], ["echo.on", "off"]] },
+          patch: [["autotune.on", "off"], ["pitch.on", "off"], ["vc.on", "off"], ["echo.on", "off"], ["vcpro.pitch", 100], ["vcpro.formant", 75], ["vcpro.on", "on"]] },
         { key: "Monster", name: t("voice.preset.monster", "Монстр"),
-          patch: [["vcpro.on", "on"], ["vcpro.pitch", 70], ["vcpro.formant", 65], ["pitch.on", "off"], ["echo.on", "off"]] },
+          patch: [["autotune.on", "off"], ["pitch.on", "off"], ["vc.on", "off"], ["echo.on", "off"], ["vcpro.pitch", 70], ["vcpro.formant", 65], ["vcpro.on", "on"]] },
         { key: "Baby", name: t("voice.preset.baby", "Ребёнок"),
-          patch: [["vcpro.on", "on"], ["vcpro.pitch", 145], ["vcpro.formant", 145], ["pitch.on", "off"], ["echo.on", "off"]] },
+          patch: [["autotune.on", "off"], ["pitch.on", "off"], ["vc.on", "off"], ["echo.on", "off"], ["vcpro.pitch", 145], ["vcpro.formant", 145], ["vcpro.on", "on"]] },
         { key: "Elder", name: t("voice.preset.elder", "Пожилой"),
-          patch: [["vcpro.on", "on"], ["vcpro.pitch", 88], ["vcpro.formant", 118], ["pitch.on", "off"], ["echo.on", "off"]] }
+          patch: [["autotune.on", "off"], ["pitch.on", "off"], ["vc.on", "off"], ["echo.on", "off"], ["vcpro.pitch", 88], ["vcpro.formant", 118], ["vcpro.on", "on"]] }
+    ]
+    readonly property var quickPresets: [
+        { slug: "clear", label: t("voice.preset.clear", "Обычный") },
+        { slug: "hall", label: t("voice.preset.hall", "Зал") },
+        { slug: "radio_fx", label: t("voice.preset.radio_fx", "Рация") }
     ]
 
     function dataOf(key) {
@@ -321,16 +326,52 @@ Drawer {
                                     onClicked: {
                                         const title = drawer.voiceNameInput.trim();
                                         const slug = "voice_" + drawer.makeSlug(title);
-                                        if (drawer.sc3 && drawer.sc3.saveProfile)
-                                            drawer.sc3.saveProfile(slug, title);
+                                        if (drawer.sc3 && drawer.sc3.saveVoice)
+                                            drawer.sc3.saveVoice(slug, title);
                                         drawer.voiceNameInput = "";
+                                    }
+                                }
+                            }
+                        }
+                        Row {
+                            width: parent.width
+                            spacing: 6
+                            Repeater {
+                                model: drawer.quickPresets
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    objectName: "voiceQuick-" + modelData.slug
+                                    width: (parent.width - 12) / 3
+                                    height: 22
+                                    radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                    opacity: drawer.isFull ? 1 : 0.45
+                                    color: qpArea.containsMouse && drawer.isFull ? drawer.theme.menuHover : drawer.theme.graphBg
+                                    border.width: 1
+                                    border.color: qpArea.containsMouse && drawer.isFull ? drawer.theme.accent : drawer.theme.drawerCardEdge
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: parent.modelData.label
+                                        color: drawer.theme.drawerText
+                                        font.family: drawer.theme.fontUi
+                                        font.pixelSize: drawer.ts - 2
+                                    }
+                                    MouseArea {
+                                        id: qpArea
+                                        anchors.fill: parent
+                                        enabled: drawer.isFull
+                                        hoverEnabled: true
+                                        cursorShape: drawer.isFull ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: {
+                                            if (drawer.sc3 && drawer.sc3.applyVoice)
+                                                drawer.sc3.applyVoice(parent.modelData.slug);
+                                        }
                                     }
                                 }
                             }
                         }
                         Flickable {
                             width: parent.width
-                            height: 44
+                            height: 36
                             contentWidth: width
                             contentHeight: vCol.implicitHeight
                             clip: true
@@ -339,15 +380,70 @@ Drawer {
                                 width: parent.width
                                 spacing: 3
                                 Repeater {
-                                    model: drawer.userVoices
-                                    delegate: Text {
+                                    model: (drawer.userVoices || []).filter(v => v && !v.builtin)
+                                    delegate: Item {
+                                        id: uvRow
                                         required property var modelData
-                                        text: "• " + (modelData.title || modelData.name || modelData.slug || "")
-                                        color: drawer.theme.drawerDim
-                                        font.family: drawer.theme.fontUi
-                                        font.pixelSize: drawer.ts - 1.5
-                                        elide: Text.ElideRight
+                                        readonly property string vSlug: String(modelData.name || modelData.slug || modelData.action || "")
+                                        readonly property string vTitle: String(modelData.title || vSlug)
                                         width: vCol.width
+                                        height: 22
+                                        Rectangle {
+                                            objectName: "userVoiceApply-" + uvRow.vSlug
+                                            width: parent.width - 26
+                                            height: parent.height
+                                            radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                            color: uvArea.containsMouse && drawer.isFull ? drawer.theme.menuHover : "transparent"
+                                            border.width: modelData.active ? 1 : 0
+                                            border.color: drawer.theme.accent
+                                            Text {
+                                                x: 4
+                                                width: parent.width - 8
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "• " + uvRow.vTitle
+                                                color: modelData.active ? drawer.theme.accent : drawer.theme.drawerDim
+                                                font.family: drawer.theme.fontUi
+                                                font.pixelSize: drawer.ts - 1.5
+                                                elide: Text.ElideRight
+                                            }
+                                            MouseArea {
+                                                id: uvArea
+                                                anchors.fill: parent
+                                                enabled: drawer.isFull && uvRow.vSlug !== ""
+                                                hoverEnabled: true
+                                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                onClicked: {
+                                                    if (drawer.sc3 && drawer.sc3.applyVoice)
+                                                        drawer.sc3.applyVoice(uvRow.vSlug);
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            objectName: "userVoiceDelete-" + uvRow.vSlug
+                                            anchors.right: parent.right
+                                            width: 22
+                                            height: 22
+                                            radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                            color: delArea.containsMouse ? Qt.alpha(drawer.theme.warn, 0.2) : "transparent"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "×"
+                                                color: drawer.theme.warn
+                                                font.family: drawer.theme.fontUi
+                                                font.pixelSize: drawer.ts - 1
+                                            }
+                                            MouseArea {
+                                                id: delArea
+                                                anchors.fill: parent
+                                                enabled: uvRow.vSlug !== ""
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: {
+                                                    if (drawer.sc3 && drawer.sc3.deleteVoice)
+                                                        drawer.sc3.deleteVoice(uvRow.vSlug);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

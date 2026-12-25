@@ -30,16 +30,21 @@ SHOT_APPLY_MS = 2000                       # --screenshot --apply: когда н
 log = logging.getLogger("opensc3.app")
 
 
+VALID_SECTIONS = ("", "mic", "voice", "electric", "routing")
+SHOT_PROFILES = ("podcast", "stream", "radio", "studio", "clean")
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="opensc3", description="Окно и трей fifine AmpliGame SC3.")
     ap.add_argument("--fake", nargs="?", const="normal", choices=list(SCENARIOS), metavar="СЦЕНАРИЙ",
                     help="подделка ядра вместо SC3/OBS/PipeWire: " + ", ".join(SCENARIOS) + " (по умолчанию normal)")
     ap.add_argument("--tray", action="store_true", help="запуститься в трей, не показывая окно")
     ap.add_argument("--screenshot", type=Path, metavar="PNG", help="без экрана: отрисовать окно в PNG и выйти")
-    ap.add_argument("--section", choices=["mic", "voice", "electric"], help="с --screenshot: открыть этот ящик")
+    ap.add_argument("--section", choices=list(VALID_SECTIONS[1:]), help="с --screenshot: открыть этот ящик")
     ap.add_argument("--software", action="store_true", help="с --screenshot: без GPU (плоский вид)")
     ap.add_argument("--tip", choices=list(SHOT_TIPS), help="с --screenshot: показать подсказку или меню")
-    ap.add_argument("--apply", dest="shot_profile", choices=["podcast"], help="с --screenshot и --fake: применить профиль (снять прогресс)")
+    ap.add_argument("--apply", dest="shot_profile", choices=list(SHOT_PROFILES),
+                    help="с --screenshot и --fake: применить профиль (снять прогресс)")
     ap.add_argument("--settle", type=int, default=SHOT_SETTLE_MS, metavar="МС",
                     help=f"с --screenshot: сколько ждать до снимка (по умолчанию {SHOT_SETTLE_MS})")
     ap.add_argument("-v", "--verbose", action="store_true", help="подробный журнал")
@@ -68,9 +73,9 @@ def install_sigint_handler(app, QTimer):
     return timer, prev
 
 
-def claim_single_instance(on_activate):
-    """True — мы первые (имя занято, `activate` вызовет on_activate); False — уже запущено, окно там показано;
-    None — сессионной шины нет (или ошибка вызова первого экземпляра), живём без проверки."""
+def claim_single_instance(on_activate, controls: dict | None = None):
+    """True — мы первые (имя занято, объект D-Bus принимает `activate` и команды удалённого управления);
+    False — уже запущено, окно там показано; None — сессионной шины нет (или ошибка вызова первого экземпляра)."""
     from PySide6.QtCore import ClassInfo, QObject, Slot
     from PySide6.QtDBus import QDBusConnection, QDBusConnectionInterface, QDBusInterface, QDBusMessage
 
@@ -78,12 +83,46 @@ def claim_single_instance(on_activate):
     if not bus.isConnected():
         log.warning("нет сессионной шины D-Bus: второй экземпляр не узнает о первом")
         return None
+    ctrl = controls if controls is not None else {}
 
     @ClassInfo({"D-Bus Interface": DBUS_INTERFACE})
     class Activator(QObject):
         @Slot()
         def activate(self) -> None:
             on_activate()
+
+        @Slot()
+        def toggle(self) -> None:
+            fn = ctrl.get("toggle")
+            (fn if fn is not None else on_activate)()
+
+        @Slot()
+        def toggleMicMute(self) -> None:
+            if (fn := ctrl.get("toggle_mic_mute")) is not None:
+                fn()
+
+        @Slot(bool)
+        def setMicMute(self, muted: bool) -> None:
+            if (fn := ctrl.get("set_mic_mute")) is not None:
+                fn(bool(muted))
+
+        @Slot(str)
+        def applyProfile(self, slug: str) -> None:
+            if (fn := ctrl.get("apply_profile")) is not None:
+                fn(str(slug))
+
+        @Slot()
+        def abToggle(self) -> None:
+            if (fn := ctrl.get("ab_toggle")) is not None:
+                fn()
+
+        @Slot(str)
+        def openSection(self, section: str) -> None:
+            sec = str(section)
+            if sec not in VALID_SECTIONS:
+                return
+            if (fn := ctrl.get("open_section")) is not None:
+                fn(sec)
 
     # Регистрируем объект ДО имени службы: иначе второй экземпляр может позвать activate() до появления объекта.
     activator = Activator()
@@ -155,7 +194,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             show_window()
 
-    if not args.screenshot and claim_single_instance(show_window) is False:
+    def open_section(sec: str) -> None:
+        if window is not None and sec in VALID_SECTIONS:
+            window.setProperty("section", sec)
+            if sec:
+                show_window()
+
+    controls: dict = {}
+    if not args.screenshot and claim_single_instance(show_window, controls) is False:
         return 0  # окно показал уже запущенный экземпляр
 
     core = FakeCore(args.fake, demo=True) if args.fake else RealCore()
@@ -168,12 +214,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     window = engine.rootObjects()[0]
     window.visibleChanged.connect(backend.set_window_visible)
+    controls.update({
+        "toggle": toggle_window,
+        "toggle_mic_mute": backend.toggleMicMute,
+        "set_mic_mute": backend.setMicMute,
+        "apply_profile": backend.applyProfile,
+        "ab_toggle": backend.abToggle,
+        "open_section": open_section,
+    })
 
     tray = None
     if not args.screenshot and QSystemTrayIcon.isSystemTrayAvailable():
         from .tray import Tray
         tray = Tray(backend, show_window=show_window, toggle_window=toggle_window, quit_app=app.quit)
-    window.setProperty("closeToTray", tray is not None)
+    window.setProperty("trayAvailable", tray is not None)
+    window.setProperty("closeToTray", False)
     app.aboutToQuit.connect(backend.stop)
     # Окно показывается до старта бэкенда: видимое окно сразу идёт в лёгкий опрос, без лишнего полного набора.
     if args.screenshot:

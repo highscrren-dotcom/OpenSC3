@@ -9,6 +9,7 @@ Window {
     id: win
     required property QtObject sc3
     property bool closeToTray: false
+    property bool trayAvailable: false
     property alias section: content.section
     property alias software: content.software
     property alias animations: content.animations
@@ -39,7 +40,8 @@ Window {
     }
 
     onClosing: close => {
-        if (win.closeToTray) {
+        const cfgClose = !(win.sc3 && win.sc3.config && win.sc3.config.ui && win.sc3.config.ui.close_to_tray === false);
+        if (win.closeToTray || (win.trayAvailable && cfgClose)) {
             close.accepted = false;
             win.hide();
         } else {

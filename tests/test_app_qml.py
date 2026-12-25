@@ -512,6 +512,19 @@ QtObject {
     function applyProfile(s) { _rec({ fn: "applyProfile", slug: s }); }
     function saveProfile(s, t) { _rec({ fn: "saveProfile", slug: s, title: t }); }
     function deleteProfile(s) { _rec({ fn: "deleteProfile", slug: s }); }
+    function profileDiff(s) {
+        _rec({ fn: "profileDiff", slug: s });
+        return [{ key: "mic.trim", now: "0,0 дБ", target: "+6,0 дБ", same: false }];
+    }
+    function duplicateProfile(src, sl, t) { _rec({ fn: "duplicateProfile", src: src, slug: sl, title: t }); }
+    function exportProfileToml(s) { _rec({ fn: "exportProfileToml", slug: s }); return 'name = "' + s + '"\n'; }
+    function importProfileToml(txt, hint) {
+        _rec({ fn: "importProfileToml", text: txt, hint: hint });
+        return txt.indexOf("bad") >= 0 ? "invalid" : "";
+    }
+    function saveVoice(sl, t) { _rec({ fn: "saveVoice", slug: sl, title: t }); }
+    function applyVoice(sl) { _rec({ fn: "applyVoice", slug: sl }); }
+    function deleteVoice(sl) { _rec({ fn: "deleteVoice", slug: sl }); }
     function abToggle() { abActive = !abActive; _rec({ fn: "abToggle" }); }
     function captureFactory() { _rec({ fn: "captureFactory" }); }
     function requestSectionNodes(s) { _rec({ fn: "requestSectionNodes", section: s }); }
@@ -813,6 +826,66 @@ class Track2DInteractive(unittest.TestCase):
                 self.assertIsNotNone(copy_btn)
                 self.assertEqual(url_box.property("text"), "http://127.0.0.1:4466/")
                 self._click_item(win, copy_btn)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+    def test_profile_manager_diff_clone_toml_and_voice_drawer_crud(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window("profileManagerOpen: true")
+            try:
+                spin(0.03)
+                diff_btn = self._find_item(root, "profileDiffBtn-podcast")
+                clone_btn = self._find_item(root, "profileCloneBtn-podcast")
+                exp_btn = self._find_item(root, "profileExportBtn-podcast")
+                del_btn = self._find_item(root, "profileDeleteBtn-stream")
+                imp_open_btn = self._find_item(root, "openImportTomlBtn")
+                self.assertIsNotNone(diff_btn)
+                self.assertIsNotNone(clone_btn)
+                self.assertIsNotNone(exp_btn)
+                self.assertIsNotNone(del_btn)
+                self.assertTrue(del_btn.isVisible())
+                self._click_item(win, diff_btn)
+                diff_panel = self._find_item(root, "profileDiffPanel")
+                self.assertTrue(diff_panel.isVisible())
+                self._click_item(win, clone_btn)
+                self._click_item(win, exp_btn)
+                self._click_item(win, imp_open_btn)
+                imp_panel = self._find_item(root, "profileImportPanel")
+                self.assertTrue(imp_panel.isVisible())
+                dlg = self._find_item(root, "profileManagerDialog")
+                dlg.setProperty("importText", 'name = "ok_imp"\ntitle = "OK"\n[items]\n"mic.trim" = 0\n')
+                spin(0.02)
+                self._click_item(win, self._find_item(root, "confirmImportTomlBtn"))
+                events = sc3.property("log").toVariant()
+                fns = {e.get("fn") for e in events}
+                self.assertTrue({"profileDiff", "duplicateProfile", "exportProfileToml",
+                                 "copyText", "importProfileToml"}.issubset(fns))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "voice"')
+            try:
+                sc3.setProperty("writeTier", "dsp_full")
+                spin(0.03)
+                q_clear = self._find_item(root, "voiceQuick-clear")
+                q_hall = self._find_item(root, "voiceQuick-hall")
+                uv_apply = self._find_item(root, "userVoiceApply-voice_radio")
+                uv_del = self._find_item(root, "userVoiceDelete-voice_radio")
+                self.assertIsNotNone(q_clear)
+                self.assertIsNotNone(q_hall)
+                self.assertIsNotNone(uv_apply)
+                self.assertIsNotNone(uv_del)
+                self._click_item(win, q_clear)
+                self._click_item(win, q_hall)
+                self._click_item(win, uv_apply)
+                self._click_item(win, uv_del)
+                events = sc3.property("log").toVariant()
+                self.assertTrue(any(e.get("fn") == "applyVoice" and e.get("slug") == "clear" for e in events))
+                self.assertTrue(any(e.get("fn") == "applyVoice" and e.get("slug") == "voice_radio" for e in events))
+                self.assertTrue(any(e.get("fn") == "deleteVoice" and e.get("slug") == "voice_radio" for e in events))
             finally:
                 close()
             self.assertEqual(qml.problems, [])

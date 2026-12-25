@@ -14,7 +14,7 @@ makedepends=(python-build python-installer python-setuptools python-wheel git)
 checkdepends=(python-websockets python-pyudev)
 optdepends=('python-evdev: SC3 buttons (sc3 listen)'
             'python-pyudev: SC3 hotplug events'
-            'python-websockets: OBS on-air status (required when OBS runs)')
+            'python-websockets: OBS on-air status and local Browser Source overlay (required when OBS runs)')
 provides=(opensc3)
 conflicts=(opensc3)
 source=("git+https://github.com/highscrren-dotcom/OpenSC3.git")
@@ -37,8 +37,12 @@ build() {
 
 check() {
   cd "$_repo"
-  # Без железа, OBS и PipeWire; окно — на офскрине (тесты пропускают Qt, если его нет)
-  python -B -m unittest discover -s tests -t .
+  # Без железа, OBS и PipeWire; изолированный XDG_RUNTIME_DIR не задевает живой sc3d.sock
+  local _rt
+  _rt="$(mktemp -d)"
+  trap 'rm -rf "$_rt"' RETURN
+  XDG_RUNTIME_DIR="$_rt" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+    python -B -m unittest discover -s tests -t .
 }
 
 package() {
@@ -49,6 +53,12 @@ package() {
   install -Dm644 udev/70-fifine-sc3.rules "$pkgdir/usr/lib/udev/rules.d/70-fifine-sc3.rules"
   install -Dm644 data/opensc3.desktop "$pkgdir/usr/share/applications/opensc3.desktop"
   install -Dm644 data/opensc3.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/opensc3.svg"
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/sc3d.service" < <(
+    sed 's|^ExecStart=.*|ExecStart=/usr/bin/sc3d|' packaging/systemd/sc3d.service
+  )
+  install -Dm644 completions/sc3.fish "$pkgdir/usr/share/fish/vendor_completions.d/sc3.fish"
+  install -Dm644 completions/sc3.bash "$pkgdir/usr/share/bash-completion/completions/sc3"
+  install -Dm644 completions/_sc3 "$pkgdir/usr/share/zsh/site-functions/_sc3"
 
   # Значки трея: sc3-<состояние>-<px>.svg → hicolor/<px>x<px>/status/opensc3-<состояние>.svg (как sc3 install)
   local icon px state

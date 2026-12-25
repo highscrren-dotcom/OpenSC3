@@ -1640,13 +1640,28 @@ class Daemon:
         if method == "profile.list":
             factory = self._load_factory()
             profs = PR.list_profiles(factory_profile=factory)
+            voices = PR.list_profiles(kind="voice")
             return {
                 "profiles": [_profile_summary(p) for p in profs],
+                "voices": [_profile_summary(v) for v in voices],
                 "errors": PR.list_profile_errors(),
                 "active": self.config.profiles.active,
                 "ab_slot_b": self.config.profiles.ab_slot_b,
                 "has_factory": factory is not None,
             }
+
+        if method == "profile.duplicate":
+            src = params.get("src")
+            name = params.get("name")
+            title = params.get("title")
+            if not isinstance(src, str) or not src or not isinstance(name, str) or not name:
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "требуются строковые поля src и name")
+            clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+            try:
+                prof = PR.duplicate_profile(src, name, clean_title, factory_profile=self._load_factory())
+            except (FileNotFoundError, OSError, ValueError, TypeError, W.WriteError) as exc:
+                raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
+            return _profile_summary(prof)
 
         if method == "profile.apply":
             idem_key, cached = self._check_idempotency(params)

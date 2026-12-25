@@ -594,8 +594,50 @@ class Shape(BackendCase):
             "playVoiceCheck()",
             "stopVoiceCheck()",
             "copyText(QString)",
+            "profileDiff(QString)",
+            "duplicateProfile(QString,QString,QString)",
+            "exportProfileToml(QString)",
+            "importProfileToml(QString,QString)",
+            "saveVoice(QString,QString)",
+            "applyVoice(QString)",
+            "deleteVoice(QString)",
         ):
             self.assertGreaterEqual(meta.indexOfMethod(slot), 0, slot)
+
+    def test_profile_lifecycle_and_voices_crud(self):
+        from opensc3 import write as W
+        core, b = self.visible("write")
+        self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.DSP_NODES), timeout=4))
+        rows = b.property("profiles")
+        podcast_row = next(r for r in rows if r["action"] == "podcast")
+        undo_row = next(r for r in rows if r["action"] == "undo")
+        self.assertEqual(podcast_row["slug"], "podcast")
+        self.assertEqual(undo_row["slug"], "")
+
+        diff_rows = b.profileDiff("podcast")
+        self.assertTrue(diff_rows)
+        self.assertEqual(set(diff_rows[0]), {"key", "now", "target", "same"})
+
+        b.duplicateProfile("podcast", "pod_copy", "Подкаст копия")
+        self.assertTrue(wait_until(lambda: any(r["slug"] == "pod_copy" for r in b.property("profiles")), timeout=2))
+        toml_text = b.exportProfileToml("pod_copy")
+        self.assertIn('name = "pod_copy"', toml_text)
+
+        err_reserved = b.importProfileToml(toml_text.replace("pod_copy", "podcast"), "")
+        self.assertTrue(err_reserved)
+        imp_err = b.importProfileToml(toml_text.replace("pod_copy", "pod_imp"), "")
+        self.assertEqual(imp_err, "")
+        self.assertTrue(wait_until(lambda: any(r["slug"] == "pod_imp" for r in b.property("profiles")), timeout=2))
+
+        b.requestSectionNodes("voice")
+        self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.SECTION_NODES["voice"]), timeout=4))
+        b.saveVoice("my_voice", "Мой голос")
+        self.assertTrue(wait_until(lambda: any(v["name"] == "my_voice" for v in b.property("voices")), timeout=2))
+        b.setWriteTier("dsp_full")
+        b.applyVoice("robot")
+        self.assertTrue(wait_until(lambda: core.sc3_nodes[W.VC_PRO][0] == 1, timeout=4))
+        b.deleteVoice("my_voice")
+        self.assertTrue(wait_until(lambda: all(v["name"] != "my_voice" for v in b.property("voices")), timeout=2))
 
     def test_rta_voice_check_and_overlay_url(self):
         from opensc3.model import Live

@@ -1732,20 +1732,20 @@ class Backend(QObject):
     def _apply_ipc_profiles(self, resp: object) -> None:
         if not isinstance(resp, Mapping):
             return
-        profs: list[PR.Profile] = []
-        for entry in resp.get("profiles") or []:
+
+        def _parse_prof(entry: object) -> PR.Profile | None:
             if not isinstance(entry, Mapping):
-                continue
+                return None
             name = str(entry.get("name", ""))
             if not name:
-                continue
+                return None
             raw_items = entry.get("items") or []
             parsed_items = tuple(
                 (str(pair[0]), pair[1])
                 for pair in raw_items
                 if isinstance(pair, (list, tuple)) and len(pair) == 2
             )
-            profs.append(PR.Profile(
+            return PR.Profile(
                 name=name,
                 title=str(entry.get("title", name)),
                 items=parsed_items,
@@ -1754,7 +1754,12 @@ class Backend(QObject):
                 description=str(entry.get("description", "")),
                 tier=str(entry.get("tier", "dsp_safe")),
                 builtin=bool(entry.get("builtin", False)),
-            ))
+            )
+
+        profs = [p for entry in (resp.get("profiles") or []) if (p := _parse_prof(entry)) is not None]
+        if "voices" in resp and isinstance(resp.get("voices"), list):
+            voices = [v for entry in resp["voices"] if (v := _parse_prof(entry)) is not None]
+            self._user_voices = {v.name: v for v in voices if not v.builtin and v.name not in PR.VOICE_PRESETS}
         self._daemon_profiles = profs
         self._profile_errors = dict(resp.get("errors") or {})
         self._factory_available = bool(resp.get("has_factory", False))
@@ -2240,6 +2245,202 @@ class Backend(QObject):
         self._reload_profiles()
         self._set_note(f"Профиль «{clean_slug}» удалён", live=False)
 
+    @Slot(str, result="QVariantList")
+    def profileDiff(self, slug: str) -> list[dict]:
+        """Сравнение параметров профиля с текущими прочитанными узлами SC3."""
+        prof = self._lookup_profile(str(slug or ""))
+        if prof is None:
+            return []
+        state = {a: list(v) for a, v in self._state.sc3.nodes.items()} if self._state.sc3.nodes else None
+        return [{"key": r.key, "now": r.now, "target": r.target, "same": r.same} for r in PR.diff(prof, state)]
+
+    @Slot(str, str, str)
+    def duplicateProfile(self, src: str, new_slug: str, new_title: str) -> None:
+        """Дублировать встроенный или пользовательский профиль под новым именем."""
+        src_slug = str(src or "").strip()
+        try:
+            clean_slug = PR.validate_slug(new_slug, allow_reserved=False)
+            raw_title = str(new_title or "").strip()
+            clean_title = (
+                PR._check_clean_text(raw_title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+                if raw_title else None
+            )
+        except (ValueError, TypeError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._use_daemon:
+            def _after_dup(_res) -> None:
+                self._ipcNote.emit(i18n.tr("profile.cloned", self._lang))
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.duplicate",
+                {"src": src_slug, "name": clean_slug, "title": clean_title},
+                on_ok=_after_dup,
+                error_prefix="Дублирование профиля",
+            )
+            return
+        base = self._lookup_profile(src_slug)
+        if base is None:
+            self._set_note(f"Профиль не найден: {src_slug}", live=False)
+            return
+        dup = PR.Profile(
+            name=clean_slug,
+            title=clean_title or f"{base.title} (копия)",
+            items=base.items,
+            notes=base.notes,
+            draft=base.draft,
+            description=base.description,
+            tier=base.tier,
+            builtin=False,
+        )
+        try:
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.save_profile(dup, kind="profile", validate=True)
+            else:
+                self._profile_store("profile")[clean_slug] = dup
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        self._reload_profiles()
+        self._set_note(i18n.tr("profile.cloned", self._lang), live=False)
+
+    @Slot(str, result=str)
+    def exportProfileToml(self, slug: str) -> str:
+        """Экспорт профиля в TOML-строку."""
+        prof = self._lookup_profile(str(slug or ""))
+        if prof is None:
+            return ""
+        return PR.export_toml(prof)
+
+    @Slot(str, str, result=str)
+    def importProfileToml(self, toml_text: str, slug_hint: str = "") -> str:
+        """Импорт пользовательского профиля из TOML-текста. Возвращает '' при успехе или текст ошибки."""
+        hint = str(slug_hint or "").strip() or None
+        try:
+            prof = PR.import_toml(str(toml_text or ""), slug_hint=hint)
+            clean_slug = PR.validate_slug(prof.name, allow_reserved=False)
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            return str(exc)
+        if self._use_daemon:
+            def _after_imp(_res) -> None:
+                self._ipcNote.emit(i18n.tr("profile.import_ok", self._lang))
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.save",
+                {
+                    "name": clean_slug,
+                    "title": prof.title,
+                    "items": [[k, v] for k, v in prof.items],
+                    "notes": list(prof.notes),
+                    "draft": prof.draft,
+                    "description": prof.description,
+                    "tier": prof.tier,
+                },
+                on_ok=_after_imp,
+                error_prefix="Импорт профиля",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.save_profile(prof, kind="profile", validate=True)
+            else:
+                self._profile_store("profile")[clean_slug] = prof
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            return str(exc)
+        self._reload_profiles()
+        self._set_note(i18n.tr("profile.import_ok", self._lang), live=False)
+        return ""
+
+    @Slot(str, str)
+    def saveVoice(self, slug: str, title: str) -> None:
+        """Сохранить текущие голосовые узлы DSP (0x83..0x8B) как пользовательский голос."""
+        try:
+            clean_slug = PR.validate_slug(slug, allow_reserved=False)
+            if clean_slug in PR.VOICE_PRESETS:
+                raise ValueError(f"имя голоса {clean_slug!r} зарезервировано")
+            clean_title = PR._check_clean_text(title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+            if not clean_title:
+                raise ValueError("поле 'title' не должно быть пустым")
+        except (ValueError, TypeError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._use_daemon:
+            def _after_save(_res) -> None:
+                self._ipcNote.emit(f"Голос «{clean_title}» сохранён")
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.save",
+                {"name": clean_slug, "title": clean_title, "kind": "voice", "tier": "dsp_full"},
+                on_ok=_after_save,
+                error_prefix="Сохранение голоса",
+            )
+            return
+        if not self._state.sc3.nodes:
+            self._set_note("Нет прочитанных узлов SC3 для сохранения голоса", live=False)
+            return
+        try:
+            nodes = {a: list(v) for a, v in self._state.sc3.nodes.items()}
+            prof = PR.snapshot_to_profile(clean_slug, clean_title, nodes, kind="voice", tier="dsp_full")
+            if not prof.items:
+                raise ValueError("нет голосовых параметров для сохранения")
+            if self._is_real and not hasattr(self._core, "voice_store"):
+                PR.save_profile(prof, kind="voice", validate=True)
+            else:
+                self._profile_store("voice")[clean_slug] = prof
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        self._reload_profiles()
+        self._set_note(f"Голос «{clean_title}» сохранён", live=False)
+
+    @Slot(str)
+    def applyVoice(self, slug: str) -> None:
+        """Применить встроенный пресет голоса (`VOICE_PRESETS`) или пользовательский голос через `patchParams`."""
+        name = str(slug or "").strip()
+        prof = PR.VOICE_PRESETS.get(name) or self._user_voices.get(name)
+        if prof is None:
+            self._set_note(f"Голос не найден: {name}", live=False)
+            return
+        self._active_voice_slug = prof.name
+        self.patchParams([[k, v] for k, v in prof.items])
+
+    @Slot(str)
+    def deleteVoice(self, slug: str) -> None:
+        """Удалить пользовательский голос (встроенные защищены)."""
+        try:
+            clean_slug = PR.validate_slug(slug, allow_reserved=False)
+            if clean_slug in PR.VOICE_PRESETS:
+                raise ValueError(f"нельзя удалить встроенный голос {clean_slug!r}")
+        except ValueError as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._use_daemon:
+            def _after_del(_res) -> None:
+                self._ipcNote.emit(f"Голос «{clean_slug}» удалён")
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+            self._ipc_enqueue(
+                "profile.delete",
+                {"name": clean_slug, "kind": "voice"},
+                on_ok=_after_del,
+                error_prefix="Удаление голоса",
+            )
+            return
+        try:
+            if self._is_real and not hasattr(self._core, "voice_store"):
+                PR.delete_profile(clean_slug, kind="voice")
+            else:
+                store = self._profile_store("voice")
+                if clean_slug not in store:
+                    raise FileNotFoundError(f"голос не найден: {clean_slug!r}")
+                del store[clean_slug]
+        except (OSError, ValueError) as exc:
+            self._set_note(str(exc), live=False)
+            return
+        if self._active_voice_slug == clean_slug:
+            self._active_voice_slug = ""
+        self._reload_profiles()
+        self._set_note(f"Голос «{clean_slug}» удалён", live=False)
+
     @Slot()
     def abToggle(self) -> None:
         """Переключить A/B между config.profiles.active (или podcast) и config.profiles.ab_slot_b (fallback clean)."""
@@ -2358,6 +2559,7 @@ class Backend(QObject):
             return {
                 "name": name,
                 "note": note,
+                "slug": prof.name,
                 "action": prof.name,
                 "enabled": bool(can_base and tier_ok),
                 "active": bool(active),
@@ -2382,6 +2584,7 @@ class Backend(QObject):
         rows.append({
             "name": i18n.tr("profile.undo", lang),
             "note": i18n.tr("profile.undo.note", lang),
+            "slug": "",
             "action": UNDO,
             "enabled": bool(can_base),
             "active": False,
