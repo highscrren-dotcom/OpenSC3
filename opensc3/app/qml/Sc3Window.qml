@@ -149,27 +149,29 @@ Rectangle {
         onMicMuteClicked: win.sc3.toggleMicMute()
     }
 
+    function t(k, fb) {
+        void(win.sc3.lang);
+        const s = win.sc3 && win.sc3.tr ? win.sc3.tr(k) : k;
+        return (!s || s === k) && fb !== undefined ? fb : s;
+    }
+
     // Why the panel cannot show live SC3 state (the panel is dimmed under it).
     readonly property var notices: ({
         "disconnected": {
-            title: "SC3 отключён — голоса в эфире нет",
-            text: "Микрофон подключён к SC3, поэтому без микшера звук голоса в ПК не идёт. "
-                  + "Проверьте кабель USB-C — окно оживёт само, как только SC3 появится."
+            title: t("notice.disconnected.title", "SC3 отключён — голоса в эфире нет"),
+            text: t("notice.disconnected.text", "Проверьте кабель USB-C.")
         },
         "no_access": {
-            title: "Нет прав на USB-узел SC3",
-            text: "SC3 на месте и звук идёт, но читать его состояние нельзя. Поставьте правило udev "
-                  + "из папки udev/ (команда — в README), переподключите SC3 и проверьте: sc3 doctor."
+            title: t("notice.no_access.title", "Нет прав на USB-узел SC3"),
+            text: t("notice.no_access.text", "Поставьте правило udev и проверьте: sc3 doctor.")
         },
         "foreign": {
-            title: "Чужая сборка прошивки SC3",
-            text: "SC3 ответил сборкой не V22. Чтобы ничего не испортить, приложение его не читает: "
-                  + "звук и уровни работают, панель — нет. Подробности: sc3 doctor."
+            title: t("notice.foreign.title", "Чужая сборка прошивки SC3"),
+            text: t("notice.foreign.text", "Подробности: sc3 doctor.")
         },
         "error": {
-            title: "SC3 не отвечает на чтения",
-            text: "Устройство на месте, но чтения ACP не проходят. Нажмите «Обновить» чуть позже "
-                  + "или переподключите кабель."
+            title: t("notice.error.title", "SC3 не отвечает на чтения"),
+            text: t("notice.error.text", "Нажмите «Обновить» чуть позже или переподключите кабель.")
         }
     })
     Notice {
@@ -181,7 +183,8 @@ Rectangle {
         y: panel.y + panel.height * 0.42 - height / 2
         title: info ? info.title : ""
         text: !info ? "" : win.sc3.link === "error" && win.sc3.acpNote !== ""
-              ? info.text + "\nПричина: " + win.sc3.acpNote : info.text
+              ? info.text + win.t("notice.reason", "\nПричина: {reason}").replace("{reason}", win.sc3.acpNote)
+              : info.text
     }
 
     Loader {

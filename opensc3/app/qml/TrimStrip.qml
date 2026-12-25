@@ -75,6 +75,8 @@ Rectangle {
             textSize: 13
             db: strip.sc3.trimMic
             known: strip.known("trimMic")
+            unitText: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("unit.db") : "dB"
+            accessibleTitle: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("trim.accessible_mic") : "MIC trim"
             interactive: known && !strip.frozen && !strip.offline
             writable: strip.writable
             pending: strip.sc3.trimMicPending
@@ -108,6 +110,8 @@ Rectangle {
             textSize: 13
             db: strip.sc3.trimLineIn
             known: strip.known("trimLineIn")
+            unitText: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("unit.db") : "dB"
+            accessibleTitle: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("trim.accessible_linein") : "LINE IN trim"
             interactive: known && !strip.frozen && !strip.offline
             writable: strip.writable
             onChangeRequested: v => {

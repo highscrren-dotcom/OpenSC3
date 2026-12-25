@@ -24,6 +24,8 @@ Item {
     property real knobSize: 22
     property real textSize: 12.5
     property real dragPx: 8           // drag distance per step
+    property string unitText: "дБ"
+    property string accessibleTitle: "MIC trim"
     readonly property bool dragging: area.pressed && area.moved
     readonly property bool hovered: area.containsMouse
     signal changeRequested(real db)
@@ -42,7 +44,7 @@ Item {
 
     function format(v) {
         const s = Math.abs(v).toFixed(1).replace(".", ",");
-        return (v > 0.05 ? "+" : v < -0.05 ? "−" : "±") + s + " дБ";
+        return (v > 0.05 ? "+" : v < -0.05 ? "−" : "±") + s + " " + trim.unitText;
     }
     // Ask for `v` (snapped to the step, kept in range); the same value again is not asked.
     function ask(v) {
@@ -59,7 +61,7 @@ Item {
     implicitHeight: knobSize
     activeFocusOnTab: interactive
     Accessible.role: Accessible.Slider
-    Accessible.name: "Поправка MIC"
+    Accessible.name: trim.accessibleTitle
 
     Keys.onPressed: event => {
         if (!trim.interactive)

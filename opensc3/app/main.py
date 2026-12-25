@@ -223,10 +223,23 @@ def main(argv: list[str] | None = None) -> int:
         "open_section": open_section,
     })
 
+    def open_settings() -> None:
+        if window is not None:
+            window.setProperty("profileManagerOpen", False)
+            window.setProperty("settingsDialogOpen", True)
+            show_window()
+
     tray = None
     if not args.screenshot and QSystemTrayIcon.isSystemTrayAvailable():
         from .tray import Tray
-        tray = Tray(backend, show_window=show_window, toggle_window=toggle_window, quit_app=app.quit)
+        tray = Tray(
+            backend,
+            show_window=show_window,
+            toggle_window=toggle_window,
+            quit_app=app.quit,
+            open_settings=open_settings,
+            is_window_visible=lambda: bool(window is not None and window.isVisible()),
+        )
     window.setProperty("trayAvailable", tray is not None)
     window.setProperty("closeToTray", False)
     app.aboutToQuit.connect(backend.stop)

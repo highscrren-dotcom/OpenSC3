@@ -396,24 +396,35 @@ class TrayMenu(BackendCase):
         self.assertTrue(wait_until(lambda: tray.mute.isChecked() and b.property("pipewireMute")))
         self.assertEqual([(c[0], c[1]) for c in core.mute_calls], [(41, True)])
         self.assertIn("PipeWire", tray.icon.toolTip())
-        texts = [a.text() for a in tray.menu.actions() if not a.isSeparator()]
-        self.assertEqual(texts, ["Подкаст", "Стрим", "Радио", "Студия", "Без обработки", "Вернуть как было",
-                                 "Заглушить микрофон", "Показать окно", "Выход"])
-        self.assertFalse(tray.menu.actions()[0].isEnabled())   # предохранитель выключен
+        prof_texts = [a.text() for a in tray.profiles_menu.actions() if not a.isSeparator()]
+        self.assertEqual(prof_texts, ["Подкаст", "Стрим", "Радио", "Студия", "Без обработки"])
+        self.assertFalse(tray.profiles_menu.actions()[0].isEnabled())   # предохранитель выключен
+        top_texts = [a.text() for a in tray.menu.actions() if not a.isSeparator() and a.isVisible()]
+        self.assertIn("Профили", top_texts)
+        self.assertIn("A/B переключение", top_texts)
+        self.assertIn("Вернуть как было", top_texts)
+        self.assertIn("Заглушить микрофон", top_texts)
+        self.assertIn("Обновить", top_texts)
+        self.assertIn("Показать окно", top_texts)
+        self.assertIn("Выход", top_texts)
         b.setWriteEnabled(True)
         b.set_window_visible(True)
-        self.assertTrue(wait_until(lambda: tray.menu.actions()[0].isEnabled(), timeout=3))
-        self.assertTrue(tray.menu.actions()[1].isEnabled())
-        self.assertTrue(tray.menu.actions()[2].isEnabled())
+        self.assertTrue(wait_until(lambda: tray.profiles_menu.actions()[0].isEnabled(), timeout=3))
+        self.assertTrue(tray.profiles_menu.actions()[1].isEnabled())
+        self.assertTrue(tray.profiles_menu.actions()[2].isEnabled())
         # Переключение языка и динамический пользовательский профиль в трее.
         b.setLanguage("en")
         self.assertTrue(wait_until(lambda: b.property("lang") == "en"))
-        en_texts = [a.text() for a in tray.menu.actions() if not a.isSeparator()]
-        self.assertEqual(en_texts, ["Podcast", "Stream", "Radio", "Studio", "Clean", "Undo last session",
-                                    "Mute microphone", "Show window", "Quit"])
+        en_prof_texts = [a.text() for a in tray.profiles_menu.actions() if not a.isSeparator()]
+        self.assertEqual(en_prof_texts, ["Podcast", "Stream", "Radio", "Studio", "Clean"])
+        en_top_texts = [a.text() for a in tray.menu.actions() if not a.isSeparator() and a.isVisible()]
+        self.assertIn("Profiles", en_top_texts)
+        self.assertIn("Mute microphone", en_top_texts)
+        self.assertIn("Quit", en_top_texts)
+        self.assertIn("microphone muted (PipeWire)", tray.icon.toolTip())
         self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.DSP_NODES), timeout=3))
         b.saveProfile("custom_stream", "Stream Voice")
-        self.assertTrue(wait_until(lambda: any("Stream Voice" == a.text() for a in tray.menu.actions())))
+        self.assertTrue(wait_until(lambda: any("Stream Voice" == a.text() for a in tray.profiles_menu.actions())))
 
 
 class Track2DConfigAndI18n(BackendCase):

@@ -58,6 +58,7 @@ Drawer {
 
     title: t("mic.title", "MIC")
     subtitle: t("mic.subtitle", "Обработка голоса")
+    collapseText: t("common.collapse", "Свернуть")
     note: !sc3.connected ? t("link.disconnected", "отключён")
         : sc3.frozen ? t("header.frozen", "Запись в SC3 заблокирована")
         : sc3.writeTier === "off" ? t("profile.write_off_hint", "Запись в SC3 выключена — включите в настройках")
@@ -380,7 +381,7 @@ Drawer {
                     editable: drawer.canWriteSafe
                     spectrum: drawer.sc3.rtaEnabled ? (drawer.sc3.rtaBins || []) : []
                     width: parent.width
-                    height: 112
+                    height: 108
                     onBandSelected: slotN => drawer.selectedSlot = slotN
                     onBandEdited: (slotN, freq, gain, q) => {
                         const base = drawer.eqDraftBands !== null ? drawer.eqDraftBands : drawer.eqData.bands;
@@ -408,11 +409,11 @@ Drawer {
                 // 10-slot chip grid
                 Grid {
                     id: slotGrid
-                    y: 118
+                    y: 114
                     width: parent.width
                     columns: 5
                     columnSpacing: 6
-                    rowSpacing: 5
+                    rowSpacing: 4
                     readonly property real cw: (width - 4 * columnSpacing) / 5
                     Repeater {
                         model: drawer.eqData.slots
@@ -422,7 +423,7 @@ Drawer {
                             readonly property var slot: modelData
                             readonly property bool sel: drawer.selectedSlot === slot.n
                             width: slotGrid.cw
-                            height: 40
+                            height: 42
                             radius: drawer.theme.uiRadius === 0 ? 0 : 5
                             color: sel ? Qt.alpha(drawer.theme.accent, 0.16)
                                  : slot.on ? Qt.alpha(drawer.theme.accent, 0.08) : "transparent"
@@ -467,7 +468,7 @@ Drawer {
 
                 // Inline band editor bar
                 Rectangle {
-                    y: 209
+                    y: 204
                     width: parent.width
                     height: 40
                     radius: drawer.theme.uiRadius === 0 ? 0 : 5
@@ -641,7 +642,7 @@ Drawer {
                 // Voice EQ pregain (0xA2[1], -12..+6 dB) — completes 100% Tier 1 (dsp_safe) coverage
                 ParamRow {
                     objectName: "eqPregainRow"
-                    y: 254
+                    y: 250
                     theme: drawer.theme
                     width: parent.width
                     label: drawer.t("eq.pregain", "Предусиление")
@@ -813,7 +814,7 @@ Drawer {
             title: drawer.t("drc.title", "Компрессор")
             ready: drawer.compData !== null
             pendingText: drawer.sc3.connected ? (drawer.sc3.lang === "en" ? "monitor only" : "нет на пути в ПК")
-                                              : drawer.t("common.later", "появится позже")
+                                              : drawer.t("common.later", "Загрузка…")
             pendingNote: drawer.sc3.connected
                          ? (drawer.sc3.lang === "en"
                             ? "V22: DRC 0x9F is DAC-only (not USB); 0x9E affects headphones only."
@@ -1050,7 +1051,7 @@ Drawer {
             badge: ready && drawer.monEqData.on === false ? drawer.t("eq.off", "выкл") : drawer.t("eq.on", "вкл")
             badgeOn: drawer.monEqData ? drawer.monEqData.on !== false : false
             badgeInteractive: drawer.canWriteFull && ready
-            pendingText: drawer.t("common.later", "появится позже")
+            pendingText: drawer.t("common.later", "Загрузка…")
             pendingNote: drawer.sc3.lang === "en" ? "Reading node 0xA5…" : "Чтение узла 0xA5…"
             onBadgeClicked: drawer.commitParams([["mon_eq.on", drawer.monEqData.on === false ? "on" : "off"]])
 
@@ -1416,9 +1417,9 @@ Drawer {
                     width: parent.width
                     spacing: 4
                     readonly property var p: drawer.hwData.pga1
-                    KvRow { k: drawer.t("mic.hw.mic1_gain", "Усиление MIC1"); v: (parent.p.mic1GainDb !== null && parent.p.mic1GainDb !== undefined ? drawer.dB(parent.p.mic1GainDb) : "?") + (parent.p.mic1En ? "" : " (выкл)") }
+                    KvRow { k: drawer.t("mic.hw.mic1_gain", "Усиление MIC1"); v: (parent.p.mic1GainDb !== null && parent.p.mic1GainDb !== undefined ? drawer.dB(parent.p.mic1GainDb) : "?") + (parent.p.mic1En ? "" : drawer.t("unit.off_paren", " (выкл)")) }
                     KvRow { k: drawer.t("mic.hw.mic1_boost", "Буст MIC1"); v: String(parent.p.mic1Boost || "—") }
-                    KvRow { k: drawer.t("mic.hw.mic2_gain", "Усиление MIC2"); v: (parent.p.mic2GainDb !== null && parent.p.mic2GainDb !== undefined ? drawer.dB(parent.p.mic2GainDb) : "?") + (parent.p.mic2En ? "" : " (выкл)") }
+                    KvRow { k: drawer.t("mic.hw.mic2_gain", "Усиление MIC2"); v: (parent.p.mic2GainDb !== null && parent.p.mic2GainDb !== undefined ? drawer.dB(parent.p.mic2GainDb) : "?") + (parent.p.mic2En ? "" : drawer.t("unit.off_paren", " (выкл)")) }
                     KvRow { k: drawer.t("mic.hw.mic2_boost", "Буст MIC2"); v: String(parent.p.mic2Boost || "—") }
                     KvRow { k: "Line select"; v: String(parent.p.micLineSel) }
                     KvRow { k: "Pins (MIC1 / MIC2)"; v: String(parent.p.mic1Pin) + " / " + String(parent.p.mic2Pin) }

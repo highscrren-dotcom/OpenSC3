@@ -64,8 +64,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "profile.menu_title": {"ru": "Профили звука", "en": "Sound profiles"},
     "profile.empty": {"ru": "Профилей пока нет", "en": "No profiles yet"},
     "profile.empty_hint": {
-        "ru": "появятся вместе с записью в SC3",
-        "en": "available once SC3 writing is enabled",
+        "ru": "включите уровень записи в настройках",
+        "en": "enable write tier in Settings",
     },
     "profile.new": {"ru": "Новый профиль…", "en": "New profile…"},
     "profile.manage": {"ru": "Управление профилями…", "en": "Manage profiles…"},
@@ -508,7 +508,10 @@ STRINGS: dict[str, dict[str, str]] = {
     "tray.unmute_mic": {"ru": "Включить микрофон", "en": "Unmute microphone"},
     "tray.refresh": {"ru": "Обновить", "en": "Refresh"},
     "tray.profiles": {"ru": "Профили", "en": "Profiles"},
-    "tray.settings": {"ru": "Настройки", "en": "Settings"},
+    "tray.ab": {"ru": "A/B переключение", "en": "Toggle A/B"},
+    "tray.undo": {"ru": "Вернуть как было", "en": "Undo last session"},
+    "tray.stop_write": {"ru": "Остановить запись", "en": "Stop write"},
+    "tray.settings": {"ru": "Настройки…", "en": "Settings…"},
     "tray.quit": {"ru": "Выход", "en": "Quit"},
     "tray.tooltip_title": {"ru": "SC3 {state}", "en": "SC3 {state}"},
     "tray.mic_open": {"ru": "микрофон открыт", "en": "microphone live"},
@@ -546,7 +549,12 @@ STRINGS: dict[str, dict[str, str]] = {
     "common.edit": {"ru": "Изменить", "en": "Edit"},
     "common.refresh": {"ru": "Обновить", "en": "Refresh"},
     "common.unknown": {"ru": "неизвестно", "en": "unknown"},
-    "common.later": {"ru": "появится позже", "en": "coming later"},
+    "common.later": {"ru": "Загрузка…", "en": "Loading…"},
+    "common.collapse": {"ru": "Свернуть", "en": "Collapse"},
+    "common.loading_note": {
+        "ru": "ожидание чтения узла SC3",
+        "en": "waiting for SC3 node readout",
+    },
     "common.readonly": {"ru": "только просмотр", "en": "read-only"},
     "common.hardware_only": {"ru": "только на корпусе", "en": "hardware only"},
     "common.rollback": {"ru": "Откат", "en": "Rollback"},
@@ -555,6 +563,115 @@ STRINGS: dict[str, dict[str, str]] = {
     "common.confirm": {"ru": "Подтвердить", "en": "Confirm"},
     "common.search": {"ru": "Поиск", "en": "Search"},
     "common.none": {"ru": "нет", "en": "none"},
+    "common.slug_optional": {"ru": "slug (опционально)", "en": "slug (optional)"},
+    "unit.db": {"ru": "дБ", "en": "dB"},
+    "unit.khz_suffix": {"ru": "к", "en": "k"},
+    "unit.st": {"ru": "пт", "en": "st"},
+    "unit.off_paren": {"ru": " (выкл)", "en": " (off)"},
+    "trim.accessible_mic": {"ru": "Поправка MIC", "en": "MIC trim"},
+    "trim.accessible_linein": {"ru": "Поправка LINE IN", "en": "LINE IN trim"},
+    "notice.disconnected.title": {
+        "ru": "SC3 отключён — голоса в эфире нет",
+        "en": "SC3 disconnected — no voice on air",
+    },
+    "notice.disconnected.text": {
+        "ru": "Микрофон подключён к SC3, поэтому без микшера звук голоса в ПК не идёт. "
+              "Проверьте кабель USB-C — окно оживёт само, как только SC3 появится.",
+        "en": "Your microphone connects through SC3, so no voice reaches the PC without it. "
+              "Check the USB-C cable — the panel reconnects automatically.",
+    },
+    "notice.no_access.title": {
+        "ru": "Нет прав на USB-узел SC3",
+        "en": "No permission for SC3 USB device",
+    },
+    "notice.no_access.text": {
+        "ru": "SC3 на месте и звук идёт, но читать его состояние нельзя. Поставьте правило udev "
+              "из папки udev/ (команда — в README), переподключите SC3 и проверьте: sc3 doctor.",
+        "en": "SC3 audio works, but ACP access is denied. Install the udev rule from udev/ "
+              "(see README), replug SC3, and run: sc3 doctor.",
+    },
+    "notice.foreign.title": {
+        "ru": "Чужая сборка прошивки SC3",
+        "en": "Unsupported SC3 firmware build",
+    },
+    "notice.foreign.text": {
+        "ru": "SC3 ответил сборкой не V22. Чтобы ничего не испортить, приложение его не читает: "
+              "звук и уровни работают, панель — нет. Подробности: sc3 doctor.",
+        "en": "SC3 reported a firmware other than V22. To stay safe, ACP reads are disabled; "
+              "audio and meters still work. Run sc3 doctor for details.",
+    },
+    "notice.error.title": {
+        "ru": "SC3 не отвечает на чтения",
+        "en": "SC3 is not responding to reads",
+    },
+    "notice.error.text": {
+        "ru": "Устройство на месте, но чтения ACP не проходят. Нажмите «Обновить» чуть позже "
+              "или переподключите кабель.",
+        "en": "The device is attached, but ACP reads are failing. Try Refresh later or replug USB.",
+    },
+    "notice.reason": {"ru": "\nПричина: {reason}", "en": "\nReason: {reason}"},
+    "panel.mic_guess": {
+        "ru": "\n≈ MUTE на корпусе — по догадке: громкость резко упала до 0",
+        "en": "\n≈ Hardware MUTE guessed: volume dropped abruptly to 0",
+    },
+    "panel.open_mic": {"ru": "Открыть ящик MIC", "en": "Open MIC drawer"},
+    "panel.open_electric": {"ru": "Открыть ящик ELECTRIC", "en": "Open ELECTRIC drawer"},
+    "panel.open_voice": {"ru": "Открыть ящик CHANGE VOICE", "en": "Open CHANGE VOICE drawer"},
+    "panel.mute_pw_a11y": {"ru": "Заглушить микрофон (PipeWire)", "en": "Mute microphone (PipeWire)"},
+    "panel.tip.onair_ro": {
+        "ru": "идёт эфир — изменения выключены",
+        "en": "on air — changes disabled",
+    },
+    "panel.tip.hw_only_key": {
+        "ru": "кнопка работает только на корпусе SC3",
+        "en": "button works on the SC3 chassis only",
+    },
+    "panel.tip.unknown_onair": {"ru": "SC3 в эфире не читаем", "en": "SC3 is not polled while on air"},
+    "panel.tip.unknown_refresh": {
+        "ru": "SC3 ещё не прочитан — «Обновить» в шапке",
+        "en": "not read yet — press Refresh in header",
+    },
+    "panel.tip.unknown_offline": {"ru": "SC3 не на связи", "en": "SC3 is offline"},
+    "panel.tip.unreadable": {"ru": ": с ПК его не прочитать", "en": ": unreadable from PC"},
+    "panel.tip.pos_unknown": {"ru": "положение неизвестно: ", "en": "position unknown: "},
+    "panel.tip.mirror": {
+        "ru": "Это зеркало ползунка на корпусе — двигайте его на SC3.",
+        "en": "Mirrors the hardware fader — move it on the SC3.",
+    },
+    "panel.tip.drag_locked": {
+        "ru": ": двигайте его на SC3,\nс ПК его не прочитать и не поменять",
+        "en": ": move it on the SC3,\ncannot be read or changed from PC",
+    },
+    "panel.tip.rgb": {"ru": "Подсветка RGB", "en": "RGB lighting"},
+    "panel.tip.48v": {"ru": "Фантомное питание 48V", "en": "48V phantom power"},
+    "panel.tip.custom_pad": {"ru": "CUSTOM {pad} — звуковой пэд", "en": "CUSTOM {pad} — sound pad"},
+    "panel.tip.custom_desc": {
+        "ru": ": держите — запись до 15 с,\nнажмите — воспроизведение",
+        "en": ": hold to record up to 15 s,\ntap to play",
+    },
+    "panel.tip.mute_onair_title": {
+        "ru": "В эфире — заглушение через PipeWire",
+        "en": "On air — PipeWire mute",
+    },
+    "panel.tip.mute_pw_title": {"ru": "Заглушение через PipeWire", "en": "PipeWire mute"},
+    "panel.tip.mute_pw_desc": {
+        "ru": "как mute в KDE: клавиша на корпусе не загорится",
+        "en": "same as system mute: chassis button LED stays unchanged",
+    },
+    "panel.tip.linein_guess": {
+        "ru": "\n≈ по догадке: громкость резко упала до 0",
+        "en": "\n≈ guessed: volume dropped abruptly to 0",
+    },
+    "panel.tip.fader": {"ru": "Ползунок {name}", "en": "{name} fader"},
+    "panel.tip.fader_mirror": {"ru": "Ползунок {name} — зеркало", "en": "{name} fader — mirror"},
+    "panel.tip.trim_mic_hint": {
+        "ru": "Поправка в ПК — ручкой под панелью",
+        "en": "PC trim knob is right under the panel",
+    },
+    "panel.tip.trim_linein_hint": {
+        "ru": "Поправка LINE IN — под панелью или в ящике «Микс»",
+        "en": "LINE IN trim is under the panel or in the Mix drawer",
+    },
 }
 
 

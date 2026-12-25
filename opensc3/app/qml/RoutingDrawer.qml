@@ -15,6 +15,7 @@ Drawer {
 
     title: t("routing.title", "Микс и маршрутизация")
     subtitle: t("routing.subtitle", "Шины USB, монитора и музыки")
+    collapseText: t("common.collapse", "Свернуть")
     note: t("routing.safe_limit_note", "Мониторные шины и мастер USB ограничены +6 дБ для защиты от клиппинга.")
     bodyHeight: 332
 

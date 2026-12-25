@@ -46,21 +46,55 @@ def panel_theme() -> str:
 
 
 class Tray(QObject):
-    def __init__(self, backend, *, show_window, toggle_window, quit_app, visible: bool = True) -> None:
+    def __init__(
+        self,
+        backend,
+        *,
+        show_window,
+        toggle_window,
+        quit_app,
+        open_settings=None,
+        is_window_visible=None,
+        visible: bool = True,
+    ) -> None:
         super().__init__(backend)
         self._backend = backend
+        self._show_window = show_window
+        self._toggle_window = toggle_window
+        self._open_settings = open_settings
+        self._is_window_visible = is_window_visible
         self._icons: dict[tuple[str, str], QIcon] = {}
         self._shown: tuple[str, str, str] | None = None
 
         self.menu = QMenu()
-        self._profile_actions = []
+        self.status_act = self.menu.addAction("")
+        self.status_act.setEnabled(False)
+        self.menu.addSeparator()
+
+        self.profiles_menu = self.menu.addMenu(self._tr("tray.profiles", "Профили"))
+        self._profile_actions: list[QAction] = []
         self._profile_sig: tuple = ()
-        self._profile_sep = self.menu.addSeparator()
+
+        self.ab_act = self.menu.addAction(self._tr("tray.ab", "A/B переключение"))
+        self.ab_act.triggered.connect(lambda: backend.abToggle() if hasattr(backend, "abToggle") else None)
+        self.undo_act = self.menu.addAction(self._tr("tray.undo", "Вернуть как было"))
+        self.undo_act.triggered.connect(lambda: self._apply_profile_action("undo"))
+        self.stop_write_act = self.menu.addAction(self._tr("tray.stop_write", "Остановить запись"))
+        self.stop_write_act.triggered.connect(lambda: backend.stopWrite() if hasattr(backend, "stopWrite") else None)
+        self.stop_write_act.setVisible(False)
+        self.menu.addSeparator()
+
         self.mute = self.menu.addAction(self._tr("tray.mute_mic", "Заглушить микрофон"))
         self.mute.setCheckable(True)
         self.mute.triggered.connect(backend.setMicMute)
-        self.show_act = self.menu.addAction(self._tr("tray.show", "Открыть окно SC3"))
-        self.show_act.triggered.connect(show_window)
+        self.refresh_act = self.menu.addAction(self._tr("tray.refresh", "Обновить"))
+        self.refresh_act.triggered.connect(lambda: backend.refresh() if hasattr(backend, "refresh") else None)
+        self.settings_act = None
+        if open_settings is not None:
+            self.settings_act = self.menu.addAction(self._tr("tray.settings", "Настройки…"))
+            self.settings_act.triggered.connect(open_settings)
+        self.show_act = self.menu.addAction(self._tr("tray.show", "Показать окно"))
+        self.show_act.triggered.connect(self._on_show_toggle)
         self.menu.addSeparator()
         self.quit_act = self.menu.addAction(self._tr("tray.quit", "Выход"))
         self.quit_act.triggered.connect(quit_app)
@@ -71,28 +105,62 @@ class Tray(QObject):
         self.icon.setContextMenu(self.menu)
         self.icon.activated.connect(
             lambda reason: toggle_window() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.menu.aboutToShow.connect(self._sync_show_label)
         backend.appStateChanged.connect(self.update)
         if hasattr(backend, "profileChanged"):
             backend.profileChanged.connect(self._sync_profiles)
         if hasattr(backend, "settingsChanged"):
             backend.settingsChanged.connect(self._sync_labels)
+        if hasattr(backend, "writeChanged"):
+            backend.writeChanged.connect(self._sync_write_state)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._theme_changed)
         self._sync_labels()
         self.update(backend.state)
         if visible:  # тесты: без show() значок нигде не регистрируется
             self.icon.show()
 
+    def _on_show_toggle(self) -> None:
+        if self._is_window_visible is not None and self._is_window_visible():
+            self._toggle_window()
+        else:
+            self._show_window()
+
+    def _sync_show_label(self) -> None:
+        if self._is_window_visible is not None and self._is_window_visible():
+            self.show_act.setText(self._tr("tray.hide", "Скрыть окно"))
+        else:
+            self.show_act.setText(self._tr("tray.show", "Показать окно"))
+
     def _tr(self, key: str, fallback: str) -> str:
         tr_fn = getattr(self._backend, "tr", None)
         if callable(tr_fn):
-            return tr_fn(key)
+            val = tr_fn(key)
+            if val and val != key:
+                return val
         return fallback
 
     def _sync_labels(self) -> None:
+        self.profiles_menu.setTitle(self._tr("tray.profiles", "Профили"))
+        self.ab_act.setText(self._tr("tray.ab", "A/B переключение"))
+        self.undo_act.setText(self._tr("tray.undo", "Вернуть как было"))
+        self.stop_write_act.setText(self._tr("tray.stop_write", "Остановить запись"))
         self.mute.setText(self._tr("tray.mute_mic", "Заглушить микрофон"))
-        self.show_act.setText(self._tr("tray.show", "Открыть окно SC3"))
+        self.refresh_act.setText(self._tr("tray.refresh", "Обновить"))
+        if self.settings_act is not None:
+            self.settings_act.setText(self._tr("tray.settings", "Настройки…"))
+        self._sync_show_label()
         self.quit_act.setText(self._tr("tray.quit", "Выход"))
         self._sync_profiles()
+        self._sync_write_state()
+        self._shown = None
+        self.update(self._backend.state)
+
+    def _sync_write_state(self) -> None:
+        wt = str(self._backend.property("writeTitle") or "")
+        self.stop_write_act.setVisible(wt != "")
+        tier = str(self._backend.property("writeTier") or "off")
+        st = self._backend.state
+        self.ab_act.setEnabled(tier != "off" and st.sc3.link.value == "connected" and st.live.value == "off")
 
     def _apply_profile_action(self, action_id: str) -> None:
         apply_fn = getattr(self._backend, "applyProfile", None)
@@ -102,7 +170,15 @@ class Tray(QObject):
             self._backend.profileAction(action_id)
 
     def _sync_profiles(self) -> None:
-        rows = [r for r in (self._backend.property("profiles") or []) if r.get("action")]
+        all_rows = [r for r in (self._backend.property("profiles") or []) if r.get("action")]
+        undo_row = next((r for r in all_rows if r.get("action") == "undo"), None)
+        rows = [r for r in all_rows if r.get("action") != "undo"]
+        if undo_row is not None:
+            self.undo_act.setVisible(True)
+            self.undo_act.setText(undo_row.get("name") or self._tr("tray.undo", "Вернуть как было"))
+            self.undo_act.setEnabled(bool(undo_row.get("enabled")))
+        else:
+            self.undo_act.setVisible(False)
         lang = self._backend.property("lang") or "ru"
         sig = (
             lang,
@@ -113,25 +189,25 @@ class Tray(QObject):
             return
         self._profile_sig = sig
         for act in self._profile_actions:
-            self.menu.removeAction(act)
+            self.profiles_menu.removeAction(act)
             act.deleteLater()
         self._profile_actions.clear()
         if not rows:
-            act = QAction(self._tr("profile.empty", "Профилей пока нет"), self.menu)
+            act = QAction(self._tr("profile.empty", "Профилей пока нет"), self.profiles_menu)
             act.setEnabled(False)
-            self.menu.insertAction(self._profile_sep, act)
+            self.profiles_menu.addAction(act)
             self._profile_actions.append(act)
             return
         for r in rows:
             label = r.get("name", "")
             act_id = r["action"]
-            act = QAction(label, self.menu)
+            act = QAction(label, self.profiles_menu)
             act.setEnabled(bool(r.get("enabled")))
             if r.get("active"):
                 act.setCheckable(True)
                 act.setChecked(True)
             act.triggered.connect(lambda _checked=False, a=act_id: self._apply_profile_action(a))
-            self.menu.insertAction(self._profile_sep, act)
+            self.profiles_menu.addAction(act)
             self._profile_actions.append(act)
 
     def _icon(self, name: str) -> QIcon:
@@ -152,13 +228,25 @@ class Tray(QObject):
 
     def update(self, st: AppState) -> None:
         # Опрос SC3 обновляет состояние дважды в секунду: значок и подсказку трогаем, только когда они меняются.
-        shown = (view.tray_icon(st), view.tray_tooltip(st, time.time()), panel_theme())
+        lang = str(self._backend.property("lang") or "ru")
+        tip = view.tray_tooltip(st, time.time(), lang=lang)
+        shown = (view.tray_icon(st), tip, panel_theme())
         if shown != self._shown:
             self._shown = shown
             self.icon.setIcon(self._icon(shown[0]))
             self.icon.setToolTip(shown[1])
+            tier = str(self._backend.property("writeTier") or "off")
+            prof = str(self._backend.property("profile") or "")
+            parts = [tip.splitlines()[0]]
+            if st.live.value == "on":
+                parts.append("ON AIR")
+            if prof:
+                parts.append(prof)
+            parts.append(tier)
+            self.status_act.setText(" · ".join(parts))
         self.mute.setEnabled(st.audio.present)
         self.mute.setChecked(st.audio.pw_muted is True)
+        self._sync_write_state()
 
     def hide(self) -> None:
         self.icon.hide()

@@ -390,7 +390,7 @@ Item {
                             Text {
                                 visible: impSlugBox.text === "" && !impSlugBox.activeFocus
                                 x: 6; anchors.verticalCenter: parent.verticalCenter
-                                text: "slug (опционально)"
+                                text: dlg.t("common.slug_optional", "slug (опционально)")
                                 color: dlg.theme.drawerFaint
                                 font.family: dlg.theme.fontUi
                                 font.pixelSize: dlg.ts - 2.5

@@ -534,20 +534,27 @@ def tray_icon(st: AppState) -> str:
     return "muted" if muted else "connected"
 
 
-def tray_tooltip(st: AppState, now: float) -> str:
-    lines = [f"SC3 {LINK_WORDS[st.sc3.link]}"]
+def tray_tooltip(st: AppState, now: float, lang: str = "ru") -> str:
+    from . import i18n
+
+    if lang == "en":
+        link_word = i18n.tr(f"link.{st.sc3.link.value}", "en")
+    else:
+        link_word = LINK_WORDS[st.sc3.link]
+    lines = [i18n.tr("tray.tooltip_title", lang, state=link_word)]
     if st.sc3.link is not Link.DISCONNECTED:
         if st.audio.pw_muted is True:
-            lines.append("микрофон заглушён (PipeWire)")
+            lines.append(i18n.tr("tray.mic_muted_pw", lang))
         elif mic_muted(st):
-            lines.append("микрофон заглушён на корпусе" + (" (по догадке)" if st.sc3.mic.muted_guess else ""))
+            key = "tray.mic_muted_hw_guess" if st.sc3.mic.muted_guess else "tray.mic_muted_hw"
+            lines.append(i18n.tr(key, lang))
         else:
-            lines.append("микрофон открыт")
+            lines.append(i18n.tr("tray.mic_open", lang))
     if st.live is Live.ON:
         t = on_air_time(st, now)
-        lines.append("в эфире" + (f" · {t}" if t else ""))
+        lines.append(i18n.tr("tray.on_air_time", lang, time=t) if t else i18n.tr("tray.on_air", lang))
     elif st.live is Live.UNKNOWN:
-        lines.append("эфир не определён — SC3 не трогаем")
+        lines.append(i18n.tr("tray.unknown_live", lang))
     if st.acp_note:
         lines.append(st.acp_note)
     return "\n".join(lines)

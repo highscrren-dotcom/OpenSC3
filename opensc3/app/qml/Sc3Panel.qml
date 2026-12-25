@@ -18,12 +18,18 @@ Item {
     readonly property string tipId: forcedTip !== "" ? forcedTip : pressTip !== "" ? pressTip : hoverTip
     readonly property string focusId: forcedFocus !== "" ? forcedFocus : muteHit.activeFocus ? "muteMic" : ""
 
+    function t(k, fb) {
+        void(panel.sc3.lang);
+        const s = panel.sc3 && panel.sc3.tr ? panel.sc3.tr(k) : k;
+        return (!s || s === k) && fb !== undefined ? fb : s;
+    }
+
     // A field the app does not know is drawn neutral: no light, no guessed cap position.
     function known(name) { return !(panel.sc3.unknown && panel.sc3.unknown[name] === true); }
     // Lit by the poll's guess, not read: the SC3 MUTE only zeroes the volume (RESEARCH.md §14).
     function guessed(name) { return !!(panel.sc3.guess && panel.sc3.guess[name] === true); }
     readonly property string micGuessNote: guessed("muteMic")
-        ? "\n≈ MUTE на корпусе — по догадке: громкость резко упала до 0" : ""
+        ? t("panel.mic_guess", "\n≈ MUTE на корпусе — по догадке: громкость резко упала до 0") : ""
     function hover(on, id) {
         if (on)
             hoverTip = id;
@@ -547,9 +553,9 @@ Item {
     // ---------------------------------------------------------------- pointer
     // Click on a section opens its drawer (brief #4).
     readonly property var sectionNames: ({
-        "mic": "Открыть ящик MIC",
-        "electric": "Открыть ящик ELECTRIC",
-        "voice": "Открыть ящик CHANGE VOICE"
+        "mic": t("panel.open_mic", "Открыть ящик MIC"),
+        "electric": t("panel.open_electric", "Открыть ящик ELECTRIC"),
+        "voice": t("panel.open_voice", "Открыть ящик CHANGE VOICE")
     })
     Repeater {
         model: ["mic", "electric", "voice"]
@@ -628,7 +634,7 @@ Item {
         cursorShape: Qt.PointingHandCursor
         activeFocusOnTab: true
         Accessible.role: Accessible.Button
-        Accessible.name: "Заглушить микрофон (PipeWire)"
+        Accessible.name: panel.t("panel.mute_pw_a11y", "Заглушить микрофон (PipeWire)")
         onClicked: panel.micMuteClicked()
         Keys.onSpacePressed: panel.micMuteClicked()
         Keys.onReturnPressed: panel.micMuteClicked()
@@ -638,58 +644,77 @@ Item {
 
     // What a tooltip says and where it points: side is where the tip sits relative to its target.
     function tipInfo(id) {
-        const lockText = "только на корпусе";
-        const readOnly = panel.sc3.frozen ? "идёт эфир — изменения выключены"
-                                          : "только просмотр: запись в SC3 появится позже";
-        const unknownText = panel.sc3.frozen ? "SC3 в эфире не читаем"
-                                             : panel.sc3.connected ? "SC3 ещё не прочитан — «Обновить» в шапке"
-                                                                   : "SC3 не на связи";
+        const lockText = panel.t("common.hardware_only", "только на корпусе");
+        const readOnly = panel.sc3.frozen
+            ? panel.t("panel.tip.onair_ro", "идёт эфир — изменения выключены")
+            : panel.t("panel.tip.hw_only_key", "кнопка работает только на корпусе SC3");
+        const unknownText = panel.sc3.frozen
+            ? panel.t("panel.tip.unknown_onair", "SC3 в эфире не читаем")
+            : panel.sc3.connected
+              ? panel.t("panel.tip.unknown_refresh", "SC3 ещё не прочитан — «Обновить» в шапке")
+              : panel.t("panel.tip.unknown_offline", "SC3 не на связи");
         function capRect(f) { return Qt.rect(f.x + f.capItem.x, f.capItem.y, f.capItem.width, f.capItem.height); }
         // HEADPHONE and LINE OUT sit right of centre: their tips open to the left, inside the window.
         function fader(f, name) {
-            return { target: capRect(f), side: f.locked ? "left" : "right", title: name, lock: f.locked,
-                     text: f.locked ? lockText + ": с ПК его не прочитать" : f.known ? "" : "положение неизвестно: " + unknownText };
+            return { target: capRect(f), side: f.locked ? "left" : "right",
+                     title: panel.t("panel.tip.fader", "Ползунок {name}").replace("{name}", name),
+                     lock: f.locked,
+                     text: f.locked ? lockText + panel.t("panel.tip.unreadable", ": с ПК его не прочитать")
+                           : f.known ? ""
+                           : panel.t("panel.tip.pos_unknown", "положение неизвестно: ") + unknownText };
         }
         function rectOf(item) { return Qt.rect(item.x, item.y, item.width, item.height); }
-        const mirror = "Это зеркало ползунка на корпусе — двигайте его на SC3.";
+        const mirror = panel.t("panel.tip.mirror", "Это зеркало ползунка на корпусе — двигайте его на SC3.");
         function drag(f, name, trim) {
-            return { target: capRect(f), side: f.locked ? "left" : "right", title: name, lock: f.locked,
-                     text: f.locked ? lockText + ": двигайте его на SC3,\nс ПК его не прочитать и не поменять"
-                                    : mirror + "\n" + trim };
+            return { target: capRect(f), side: f.locked ? "left" : "right",
+                     title: panel.t("panel.tip.fader_mirror", "Ползунок {name} — зеркало").replace("{name}", name),
+                     lock: f.locked,
+                     text: f.locked
+                           ? lockText + panel.t("panel.tip.drag_locked", ": двигайте его на SC3,\nс ПК его не прочитать и не поменять")
+                           : mirror + (trim ? "\n" + trim : "") };
         }
         switch (id) {
-        case "rgb": return { target: rectOf(padRgb), side: "left", title: "Подсветка RGB", text: lockText, lock: true };
-        case "48v": return { target: rectOf(pad48v), side: "right", title: "Фантомное питание 48V", text: lockText, lock: true };
+        case "rgb": return { target: rectOf(padRgb), side: "left",
+                             title: panel.t("panel.tip.rgb", "Подсветка RGB"), text: lockText, lock: true };
+        case "48v": return { target: rectOf(pad48v), side: "right",
+                             title: panel.t("panel.tip.48v", "Фантомное питание 48V"), text: lockText, lock: true };
         case "custom":
-        case "custom-B": return { target: rectOf(padB), side: "left", title: "CUSTOM B — звуковой пэд", lock: true,
-                                  text: lockText + ": держите — запись до 15 с,\nнажмите — воспроизведение" };
-        case "custom-D": return { target: rectOf(padD), side: "left", title: "CUSTOM D — звуковой пэд", lock: true,
-                                  text: lockText + ": держите — запись до 15 с,\nнажмите — воспроизведение" };
-        case "custom-A": return { target: rectOf(padA), side: "right", title: "CUSTOM A — звуковой пэд", lock: true,
-                                  text: lockText + ": держите — запись до 15 с,\nнажмите — воспроизведение" };
-        case "custom-C": return { target: rectOf(padC), side: "right", title: "CUSTOM C — звуковой пэд", lock: true,
-                                  text: lockText + ": держите — запись до 15 с,\nнажмите — воспроизведение" };
+        case "custom-B": return { target: rectOf(padB), side: "left",
+                                  title: panel.t("panel.tip.custom_pad", "CUSTOM {pad} — звуковой пэд").replace("{pad}", "B"),
+                                  lock: true, text: lockText + panel.t("panel.tip.custom_desc", "") };
+        case "custom-D": return { target: rectOf(padD), side: "left",
+                                  title: panel.t("panel.tip.custom_pad", "CUSTOM {pad} — звуковой пэд").replace("{pad}", "D"),
+                                  lock: true, text: lockText + panel.t("panel.tip.custom_desc", "") };
+        case "custom-A": return { target: rectOf(padA), side: "right",
+                                  title: panel.t("panel.tip.custom_pad", "CUSTOM {pad} — звуковой пэд").replace("{pad}", "A"),
+                                  lock: true, text: lockText + panel.t("panel.tip.custom_desc", "") };
+        case "custom-C": return { target: rectOf(padC), side: "right",
+                                  title: panel.t("panel.tip.custom_pad", "CUSTOM {pad} — звуковой пэд").replace("{pad}", "C"),
+                                  lock: true, text: lockText + panel.t("panel.tip.custom_desc", "") };
         case "mute-onair": return { target: rectOf(keyMuteMic), side: "above", shift: 40, gap: 24, lock: false,
-                                    title: "В эфире — заглушение через PipeWire",
-                                    text: "как mute в KDE: клавиша на корпусе не загорится" + panel.micGuessNote };
+                                    title: panel.t("panel.tip.mute_onair_title", "В эфире — заглушение через PipeWire"),
+                                    text: panel.t("panel.tip.mute_pw_desc", "как mute в KDE: клавиша на корпусе не загорится") + panel.micGuessNote };
         case "mute-pw": return { target: rectOf(keyMuteMic), side: "above", shift: 40, gap: 24, lock: false,
-                                 title: "Заглушение через PipeWire",
-                                 text: "как mute в KDE: клавиша на корпусе не загорится" + panel.micGuessNote };
+                                 title: panel.t("panel.tip.mute_pw_title", "Заглушение через PipeWire"),
+                                 text: panel.t("panel.tip.mute_pw_desc", "как mute в KDE: клавиша на корпусе не загорится") + panel.micGuessNote };
         case "key-linein": return { target: rectOf(keyMuteLineIn), side: "above", gap: 24, lock: true,
-                                    title: "MUTE LINE IN", text: readOnly + (panel.guessed("muteLineIn")
-                                        ? "\n≈ по догадке: громкость резко упала до 0" : "") };
+                                    title: "MUTE LINE IN",
+                                    text: readOnly + (panel.guessed("muteLineIn")
+                                        ? panel.t("panel.tip.linein_guess", "\n≈ по догадке: громкость резко упала до 0") : "") };
         case "key-monitor": return { target: rectOf(keyMonitor), side: "above", gap: 24, lock: true,
                                      title: "MIC MONITOR", text: readOnly };
         case "key-lineout": return { target: rectOf(keyMuteLineOut), side: "above", gap: 24, lock: true,
                                      title: "MUTE LINE OUT", text: readOnly };
-        case "fader-mic": return panel.known("faderMic") ? null : fader(faderMic, "Ползунок MIC");
-        case "fader-linein": return panel.known("faderLineIn") ? null : fader(faderLineIn, "Ползунок LINE IN");
-        case "drag-mic": return drag(faderMic, "Ползунок MIC — зеркало", "Поправка в ПК — ручкой под панелью");
-        case "drag-linein": return drag(faderLineIn, "Ползунок LINE IN — зеркало", "Поправка LINE IN появится позже");
-        case "drag-hp": return drag(faderHeadphone, "Ползунок HEADPHONE");
-        case "drag-lo": return drag(faderLineOut, "Ползунок LINE OUT");
-        case "fader-hp": return fader(faderHeadphone, "Ползунок HEADPHONE");
-        case "fader-lo": return fader(faderLineOut, "Ползунок LINE OUT");
+        case "fader-mic": return panel.known("faderMic") ? null : fader(faderMic, "MIC");
+        case "fader-linein": return panel.known("faderLineIn") ? null : fader(faderLineIn, "LINE IN");
+        case "drag-mic": return drag(faderMic, "MIC",
+                                     panel.t("panel.tip.trim_mic_hint", "Поправка в ПК — ручкой под панелью"));
+        case "drag-linein": return drag(faderLineIn, "LINE IN",
+                                        panel.t("panel.tip.trim_linein_hint", "Поправка LINE IN — под панелью или в ящике «Микс»"));
+        case "drag-hp": return drag(faderHeadphone, "HEADPHONE");
+        case "drag-lo": return drag(faderLineOut, "LINE OUT");
+        case "fader-hp": return fader(faderHeadphone, "HEADPHONE");
+        case "fader-lo": return fader(faderLineOut, "LINE OUT");
         }
         return null;
     }

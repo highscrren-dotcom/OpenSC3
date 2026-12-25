@@ -20,6 +20,7 @@ Drawer {
 
     title: t("voice.title", "CHANGE VOICE")
     subtitle: t("voice.subtitle", "Конструктор голоса")
+    collapseText: t("common.collapse", "Свернуть")
     bodyHeight: 416
 
     readonly property var dsp: sc3.dsp || ({})
@@ -72,7 +73,7 @@ Drawer {
     function st(v) {
         const n = Number(v || 0);
         const s = Math.abs(n).toFixed(n % 1 ? 1 : 0).replace(".", ",");
-        return (n > 0 ? "+" : n < 0 ? "−" : "±") + s + " пт";
+        return (n > 0 ? "+" : n < 0 ? "−" : "±") + s + " " + t("unit.st", "пт");
     }
     function sendPatch(changes) {
         if (!isFull || !sc3 || !sc3.patchParams) return;

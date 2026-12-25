@@ -143,6 +143,11 @@ class Tray(unittest.TestCase):
         tip = view.tray_tooltip(self.st(live=Live.ON, pw=True), 0.0)
         self.assertIn("SC3 подключён", tip)
         self.assertIn("PipeWire", tip)
+        tip_en = view.tray_tooltip(self.st(live=Live.ON, pw=True), 0.0, lang="en")
+        self.assertIn("SC3 connected", tip_en)
+        self.assertIn("microphone muted (PipeWire)", tip_en)
+        self.assertIn("on air", tip_en)
+        self.assertIn("PipeWire", tip)
         self.assertIn("в эфире", tip)
 
 

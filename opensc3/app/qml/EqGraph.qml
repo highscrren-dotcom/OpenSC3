@@ -135,7 +135,7 @@ Item {
             Text {
                 x: eq.xOf(parent.modelData) - implicitWidth / 2
                 y: eq.plotH + 3
-                text: parent.modelData >= 1000 ? (parent.modelData / 1000) + "к" : parent.modelData
+                text: parent.modelData >= 1000 ? (parent.modelData / 1000) + "k" : parent.modelData
                 color: eq.theme.drawerFaint
                 font.family: eq.theme.fontValue
                 font.pixelSize: 11

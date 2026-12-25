@@ -972,6 +972,38 @@ class Track2DInteractive(unittest.TestCase):
                 close()
             self.assertEqual(qml.problems, [])
 
+    def test_milestone4_en_mode_and_main_shortcuts(self):
+        from pathlib import Path
+
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+
+        with QmlProblems() as qml:
+            _win, root, sc3, close = self._create_mock_window('section: "mic"')
+            try:
+                sc3.setProperty("lang", "en")
+                spin(0.03)
+                # Ensure no stale Russian "появится позже" appears anywhere on the panel or drawer
+                def _walk(item):
+                    yield item
+                    for ch in item.childItems():
+                        yield from _walk(ch)
+
+                for item in _walk(root):
+                    text = item.property("text")
+                    if isinstance(text, str):
+                        self.assertNotIn("появится позже", text)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        with QmlProblems() as qml:
+            eng = QQmlEngine()
+            main_qml = Path(__file__).resolve().parent.parent / "opensc3/app/qml/Main.qml"
+            comp = QQmlComponent(eng, QUrl.fromLocalFile(str(main_qml)))
+            self.assertEqual(comp.status(), QQmlComponent.Status.Ready, comp.errorString())
+            self.assertEqual(qml.problems, [])
+
 
 if __name__ == "__main__":
     unittest.main()

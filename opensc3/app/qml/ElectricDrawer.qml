@@ -16,6 +16,7 @@ Drawer {
 
     title: t("electric.title", "ELECTRIC")
     subtitle: t("electric.subtitle", "Автотюн")
+    collapseText: t("common.collapse", "Свернуть")
     bodyHeight: 286
 
     // Physical chassis silkscreen labels kept English (BRIEF.md #10).
@@ -82,7 +83,7 @@ Drawer {
                ? ("Pulling pitch to " + notes[keyIndex] + " " + sc.name)
                : ("Голос подтягивается к нотам " + noteNames[keyIndex] + " " + sc.of + ".");
     }
-    readonly property string keyPending: !autotune ? t("common.later", "появится позже")
+    readonly property string keyPending: !autotune ? t("common.later", "Загрузка…")
                                        : keyOff ? t("electric.off", "ELECTRIC выключен")
                                        : t("electric.unknown", "Тональность неизвестна")
 

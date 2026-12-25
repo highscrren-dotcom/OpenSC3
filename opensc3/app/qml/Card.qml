@@ -16,9 +16,8 @@ Rectangle {
     property bool badgeInteractive: false
     property string badgeAccessibleName: ""
     property bool ready: true          // false: no data for this card yet
-    property string pendingText: "появится позже"
-    property string pendingNote: pendingText === "появится позже"
-                                 ? "приложение пока не\u00a0читает эти настройки\u00a0SC3" : ""
+    property string pendingText: "…"
+    property string pendingNote: ""
     signal badgeClicked()
     default property Component content // sized to the card body
 

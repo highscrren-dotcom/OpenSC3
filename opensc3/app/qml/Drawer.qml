@@ -12,7 +12,8 @@ Item {
     property real notchX: 0            // centre of the owning section, drawer coordinates
     property real notchW: 140
     property real bodyHeight: 246
-    property string note: "Только просмотр"
+    property string note: ""
+    property string collapseText: "Свернуть"
     default property alias content: body.data
     signal collapse()
     readonly property real tuck: 22
@@ -96,7 +97,7 @@ Item {
             id: collapseRow
             spacing: 4
             Text {
-                text: "Свернуть"
+                text: drawer.collapseText
                 color: drawer.theme.drawerText
                 font.family: drawer.theme.fontUi
                 font.pixelSize: drawer.ts - 0.5

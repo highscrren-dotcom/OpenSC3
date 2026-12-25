@@ -127,9 +127,57 @@ Window {
         onActivated: win.sc3.refresh()
     }
     Shortcut {
+        sequence: "Ctrl+R"
+        onActivated: win.sc3.refresh()
+    }
+    Shortcut {
+        sequence: "Ctrl+M"
+        onActivated: if (win.sc3 && win.sc3.toggleMicMute) win.sc3.toggleMicMute()
+    }
+    Shortcut {
+        sequence: "Ctrl+B"
+        onActivated: if (win.sc3 && win.sc3.abToggle) win.sc3.abToggle()
+    }
+    Shortcut {
+        sequence: "Ctrl+Z"
+        onActivated: if (win.sc3 && win.sc3.applyProfile) win.sc3.applyProfile("undo")
+    }
+    Shortcut {
+        sequence: "Ctrl+,"
+        onActivated: {
+            content.profileOpen = false;
+            content.settingsOpen = false;
+            content.profileManagerOpen = false;
+            content.settingsDialogOpen = !content.settingsDialogOpen;
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+P"
+        onActivated: {
+            content.profileOpen = false;
+            content.settingsOpen = false;
+            content.settingsDialogOpen = false;
+            content.profileManagerOpen = !content.profileManagerOpen;
+        }
+    }
+    Shortcut { sequence: "Alt+1"; onActivated: content.section = content.section === "mic" ? "" : "mic" }
+    Shortcut { sequence: "Alt+2"; onActivated: content.section = content.section === "voice" ? "" : "voice" }
+    Shortcut { sequence: "Alt+3"; onActivated: content.section = content.section === "electric" ? "" : "electric" }
+    Shortcut { sequence: "Alt+4"; onActivated: content.section = content.section === "routing" ? "" : "routing" }
+    Shortcut {
+        sequence: "Ctrl+W"
+        onActivated: win.close()
+    }
+    Shortcut {
+        sequence: "Ctrl+Q"
+        onActivated: Qt.quit()
+    }
+    Shortcut {
         sequence: "Esc"
         onActivated: {
-            if (content.profileManagerOpen || content.settingsDialogOpen) {
+            if (win.sc3 && win.sc3.writeTitle && win.sc3.writeTitle !== "" && win.sc3.stopWrite) {
+                win.sc3.stopWrite();
+            } else if (content.profileManagerOpen || content.settingsDialogOpen) {
                 content.profileManagerOpen = false;
                 content.settingsDialogOpen = false;
             } else if (content.profileOpen || content.settingsOpen) {
