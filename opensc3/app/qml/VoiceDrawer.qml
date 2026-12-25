@@ -9,6 +9,7 @@ Drawer {
     property real dragPitch: 100
     property real dragFormant: 100
     property bool padDragging: false
+    property bool vcClassicMode: false
     property string voiceNameInput: ""
 
     function t(k, fallback) {
@@ -82,14 +83,18 @@ Drawer {
         return raw !== "" ? raw.slice(0, 32) : ("custom_" + Math.floor(Date.now() / 1000));
     }
 
-    // Current pad coordinates (vcpro 50..200 %, or pitch -12..+12 semitones mapped onto 50..200)
+    // Current pad coordinates (vcpro 0x88 or vc 0x87 50..200 %, or pitch -12..+12 semitones mapped onto 50..200)
     readonly property bool hasVcPro: !!(fx && fx.vcpro)
+    readonly property bool hasVc: !!(fx && fx.vc)
+    readonly property bool useClassicVc: vcClassicMode && hasVc
     readonly property bool hasPitch: !!(fx && fx.pitch)
     readonly property real padPitch: padDragging ? dragPitch
+        : useClassicVc ? Number(fx.vc.pitch || 100)
         : hasVcPro ? Number(fx.vcpro.pitch || 100)
         : hasPitch ? Math.max(50, Math.min(200, 100 + Number(fx.pitch.semitones || 0) * 4))
         : 100
     readonly property real padFormant: padDragging ? dragFormant
+        : useClassicVc ? Number(fx.vc.formant || 100)
         : hasVcPro ? Number(fx.vcpro.formant || 100)
         : 100
 
@@ -460,17 +465,60 @@ Drawer {
             width: mainRow.inner * 0.27
             height: mainRow.height
             title: drawer.t("voice.pitch", "Высота") + " × " + drawer.t("voice.formant", "Форманта")
-            badge: drawer.hasVcPro && drawer.fx.vcpro.on ? drawer.t("common.on", "Вкл.") : ""
-            badgeInteractive: drawer.isFull && drawer.hasVcPro
-            onBadgeClicked: drawer.sendPatch([["vcpro.on", drawer.fx.vcpro.on ? "off" : "on"]])
+            badge: (drawer.useClassicVc ? (drawer.fx.vc.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл."))
+                   : drawer.hasVcPro ? (drawer.fx.vcpro.on ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл.")) : "")
+            badgeOn: drawer.useClassicVc ? !!(drawer.fx.vc && drawer.fx.vc.on) : !!(drawer.fx && drawer.fx.vcpro && drawer.fx.vcpro.on)
+            badgeInteractive: drawer.isFull && (drawer.useClassicVc || drawer.hasVcPro)
+            onBadgeClicked: {
+                if (drawer.useClassicVc)
+                    drawer.sendPatch([["vc.on", drawer.fx.vc.on ? "off" : "on"]]);
+                else
+                    drawer.sendPatch([["vcpro.on", drawer.fx.vcpro.on ? "off" : "on"]]);
+            }
 
             Item {
+                Row {
+                    id: vcModeRow
+                    visible: drawer.hasVc && drawer.hasVcPro
+                    width: parent.width
+                    spacing: 6
+                    Repeater {
+                        model: [
+                            { classic: false, label: drawer.t("voice.vc_pro", "Pro (0x88)") },
+                            { classic: true, label: drawer.t("voice.vc_classic", "Classic (0x87)") }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            objectName: modelData.classic ? "vcModeClassicBtn" : "vcModeProBtn"
+                            width: (parent.width - 6) / 2
+                            height: 22
+                            radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                            color: drawer.vcClassicMode === modelData.classic ? Qt.alpha(drawer.theme.accent, 0.2) : drawer.theme.graphBg
+                            border.width: 1
+                            border.color: drawer.vcClassicMode === modelData.classic ? drawer.theme.accent : drawer.theme.drawerCardEdge
+                            Text {
+                                anchors.centerIn: parent
+                                text: parent.modelData.label
+                                color: drawer.vcClassicMode === parent.modelData.classic ? drawer.theme.accent : drawer.theme.drawerDim
+                                font.family: drawer.theme.fontUi
+                                font.pixelSize: drawer.ts - 2
+                                font.bold: drawer.vcClassicMode === parent.modelData.classic
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: drawer.vcClassicMode = parent.modelData.classic
+                            }
+                        }
+                    }
+                }
                 Item {
                     id: pad
                     readonly property real padL: 24
                     readonly property real padB: 18
+                    y: vcModeRow.visible ? 28 : 0
                     width: parent.width
-                    height: parent.height - 38
+                    height: parent.height - 38 - y
                     readonly property real pw: width - padL
                     readonly property real ph: height - padB
                     function px(pct) { return padL + pw * Math.max(0, Math.min(1, (pct - 50) / 150)); }
@@ -557,7 +605,9 @@ Drawer {
                             const p = pad.pitchAt(mouse.x);
                             const f = pad.formantAt(mouse.y);
                             drawer.padDragging = false;
-                            if (drawer.hasVcPro) {
+                            if (drawer.useClassicVc) {
+                                drawer.sendPatch([["vc.on", "on"], ["vc.pitch", p], ["vc.formant", f]]);
+                            } else if (drawer.hasVcPro) {
                                 drawer.sendPatch([["vcpro.on", "on"], ["vcpro.pitch", p], ["vcpro.formant", f]]);
                             } else if (drawer.hasPitch) {
                                 const semi = Math.max(-12, Math.min(12, Math.round((p - 100) / 4 * 10) / 10));
@@ -613,45 +663,75 @@ Drawer {
                 onBadgeClicked: drawer.sendPatch([["echo.on", drawer.fx.echo.on ? "off" : "on"]])
 
                 Item {
-                    Column {
-                        width: parent.width
-                        spacing: 3
-                        readonly property var e: drawer.fx.echo
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.echo.delay", "Задержка")
-                            value: Math.round(parent.e.delay || 0) + " " + drawer.t("eq.unit.ms", "мс")
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 500; step: 5
-                            rawValue: parent.e.delay || 0; fraction: rawValue / 500
-                            onValueCommitted: v => drawer.sendPatch([["echo.delay", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.echo.atten", "Затухание")
-                            value: String(Math.round(parent.e.atten || 0))
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 32767; step: 256
-                            rawValue: parent.e.atten || 0; fraction: rawValue / 32767
-                            onValueCommitted: v => drawer.sendPatch([["echo.atten", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.echo.fc", "Срез ВЧ")
-                            value: Math.round(parent.e.fc || 0) + " " + drawer.t("eq.unit.hz", "Гц")
-                            interactive: drawer.isFull
-                            minVal: 200; maxVal: 20000; step: 100
-                            rawValue: parent.e.fc || 2000; fraction: rawValue / 20000
-                            onValueCommitted: v => drawer.sendPatch([["echo.fc", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.echo.max_delay", "Макс. задержка")
-                            value: Math.round(parent.e.maxDelay || 0) + " " + drawer.t("eq.unit.ms", "мс")
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 500; step: 10
-                            rawValue: Math.min(500, parent.e.maxDelay || 0); fraction: rawValue / 500
-                            onValueCommitted: v => drawer.sendPatch([["echo.max_delay", Math.round(Math.min(500, v))]])
+                    Flickable {
+                        anchors.fill: parent
+                        contentWidth: width
+                        contentHeight: echoCol.implicitHeight
+                        clip: true
+                        Column {
+                            id: echoCol
+                            width: parent.width
+                            spacing: 3
+                            readonly property var e: drawer.fx.echo
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.echo.delay", "Задержка")
+                                value: Math.round(parent.e.delay || 0) + " " + drawer.t("eq.unit.ms", "мс")
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 500; step: 5
+                                rawValue: parent.e.delay || 0; fraction: rawValue / 500
+                                onValueCommitted: v => drawer.sendPatch([["echo.delay", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.echo.atten", "Затухание")
+                                value: String(Math.round(parent.e.atten || 0))
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 32767; step: 256
+                                rawValue: parent.e.atten || 0; fraction: rawValue / 32767
+                                onValueCommitted: v => drawer.sendPatch([["echo.atten", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.echo.fc", "Срез ВЧ")
+                                value: Math.round(parent.e.fc || 0) + " " + drawer.t("eq.unit.hz", "Гц")
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 20000; step: 100
+                                rawValue: parent.e.fc || 2000; fraction: rawValue / 20000
+                                onValueCommitted: v => drawer.sendPatch([["echo.fc", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.echo.max_delay", "Макс. задержка")
+                                value: Math.round(parent.e.maxDelay || 0) + " " + drawer.t("eq.unit.ms", "мс")
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 500; step: 10
+                                rawValue: Math.min(500, parent.e.maxDelay || 0); fraction: rawValue / 500
+                                onValueCommitted: v => drawer.sendPatch([["echo.max_delay", Math.round(Math.min(500, v))]])
+                            }
+                            Rectangle {
+                                objectName: "echoDirectToggle"
+                                width: parent.width
+                                height: 22
+                                radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                color: echoCol.e.direct ? Qt.alpha(drawer.theme.accent, 0.16) : drawer.theme.graphBg
+                                border.width: 1
+                                border.color: echoCol.e.direct ? Qt.alpha(drawer.theme.accent, 0.65) : drawer.theme.drawerCardEdge
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: drawer.t("voice.echo.direct", "Прямой сигнал") + ": "
+                                          + (echoCol.e.direct ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл."))
+                                    color: echoCol.e.direct ? drawer.theme.accent : drawer.theme.drawerDim
+                                    font.family: drawer.theme.fontUi
+                                    font.pixelSize: drawer.ts - 2
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: drawer.isFull
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: drawer.sendPatch([["echo.direct", echoCol.e.direct ? "off" : "on"]])
+                                }
+                            }
                         }
                     }
                 }
@@ -670,45 +750,84 @@ Drawer {
                 onBadgeClicked: drawer.sendPatch([["reverb.on", drawer.fx.reverb.on ? "off" : "on"]])
 
                 Item {
-                    Column {
-                        width: parent.width
-                        spacing: 3
-                        readonly property var r: drawer.fx.reverb
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.reverb.dry", "Сухой")
-                            value: Math.round(parent.r.dry || 0) + "%"
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 200; step: 2
-                            rawValue: parent.r.dry || 0; fraction: rawValue / 200
-                            onValueCommitted: v => drawer.sendPatch([["reverb.dry", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.reverb.wet", "Обработанный")
-                            value: Math.round(parent.r.wet || 0) + "%"
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 200; step: 2
-                            rawValue: parent.r.wet || 0; fraction: rawValue / 200
-                            onValueCommitted: v => drawer.sendPatch([["reverb.wet", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.reverb.room", "Комната")
-                            value: Math.round(parent.r.room || 0) + "%"
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 100; step: 1
-                            rawValue: parent.r.room || 0; fraction: rawValue / 100
-                            onValueCommitted: v => drawer.sendPatch([["reverb.room", Math.round(v)]])
-                        }
-                        ParamRow {
-                            theme: drawer.theme; width: parent.width
-                            label: drawer.t("voice.reverb.damp", "Демпфирование")
-                            value: Math.round(parent.r.damp || 0) + "%"
-                            interactive: drawer.isFull
-                            minVal: 0; maxVal: 100; step: 1
-                            rawValue: parent.r.damp || 0; fraction: rawValue / 100
-                            onValueCommitted: v => drawer.sendPatch([["reverb.damp", Math.round(v)]])
+                    Flickable {
+                        anchors.fill: parent
+                        contentWidth: width
+                        contentHeight: revCol.implicitHeight
+                        clip: true
+                        Column {
+                            id: revCol
+                            width: parent.width
+                            spacing: 3
+                            readonly property var r: drawer.fx.reverb
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.reverb.dry", "Сухой")
+                                value: Math.round(parent.r.dry || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 200; step: 2
+                                rawValue: parent.r.dry || 0; fraction: rawValue / 200
+                                onValueCommitted: v => drawer.sendPatch([["reverb.dry", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.reverb.wet", "Обработанный")
+                                value: Math.round(parent.r.wet || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 200; step: 2
+                                rawValue: parent.r.wet || 0; fraction: rawValue / 200
+                                onValueCommitted: v => drawer.sendPatch([["reverb.wet", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.reverb.room", "Комната")
+                                value: Math.round(parent.r.room || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.r.room || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["reverb.room", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.reverb.damp", "Демпфирование")
+                                value: Math.round(parent.r.damp || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.r.damp || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["reverb.damp", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.reverb.width", "Ширина")
+                                value: Math.round(parent.r.width || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.r.width || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["reverb.width", Math.round(v)]])
+                            }
+                            Rectangle {
+                                objectName: "reverbMonoToggle"
+                                width: parent.width
+                                height: 22
+                                radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                color: revCol.r.mono ? Qt.alpha(drawer.theme.accent, 0.16) : drawer.theme.graphBg
+                                border.width: 1
+                                border.color: revCol.r.mono ? Qt.alpha(drawer.theme.accent, 0.65) : drawer.theme.drawerCardEdge
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: drawer.t("voice.reverb.mono", "Моно") + ": "
+                                          + (revCol.r.mono ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл."))
+                                    color: revCol.r.mono ? drawer.theme.accent : drawer.theme.drawerDim
+                                    font.family: drawer.theme.fontUi
+                                    font.pixelSize: drawer.ts - 2
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: drawer.isFull
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: drawer.sendPatch([["reverb.mono", revCol.r.mono ? "off" : "on"]])
+                                }
+                            }
                         }
                     }
                 }
@@ -728,14 +847,93 @@ Drawer {
                 onBadgeClicked: drawer.sendPatch([["plate.on", drawer.fx.plate.on ? "off" : "on"]])
 
                 Item {
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("voice.plate.wet", "Баланс")
-                        value: Math.round(drawer.fx.plate.wet || 0) + "%"
-                        interactive: drawer.isFull
-                        minVal: 0; maxVal: 200; step: 2
-                        rawValue: drawer.fx.plate.wet || 0; fraction: rawValue / 200
-                        onValueCommitted: v => drawer.sendPatch([["plate.wet", Math.round(v)]])
+                    Flickable {
+                        anchors.fill: parent
+                        contentWidth: width
+                        contentHeight: plateCol.implicitHeight
+                        clip: true
+                        Column {
+                            id: plateCol
+                            width: parent.width
+                            spacing: 2
+                            readonly property var p: drawer.fx.plate
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.wet", "Баланс")
+                                value: Math.round(parent.p.wet || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 200; step: 2
+                                rawValue: parent.p.wet || 0; fraction: rawValue / 200
+                                onValueCommitted: v => drawer.sendPatch([["plate.wet", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.predelay", "Предзадержка")
+                                value: Math.round(parent.p.predelay || 0) + " " + drawer.t("eq.unit.ms", "мс")
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.p.predelay || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["plate.predelay", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.decay", "Затухание")
+                                value: Math.round(parent.p.decay || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.p.decay || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["plate.decay", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.damp", "Демпфирование")
+                                value: Math.round(parent.p.damp || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.p.damp || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["plate.damp", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.highcut", "Срез ВЧ")
+                                value: Math.round(parent.p.highcut || 0) + " " + drawer.t("eq.unit.hz", "Гц")
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 20000; step: 100
+                                rawValue: parent.p.highcut || 0; fraction: rawValue / 20000
+                                onValueCommitted: v => drawer.sendPatch([["plate.highcut", Math.round(v)]])
+                            }
+                            ParamRow {
+                                theme: drawer.theme; width: parent.width
+                                label: drawer.t("voice.plate.diffusion", "Диффузия")
+                                value: Math.round(parent.p.diffusion || 0) + "%"
+                                interactive: drawer.isFull
+                                minVal: 0; maxVal: 100; step: 1
+                                rawValue: parent.p.diffusion || 0; fraction: rawValue / 100
+                                onValueCommitted: v => drawer.sendPatch([["plate.diffusion", Math.round(v)]])
+                            }
+                            Rectangle {
+                                width: parent.width
+                                height: 22
+                                radius: drawer.theme.uiRadius === 0 ? 0 : 4
+                                color: plateCol.p.mod ? Qt.alpha(drawer.theme.accent, 0.16) : drawer.theme.graphBg
+                                border.width: 1
+                                border.color: plateCol.p.mod ? Qt.alpha(drawer.theme.accent, 0.65) : drawer.theme.drawerCardEdge
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: drawer.t("voice.plate.mod", "Модуляция") + ": "
+                                          + (plateCol.p.mod ? drawer.t("common.on", "Вкл.") : drawer.t("common.off", "Выкл."))
+                                    color: plateCol.p.mod ? drawer.theme.accent : drawer.theme.drawerDim
+                                    font.family: drawer.theme.fontUi
+                                    font.pixelSize: drawer.ts - 2
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: drawer.isFull
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: drawer.sendPatch([["plate.mod", plateCol.p.mod ? 0 : 1]])
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -810,12 +1008,18 @@ Drawer {
                 onBadgeClicked: drawer.sendPatch([["pitch.on", drawer.fx.pitch.on ? "off" : "on"]])
 
                 Item {
-                    Text {
-                        text: drawer.st(drawer.fx.pitch.semitones || 0)
-                        color: drawer.theme.drawerText
-                        font.family: drawer.theme.fontValue
-                        font.pixelSize: drawer.ts
-                        font.bold: true
+                    ParamRow {
+                        objectName: "pitchSemitonesRow"
+                        theme: drawer.theme
+                        width: parent.width
+                        label: drawer.t("voice.pitch.semitones", "Полутоны")
+                        value: drawer.st(drawer.fx.pitch.semitones || 0)
+                        interactive: drawer.isFull
+                        minVal: -12; maxVal: 12; step: 0.5
+                        rawValue: Number(drawer.fx.pitch.semitones || 0)
+                        fraction: Math.max(0, Math.min(1, (rawValue + 12) / 24))
+                        centre: 0.5
+                        onValueCommitted: v => drawer.sendPatch([["pitch.semitones", Math.round(v * 2) / 2]])
                     }
                 }
             }

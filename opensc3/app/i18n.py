@@ -298,6 +298,9 @@ STRINGS: dict[str, dict[str, str]] = {
     "voice.howling.mode.0": {"ru": "Выкл.", "en": "Off"},
     "voice.howling.mode.1": {"ru": "Точный", "en": "Fine"},
     "voice.howling.mode.2": {"ru": "Отладка", "en": "Debug"},
+    "drc.band": {"ru": "Полоса", "en": "Band"},
+    "voice.vc_classic": {"ru": "Classic (0x87)", "en": "Classic (0x87)"},
+    "voice.vc_pro": {"ru": "Pro (0x88)", "en": "Pro (0x88)"},
     "voice.card.reverb": {"ru": "Реверб", "en": "Reverb"},
     "voice.card.plate": {"ru": "Пластина", "en": "Plate"},
     "voice.card.freqshift": {"ru": "Сдвиг Гц", "en": "Freq shift"},
@@ -453,6 +456,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "Reapply profile when turned off",
     },
     "settings.daemon.ab_slot_b": {"ru": "Профиль для слота B", "en": "A/B slot B profile"},
+    "settings.daemon.active_profile": {"ru": "Активный профиль", "en": "Active profile"},
+    "settings.daemon.active_none": {"ru": "Не задан", "en": "None"},
+    "settings.daemon.clear": {"ru": "Сбросить", "en": "Clear"},
+    "settings.obs.port_invalid": {
+        "ru": "Укажите порт от 1024 до 65535",
+        "en": "Enter a port between 1024 and 65535",
+    },
     "settings.obs.enabled": {"ru": "Интеграция с OBS", "en": "OBS integration"},
     "settings.obs.overlay_ws_enabled": {
         "ru": "Локальный WebSocket оверлея",
@@ -463,8 +473,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "settings.obs.copy_url": {"ru": "Копировать URL", "en": "Copy URL"},
     "settings.obs.copied": {"ru": "Скопировано", "en": "Copied"},
     "settings.obs.overlay_hint": {
-        "ru": "Параметры: ?theme=transparent|dark|light&compact=1&lang=ru|en&meter=0|1",
-        "en": "Query options: ?theme=transparent|dark|light&compact=1&lang=en|ru&meter=0|1",
+        "ru": "Параметры: ?theme=transparent|dark|light|auto&compact=1&lang=ru|en&meter=0|1&dsp=1&out=1&hide_when_ok=1",
+        "en": "Query options: ?theme=transparent|dark|light|auto&compact=1&lang=en|ru&meter=0|1&dsp=1&out=1&hide_when_ok=1",
     },
     "settings.obs.live_status": {"ru": "Статус эфира: {status}", "en": "Live status: {status}"},
     "settings.pipewire.companion_node": {
@@ -487,6 +497,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "ru": "Подписи на виртуальном корпусе всегда совпадают с маркировкой SC3 (English).",
         "en": "Panel silkscreen labels always match the physical SC3 chassis (English).",
     },
+    "settings.ui.diagnostics": {"ru": "Диагностика", "en": "Diagnostics"},
+    "settings.ui.copy_diag": {"ru": "Копировать сводку", "en": "Copy summary"},
+    "settings.ui.diag_copied": {"ru": "Сводка скопирована", "en": "Summary copied"},
 
     # --- Меню и подсказки трея ---
     "tray.show": {"ru": "Показать окно", "en": "Show window"},

@@ -12,12 +12,29 @@ Item {
 
     property string wsPortDraft: ""
     property string companionDraft: ""
+    property string wsPortError: ""
     property bool urlCopied: false
+    property bool diagCopied: false
 
     Timer {
         id: copiedTimer
         interval: 1800
         onTriggered: dlg.urlCopied = false
+    }
+    Timer {
+        id: diagCopiedTimer
+        interval: 1800
+        onTriggered: dlg.diagCopied = false
+    }
+
+    Connections {
+        target: dlg.sc3
+        function onConfigChanged() {
+            if (!wsPortBox.activeFocus)
+                dlg.wsPortDraft = String(dlg.cfg("obs", "overlay_ws_port", 4466));
+            if (!pwNodeBox.activeFocus)
+                dlg.companionDraft = String(dlg.cfg("pipewire", "companion_filter_node", ""));
+        }
     }
 
     function t(k, fallback) {
@@ -56,9 +73,14 @@ Item {
     readonly property int cpuCeil: Number(cfg("safety", "cpu_ceiling_pct", 92))
     readonly property int ramCeil: Number(cfg("safety", "ram_ceiling_pct", 88))
     readonly property string applyMode: String(cfg("safety", "apply_mode", "auto_debounced"))
+    readonly property int pollMs: Number(cfg("polling", "interval_ms", 500))
     readonly property string bgMode: String(cfg("polling", "background_mode", "off"))
+    readonly property string activeProf: String(cfg("profiles", "active", ""))
     readonly property bool hotplugApply: Boolean(cfg("profiles", "auto_apply_on_hotplug", true))
+    readonly property int hotplugSettleMs: Number(cfg("profiles", "hotplug_settle_ms", 1500))
     readonly property string btnOverwrite: String(cfg("profiles", "on_button_overwrite", "notify"))
+    readonly property string abSlotB: String(cfg("profiles", "ab_slot_b", "factory"))
+    readonly property var abSlotChoices: ["factory", "clean", "podcast", "stream", "radio", "studio"]
     readonly property bool wsEnabled: Boolean(cfg("obs", "overlay_ws_enabled", false))
     readonly property bool warnDouble: Boolean(cfg("pipewire", "warn_double_processing", true))
     readonly property string curLang: sc3.lang || String(cfg("ui", "language", "ru"))
@@ -312,53 +334,109 @@ Item {
             }
 
             // Tab 2: Daemon
-            Column {
+            Flickable {
                 visible: dlg.activeTab === "daemon"
-                x: 16; y: 12; width: parent.width - 32
-                spacing: 4
+                x: 16; y: 12; width: parent.width - 32; height: parent.height - 24
+                contentWidth: width
+                contentHeight: daemonCol.implicitHeight
+                clip: true
 
-                SettingRow {
-                    label: dlg.t("settings.daemon.status", "Состояние службы")
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: dlg.sc3.daemonConnected
-                              ? dlg.t("settings.daemon.connected", "Подключена")
-                              : dlg.t("settings.daemon.disconnected", "Не подключена")
-                        color: dlg.sc3.daemonConnected ? dlg.theme.statusOk : dlg.theme.menuDim
-                        font.family: dlg.theme.fontUi; font.pixelSize: dlg.ts; font.bold: true
+                Column {
+                    id: daemonCol
+                    width: parent.width
+                    spacing: 4
+
+                    SettingRow {
+                        label: dlg.t("settings.daemon.status", "Состояние службы")
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: dlg.sc3.daemonConnected
+                                  ? dlg.t("settings.daemon.connected", "Подключена")
+                                  : dlg.t("settings.daemon.disconnected", "Не подключена")
+                            color: dlg.sc3.daemonConnected ? dlg.theme.statusOk : dlg.theme.menuDim
+                            font.family: dlg.theme.fontUi; font.pixelSize: dlg.ts; font.bold: true
+                        }
                     }
-                }
-                SettingRow {
-                    label: dlg.t("settings.daemon.background_mode", "Фоновый режим")
-                    OptBtn {
-                        text: dlg.t("settings.daemon.background_mode.off", "Выкл.")
-                        sel: dlg.bgMode === "off"
-                        onClicked: dlg.patchCfg("polling", "background_mode", "off")
+                    SettingRow {
+                        label: dlg.t("settings.daemon.poll_interval", "Интервал опроса (мс)")
+                        OptBtn { implicitWidth: 28; text: "−"; onClicked: dlg.patchCfg("polling", "interval_ms", Math.max(500, dlg.pollMs - 250)) }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 58; horizontalAlignment: Text.AlignHCenter
+                            text: dlg.pollMs + " ms"
+                            color: dlg.theme.menuText; font.family: dlg.theme.fontValue; font.pixelSize: dlg.ts - 1; font.bold: true
+                        }
+                        OptBtn { implicitWidth: 28; text: "+"; onClicked: dlg.patchCfg("polling", "interval_ms", Math.min(10000, dlg.pollMs + 250)) }
                     }
-                    OptBtn {
-                        text: dlg.t("settings.daemon.background_mode.drift_only", "Дрейф")
-                        sel: dlg.bgMode === "drift_only"
-                        onClicked: dlg.patchCfg("polling", "background_mode", "drift_only")
+                    SettingRow {
+                        label: dlg.t("settings.daemon.background_mode", "Фоновый режим")
+                        OptBtn {
+                            text: dlg.t("settings.daemon.background_mode.off", "Выкл.")
+                            sel: dlg.bgMode === "off"
+                            onClicked: dlg.patchCfg("polling", "background_mode", "off")
+                        }
+                        OptBtn {
+                            text: dlg.t("settings.daemon.background_mode.drift_only", "Дрейф")
+                            sel: dlg.bgMode === "drift_only"
+                            onClicked: dlg.patchCfg("polling", "background_mode", "drift_only")
+                        }
                     }
-                }
-                SettingRow {
-                    label: dlg.t("settings.daemon.auto_apply_hotplug", "Автоприменение при подключении")
-                    ToggleBtn {
-                        checked: dlg.hotplugApply
-                        onToggled: dlg.patchCfg("profiles", "auto_apply_on_hotplug", !dlg.hotplugApply)
+                    SettingRow {
+                        label: dlg.t("settings.daemon.active_profile", "Активный профиль")
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: dlg.activeProf !== "" ? dlg.activeProf : dlg.t("settings.daemon.active_none", "Не задан")
+                            color: dlg.activeProf !== "" ? dlg.theme.accent : dlg.theme.menuDim
+                            font.family: dlg.theme.fontValue; font.pixelSize: dlg.ts - 1
+                        }
+                        OptBtn {
+                            visible: dlg.activeProf !== ""
+                            text: dlg.t("settings.daemon.clear", "Сбросить")
+                            onClicked: dlg.patchCfg("profiles", "active", "")
+                        }
                     }
-                }
-                SettingRow {
-                    label: dlg.t("settings.daemon.on_button_overwrite", "При перезаписи кнопкой на корпусе")
-                    OptBtn {
-                        text: dlg.t("settings.daemon.on_button_overwrite.notify", "Уведомить")
-                        sel: dlg.btnOverwrite === "notify"
-                        onClicked: dlg.patchCfg("profiles", "on_button_overwrite", "notify")
+                    SettingRow {
+                        label: dlg.t("settings.daemon.ab_slot_b", "Профиль для слота B")
+                        OptBtn {
+                            objectName: "settingsAbSlotBBtn"
+                            text: dlg.abSlotB
+                            onClicked: {
+                                const idx = dlg.abSlotChoices.indexOf(dlg.abSlotB);
+                                const next = dlg.abSlotChoices[(idx + 1) % dlg.abSlotChoices.length];
+                                dlg.patchCfg("profiles", "ab_slot_b", next);
+                            }
+                        }
                     }
-                    OptBtn {
-                        text: dlg.t("settings.daemon.on_button_overwrite.reapply_on_off", "Вернуть профиль")
-                        sel: dlg.btnOverwrite === "reapply_on_off"
-                        onClicked: dlg.patchCfg("profiles", "on_button_overwrite", "reapply_on_off")
+                    SettingRow {
+                        label: dlg.t("settings.daemon.auto_apply_hotplug", "Автоприменение при подключении")
+                        ToggleBtn {
+                            checked: dlg.hotplugApply
+                            onToggled: dlg.patchCfg("profiles", "auto_apply_on_hotplug", !dlg.hotplugApply)
+                        }
+                    }
+                    SettingRow {
+                        label: dlg.t("settings.daemon.hotplug_settle", "Пауза после подключения (мс)")
+                        OptBtn { implicitWidth: 28; text: "−"; onClicked: dlg.patchCfg("profiles", "hotplug_settle_ms", Math.max(500, dlg.hotplugSettleMs - 250)) }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 64; horizontalAlignment: Text.AlignHCenter
+                            text: dlg.hotplugSettleMs + " ms"
+                            color: dlg.theme.menuText; font.family: dlg.theme.fontValue; font.pixelSize: dlg.ts - 1; font.bold: true
+                        }
+                        OptBtn { implicitWidth: 28; text: "+"; onClicked: dlg.patchCfg("profiles", "hotplug_settle_ms", Math.min(10000, dlg.hotplugSettleMs + 250)) }
+                    }
+                    SettingRow {
+                        label: dlg.t("settings.daemon.on_button_overwrite", "При перезаписи кнопкой на корпусе")
+                        OptBtn {
+                            text: dlg.t("settings.daemon.on_button_overwrite.notify", "Уведомить")
+                            sel: dlg.btnOverwrite === "notify"
+                            onClicked: dlg.patchCfg("profiles", "on_button_overwrite", "notify")
+                        }
+                        OptBtn {
+                            text: dlg.t("settings.daemon.on_button_overwrite.reapply_on_off", "Вернуть профиль")
+                            sel: dlg.btnOverwrite === "reapply_on_off"
+                            onClicked: dlg.patchCfg("profiles", "on_button_overwrite", "reapply_on_off")
+                        }
                     }
                 }
             }
@@ -408,11 +486,22 @@ Item {
                         primary: true
                         text: dlg.t("common.save", "Сохранить")
                         onClicked: {
-                            const port = parseInt(dlg.wsPortDraft, 10);
-                            if (!isNaN(port) && port >= 1024 && port <= 65535)
-                                dlg.patchCfg("obs", "overlay_ws_port", port);
+                            const port = Number(dlg.wsPortDraft.trim());
+                            if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+                                dlg.wsPortError = dlg.t("settings.obs.port_invalid", "Укажите порт от 1024 до 65535");
+                                return;
+                            }
+                            dlg.wsPortError = "";
+                            dlg.patchCfg("obs", "overlay_ws_port", port);
                         }
                     }
+                }
+                Text {
+                    visible: dlg.wsPortError !== ""
+                    text: dlg.wsPortError
+                    color: dlg.theme.onAir
+                    font.family: dlg.theme.fontUi
+                    font.pixelSize: dlg.ts - 2
                 }
                 SettingRow {
                     label: dlg.t("settings.obs.overlay_url", "URL оверлея (Browser Source)")
@@ -540,7 +629,6 @@ Item {
                         sel: dlg.curLang === "ru"
                         onClicked: {
                             if (dlg.sc3 && dlg.sc3.setLanguage) dlg.sc3.setLanguage("ru");
-                            dlg.patchCfg("ui", "language", "ru");
                         }
                     }
                     OptBtn {
@@ -548,7 +636,6 @@ Item {
                         sel: dlg.curLang === "en"
                         onClicked: {
                             if (dlg.sc3 && dlg.sc3.setLanguage) dlg.sc3.setLanguage("en");
-                            dlg.patchCfg("ui", "language", "en");
                         }
                     }
                 }
@@ -557,6 +644,59 @@ Item {
                     ToggleBtn {
                         checked: dlg.closeTray
                         onToggled: dlg.patchCfg("ui", "close_to_tray", !dlg.closeTray)
+                    }
+                }
+                Rectangle {
+                    width: parent.width
+                    height: diagCol.implicitHeight + 16
+                    radius: 5
+                    color: dlg.theme.graphBg
+                    border.width: 1
+                    border.color: dlg.theme.drawerCardEdge
+                    Column {
+                        id: diagCol
+                        x: 12; y: 8; width: parent.width - 24; spacing: 6
+                        readonly property string diagText:
+                            "mode=" + (dlg.sc3.daemonConnected ? "ipc" : "direct")
+                            + " link=" + (dlg.sc3.connected ? "connected" : "offline")
+                            + " live=" + dlg.sc3.live
+                            + " tier=" + dlg.curTier
+                            + " cpu=" + (dlg.sc3.dspLoadPct >= 0 ? dlg.sc3.dspLoadPct + "%" : "?")
+                            + " ram=" + (dlg.sc3.dspRamPct >= 0 ? dlg.sc3.dspRamPct + "%" : "?")
+                            + " pw=" + (dlg.sc3.audioPresent ? "ok" : "none")
+                        Row {
+                            width: parent.width
+                            spacing: 8
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: dlg.t("settings.ui.diagnostics", "Диагностика")
+                                color: dlg.theme.menuText
+                                font.family: dlg.theme.fontUi
+                                font.pixelSize: dlg.ts - 1
+                                font.bold: true
+                            }
+                            Item { width: 1; height: 1 }
+                            OptBtn {
+                                objectName: "copyDiagnosticsBtn"
+                                implicitHeight: 24
+                                text: dlg.diagCopied
+                                    ? dlg.t("settings.ui.diag_copied", "Сводка скопирована")
+                                    : dlg.t("settings.ui.copy_diag", "Копировать сводку")
+                                onClicked: {
+                                    if (dlg.sc3 && dlg.sc3.copyText) dlg.sc3.copyText(diagCol.diagText);
+                                    dlg.diagCopied = true;
+                                    diagCopiedTimer.restart();
+                                }
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: diagCol.diagText
+                            color: dlg.theme.menuDim
+                            font.family: dlg.theme.fontValue
+                            font.pixelSize: dlg.ts - 2
+                        }
                     }
                 }
                 Text {

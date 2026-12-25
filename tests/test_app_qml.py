@@ -918,6 +918,60 @@ class Track2DInteractive(unittest.TestCase):
                 close()
             self.assertEqual(qml.problems, [])
 
+    def test_milestone3_settings_and_dsp_controls(self):
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "mic"')
+            try:
+                self.assertIsNotNone(self._find_item(root, "eqPregainRow"))
+                # Switch to Monitor tab
+                mon_tab = self._find_item(root, "micTab-mon")
+                if mon_tab is not None:
+                    self._click_item(win, mon_tab)
+                    spin(0.03)
+                    self.assertIsNotNone(self._find_item(root, "monEqPregainRow"))
+                    self.assertIsNotNone(self._find_item(root, "recEqPregainRow"))
+                    band_m = self._find_item(root, "drcBandBtn-M")
+                    if band_m is not None:
+                        self._click_item(win, band_m)
+                        spin(0.02)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window('section: "voice"')
+            try:
+                sc3.setProperty("writeTier", "dsp_full")
+                spin(0.03)
+                for obj in ("echoDirectToggle", "reverbMonoToggle", "pitchSemitonesRow"):
+                    item = self._find_item(root, obj)
+                    if item is not None:
+                        self.assertGreater(item.width(), 0, obj)
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window("settingsDialogOpen: true")
+            try:
+                daemon_tab = self._find_item(root, "settingsTab-daemon")
+                self._click_item(win, daemon_tab)
+                spin(0.02)
+                ab_btn = self._find_item(root, "settingsAbSlotBBtn")
+                self.assertIsNotNone(ab_btn)
+                self._click_item(win, ab_btn)
+                ui_tab = self._find_item(root, "settingsTab-ui")
+                self._click_item(win, ui_tab)
+                spin(0.02)
+                diag_btn = self._find_item(root, "copyDiagnosticsBtn")
+                self.assertIsNotNone(diag_btn)
+                self._click_item(win, diag_btn)
+                events = sc3.property("log").toVariant()
+                self.assertTrue(any(e.get("fn") == "copyText" for e in events))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
 
 if __name__ == "__main__":
     unittest.main()

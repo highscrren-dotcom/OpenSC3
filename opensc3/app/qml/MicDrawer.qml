@@ -9,6 +9,7 @@ Drawer {
     required property QtObject sc3
     property string activeTab: "pc"    // "pc" | "mon" | "hw"
     property int selectedSlot: -1      // 1..10 in active EQ
+    property int drcBand: 0            // 0 = L, 1 = M, 2 = H in DRC monitor card
     property var eqDraftBands: null    // local 60 FPS preview while dragging EqGraph
     property var monEqDraftBands: null
     property var recEqDraftBands: null
@@ -379,7 +380,7 @@ Drawer {
                     editable: drawer.canWriteSafe
                     spectrum: drawer.sc3.rtaEnabled ? (drawer.sc3.rtaBins || []) : []
                     width: parent.width
-                    height: 128
+                    height: 112
                     onBandSelected: slotN => drawer.selectedSlot = slotN
                     onBandEdited: (slotN, freq, gain, q) => {
                         const base = drawer.eqDraftBands !== null ? drawer.eqDraftBands : drawer.eqData.bands;
@@ -407,11 +408,11 @@ Drawer {
                 // 10-slot chip grid
                 Grid {
                     id: slotGrid
-                    y: 136
+                    y: 118
                     width: parent.width
                     columns: 5
                     columnSpacing: 6
-                    rowSpacing: 6
+                    rowSpacing: 5
                     readonly property real cw: (width - 4 * columnSpacing) / 5
                     Repeater {
                         model: drawer.eqData.slots
@@ -421,7 +422,7 @@ Drawer {
                             readonly property var slot: modelData
                             readonly property bool sel: drawer.selectedSlot === slot.n
                             width: slotGrid.cw
-                            height: 44
+                            height: 40
                             radius: drawer.theme.uiRadius === 0 ? 0 : 5
                             color: sel ? Qt.alpha(drawer.theme.accent, 0.16)
                                  : slot.on ? Qt.alpha(drawer.theme.accent, 0.08) : "transparent"
@@ -466,9 +467,9 @@ Drawer {
 
                 // Inline band editor bar
                 Rectangle {
-                    y: 238
+                    y: 209
                     width: parent.width
-                    height: 44
+                    height: 40
                     radius: drawer.theme.uiRadius === 0 ? 0 : 5
                     color: drawer.theme.graphBg
                     border.width: 1
@@ -635,6 +636,22 @@ Drawer {
                             }
                         }
                     }
+                }
+
+                // Voice EQ pregain (0xA2[1], -12..+6 dB) — completes 100% Tier 1 (dsp_safe) coverage
+                ParamRow {
+                    objectName: "eqPregainRow"
+                    y: 254
+                    theme: drawer.theme
+                    width: parent.width
+                    label: drawer.t("eq.pregain", "Предусиление")
+                    value: drawer.dB(drawer.eqData.pregainDb || 0)
+                    interactive: drawer.canWriteSafe
+                    minVal: -12; maxVal: 6; step: 0.5
+                    rawValue: Number(drawer.eqData.pregainDb || 0)
+                    fraction: Math.max(0, Math.min(1, (rawValue + 12) / 18))
+                    centre: 12 / 18
+                    onValueCommitted: v => drawer.commitParams([["eq.pregain", Math.round(v * 2) / 2]])
                 }
             }
         }
@@ -1041,7 +1058,7 @@ Drawer {
                 EqGraph {
                     theme: drawer.theme
                     width: parent.width
-                    height: 185
+                    height: 170
                     bands: drawer.monEqDraftBands !== null ? drawer.monEqDraftBands : drawer.monEqData.bands
                     editable: drawer.canWriteFull
                     onBandEdited: (slotN, freq, gain, q) => {
@@ -1066,8 +1083,22 @@ Drawer {
                     }
                     onSlotAdded: (freq, gain) => drawer.addBandAt(drawer.monEqData, "mon_eq", freq, gain)
                 }
+                ParamRow {
+                    objectName: "monEqPregainRow"
+                    y: 178
+                    theme: drawer.theme
+                    width: parent.width
+                    label: drawer.t("eq.pregain", "Предусиление")
+                    value: drawer.dB(drawer.monEqData.pregainDb || 0)
+                    interactive: drawer.canWriteFull
+                    minVal: -12; maxVal: 6; step: 0.5
+                    rawValue: Number(drawer.monEqData.pregainDb || 0)
+                    fraction: Math.max(0, Math.min(1, (rawValue + 12) / 18))
+                    centre: 12 / 18
+                    onValueCommitted: v => drawer.commitParams([["mon_eq.pregain", Math.round(v * 2) / 2]])
+                }
                 Text {
-                    y: 202
+                    y: 222
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: drawer.canWriteFull
@@ -1093,88 +1124,160 @@ Drawer {
             onBadgeClicked: drawer.commitParams([["drc_mon.on", drawer.drcMonData.on === false ? "on" : "off"]])
 
             Item {
-                Column {
+                Row {
+                    id: drcBandBar
                     width: parent.width
                     spacing: 4
-                    readonly property var d: drawer.drcMonData
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.fc", "Частота раздела")
-                        value: drawer.fmtHz(parent.d.fc || 0)
-                        interactive: drawer.canWriteFull
-                        minVal: 100; maxVal: 10000; step: 50
-                        rawValue: parent.d.fc || 0
-                        fraction: Math.max(0, Math.min(1, rawValue / 10000))
-                        onValueCommitted: v => drawer.commitParams([["drc_mon.fc", Math.round(v)]])
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: drawer.t("drc.band", "Полоса")
+                        color: drawer.theme.drawerDim
+                        font.family: drawer.theme.fontUi
+                        font.pixelSize: drawer.ts - 2
                     }
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.threshold", "Порог") + " (L)"
-                        value: drawer.dB(parent.d.threshold && parent.d.threshold.length ? parent.d.threshold[0] : -20)
-                        interactive: drawer.canWriteFull
-                        minVal: -80; maxVal: 0; step: 1
-                        rawValue: parent.d.threshold && parent.d.threshold.length ? parent.d.threshold[0] : -20
-                        fraction: (rawValue + 80) / 80
-                        onValueCommitted: v => {
-                            const arr = (parent.d.threshold || [-20, -20, -20]).slice(0, 3);
-                            arr[0] = Math.round(v);
-                            drawer.commitParams([["drc_mon.threshold", arr]]);
+                    Repeater {
+                        model: [{ i: 0, label: "L" }, { i: 1, label: "M" }, { i: 2, label: "H" }]
+                        delegate: SmallBtn {
+                            required property var modelData
+                            objectName: "drcBandBtn-" + modelData.label
+                            implicitWidth: 28
+                            activeBtn: drawer.drcBand === modelData.i
+                            text: modelData.label
+                            onClicked: drawer.drcBand = modelData.i
                         }
                     }
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.ratio", "Степень сжатия") + " (L)"
-                        value: Math.round(parent.d.ratio && parent.d.ratio.length ? parent.d.ratio[0] : 2) + ":1"
-                        interactive: drawer.canWriteFull
-                        minVal: 1; maxVal: 20; step: 1
-                        rawValue: parent.d.ratio && parent.d.ratio.length ? parent.d.ratio[0] : 2
-                        fraction: (rawValue - 1) / 19
-                        onValueCommitted: v => {
-                            const arr = (parent.d.ratio || [2, 2, 2]).slice(0, 3);
-                            arr[0] = Math.round(v);
-                            drawer.commitParams([["drc_mon.ratio", arr]]);
+                }
+                Flickable {
+                    y: 28
+                    width: parent.width
+                    height: parent.height - 54
+                    contentWidth: width
+                    contentHeight: drcCol.implicitHeight
+                    clip: true
+                    Column {
+                        id: drcCol
+                        width: parent.width
+                        spacing: 3
+                        readonly property var d: drawer.drcMonData
+                        readonly property int bi: drawer.drcBand
+                        readonly property string bTag: bi === 0 ? "L" : bi === 1 ? "M" : "H"
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.fc", "Частота раздела")
+                            value: drawer.fmtHz(parent.d.fc || 0)
+                            interactive: drawer.canWriteFull
+                            minVal: 100; maxVal: 10000; step: 50
+                            rawValue: parent.d.fc || 0
+                            fraction: Math.max(0, Math.min(1, rawValue / 10000))
+                            onValueCommitted: v => drawer.commitParams([["drc_mon.fc", Math.round(v)]])
                         }
-                    }
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.attack", "Атака") + " (L)"
-                        value: Math.round(parent.d.attack && parent.d.attack.length ? parent.d.attack[0] : 10) + " " + drawer.t("eq.unit.ms", "мс")
-                        interactive: drawer.canWriteFull
-                        minVal: 1; maxVal: 500; step: 1
-                        rawValue: parent.d.attack && parent.d.attack.length ? parent.d.attack[0] : 10
-                        fraction: rawValue / 500
-                        onValueCommitted: v => {
-                            const arr = (parent.d.attack || [10, 10, 10]).slice(0, 3);
-                            arr[0] = Math.round(v);
-                            drawer.commitParams([["drc_mon.attack", arr]]);
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.mode", "Режим")
+                            value: String(parent.d.mode || 0)
+                            interactive: drawer.canWriteFull
+                            minVal: 0; maxVal: 4; step: 1
+                            rawValue: parent.d.mode || 0
+                            fraction: Math.max(0, Math.min(1, rawValue / 4))
+                            onValueCommitted: v => drawer.commitParams([["drc_mon.mode", Math.round(v)]])
                         }
-                    }
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.release", "Спад") + " (L)"
-                        value: Math.round(parent.d.release && parent.d.release.length ? parent.d.release[0] : 100) + " " + drawer.t("eq.unit.ms", "мс")
-                        interactive: drawer.canWriteFull
-                        minVal: 10; maxVal: 2000; step: 10
-                        rawValue: parent.d.release && parent.d.release.length ? parent.d.release[0] : 100
-                        fraction: rawValue / 2000
-                        onValueCommitted: v => {
-                            const arr = (parent.d.release || [100, 100, 100]).slice(0, 3);
-                            arr[0] = Math.round(v);
-                            drawer.commitParams([["drc_mon.release", arr]]);
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: "Q (" + parent.bTag + ")"
+                            value: Number(parent.d.q && parent.d.q.length > parent.bi ? parent.d.q[parent.bi] : 0.7).toFixed(2)
+                            interactive: drawer.canWriteFull
+                            minVal: 0.3; maxVal: 8.0; step: 0.1
+                            rawValue: parent.d.q && parent.d.q.length > parent.bi ? parent.d.q[parent.bi] : 0.7
+                            fraction: Math.max(0, Math.min(1, (rawValue - 0.3) / 7.7))
+                            onValueCommitted: v => {
+                                const arr = (parent.d.q || [0.7, 0.7, 0.7]).slice(0, 3);
+                                arr[parent.bi] = Math.round(v * 100) / 100;
+                                drawer.commitParams([["drc_mon.q", arr]]);
+                            }
                         }
-                    }
-                    ParamRow {
-                        theme: drawer.theme; width: parent.width
-                        label: drawer.t("drc.pregain1", "Подъём 1")
-                        value: drawer.dB(parent.d.pregain && parent.d.pregain.length && parent.d.pregain[0] !== null ? parent.d.pregain[0] : 0)
-                        interactive: drawer.canWriteFull
-                        minVal: -20; maxVal: 6; step: 0.5
-                        rawValue: parent.d.pregain && parent.d.pregain.length && parent.d.pregain[0] !== null ? parent.d.pregain[0] : 0
-                        fraction: (rawValue + 20) / 26
-                        centre: 20 / 26
-                        onValueCommitted: v => {
-                            const p2 = parent.d.pregain && parent.d.pregain.length > 1 && parent.d.pregain[1] !== null ? parent.d.pregain[1] : 0;
-                            drawer.commitParams([["drc_mon.pregain", [Math.round(v * 2) / 2, p2]]]);
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.threshold", "Порог") + " (" + parent.bTag + ")"
+                            value: drawer.dB(parent.d.threshold && parent.d.threshold.length > parent.bi ? parent.d.threshold[parent.bi] : -20)
+                            interactive: drawer.canWriteFull
+                            minVal: -80; maxVal: 0; step: 1
+                            rawValue: parent.d.threshold && parent.d.threshold.length > parent.bi ? parent.d.threshold[parent.bi] : -20
+                            fraction: (rawValue + 80) / 80
+                            onValueCommitted: v => {
+                                const arr = (parent.d.threshold || [-20, -20, -20]).slice(0, 3);
+                                arr[parent.bi] = Math.round(v);
+                                drawer.commitParams([["drc_mon.threshold", arr]]);
+                            }
+                        }
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.ratio", "Степень сжатия") + " (" + parent.bTag + ")"
+                            value: Math.round(parent.d.ratio && parent.d.ratio.length > parent.bi ? parent.d.ratio[parent.bi] : 2) + ":1"
+                            interactive: drawer.canWriteFull
+                            minVal: 1; maxVal: 100; step: 1
+                            rawValue: parent.d.ratio && parent.d.ratio.length > parent.bi ? parent.d.ratio[parent.bi] : 2
+                            fraction: (rawValue - 1) / 99
+                            onValueCommitted: v => {
+                                const arr = (parent.d.ratio || [2, 2, 2]).slice(0, 3);
+                                arr[parent.bi] = Math.round(v);
+                                drawer.commitParams([["drc_mon.ratio", arr]]);
+                            }
+                        }
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.attack", "Атака") + " (" + parent.bTag + ")"
+                            value: Math.round(parent.d.attack && parent.d.attack.length > parent.bi ? parent.d.attack[parent.bi] : 10) + " " + drawer.t("eq.unit.ms", "мс")
+                            interactive: drawer.canWriteFull
+                            minVal: 1; maxVal: 500; step: 1
+                            rawValue: parent.d.attack && parent.d.attack.length > parent.bi ? parent.d.attack[parent.bi] : 10
+                            fraction: rawValue / 500
+                            onValueCommitted: v => {
+                                const arr = (parent.d.attack || [10, 10, 10]).slice(0, 3);
+                                arr[parent.bi] = Math.round(v);
+                                drawer.commitParams([["drc_mon.attack", arr]]);
+                            }
+                        }
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.release", "Спад") + " (" + parent.bTag + ")"
+                            value: Math.round(parent.d.release && parent.d.release.length > parent.bi ? parent.d.release[parent.bi] : 100) + " " + drawer.t("eq.unit.ms", "мс")
+                            interactive: drawer.canWriteFull
+                            minVal: 10; maxVal: 2000; step: 10
+                            rawValue: parent.d.release && parent.d.release.length > parent.bi ? parent.d.release[parent.bi] : 100
+                            fraction: rawValue / 2000
+                            onValueCommitted: v => {
+                                const arr = (parent.d.release || [100, 100, 100]).slice(0, 3);
+                                arr[parent.bi] = Math.round(v);
+                                drawer.commitParams([["drc_mon.release", arr]]);
+                            }
+                        }
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.pregain1", "Подъём 1")
+                            value: drawer.dB(parent.d.pregain && parent.d.pregain.length && parent.d.pregain[0] !== null ? parent.d.pregain[0] : 0)
+                            interactive: drawer.canWriteFull
+                            minVal: -20; maxVal: 6; step: 0.5
+                            rawValue: parent.d.pregain && parent.d.pregain.length && parent.d.pregain[0] !== null ? parent.d.pregain[0] : 0
+                            fraction: (rawValue + 20) / 26
+                            centre: 20 / 26
+                            onValueCommitted: v => {
+                                const p2 = parent.d.pregain && parent.d.pregain.length > 1 && parent.d.pregain[1] !== null ? parent.d.pregain[1] : 0;
+                                drawer.commitParams([["drc_mon.pregain", [Math.round(v * 2) / 2, p2]]]);
+                            }
+                        }
+                        ParamRow {
+                            theme: drawer.theme; width: parent.width
+                            label: drawer.t("drc.pregain2", "Подъём 2")
+                            value: drawer.dB(parent.d.pregain && parent.d.pregain.length > 1 && parent.d.pregain[1] !== null ? parent.d.pregain[1] : 0)
+                            interactive: drawer.canWriteFull
+                            minVal: -20; maxVal: 6; step: 0.5
+                            rawValue: parent.d.pregain && parent.d.pregain.length > 1 && parent.d.pregain[1] !== null ? parent.d.pregain[1] : 0
+                            fraction: (rawValue + 20) / 26
+                            centre: 20 / 26
+                            onValueCommitted: v => {
+                                const p1 = parent.d.pregain && parent.d.pregain.length > 0 && parent.d.pregain[0] !== null ? parent.d.pregain[0] : 0;
+                                drawer.commitParams([["drc_mon.pregain", [p1, Math.round(v * 2) / 2]]]);
+                            }
                         }
                     }
                 }
@@ -1208,7 +1311,7 @@ Drawer {
                 EqGraph {
                     theme: drawer.theme
                     width: parent.width
-                    height: 185
+                    height: 170
                     bands: drawer.recEqDraftBands !== null ? drawer.recEqDraftBands : drawer.recEqData.bands
                     editable: drawer.canWriteFull
                     onBandEdited: (slotN, freq, gain, q) => {
@@ -1233,8 +1336,22 @@ Drawer {
                     }
                     onSlotAdded: (freq, gain) => drawer.addBandAt(drawer.recEqData, "rec_eq", freq, gain)
                 }
+                ParamRow {
+                    objectName: "recEqPregainRow"
+                    y: 178
+                    theme: drawer.theme
+                    width: parent.width
+                    label: drawer.t("eq.pregain", "Предусиление")
+                    value: drawer.dB(drawer.recEqData.pregainDb || 0)
+                    interactive: drawer.canWriteFull
+                    minVal: -12; maxVal: 6; step: 0.5
+                    rawValue: Number(drawer.recEqData.pregainDb || 0)
+                    fraction: Math.max(0, Math.min(1, (rawValue + 12) / 18))
+                    centre: 12 / 18
+                    onValueCommitted: v => drawer.commitParams([["rec_eq.pregain", Math.round(v * 2) / 2]])
+                }
                 Text {
-                    y: 202
+                    y: 222
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: drawer.sc3.lang === "en"
