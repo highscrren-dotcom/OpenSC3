@@ -29,7 +29,7 @@ Only firmware **V22** is supported.
 - **Daemon `sc3d` (`systemd --user`):** single USB owner communicating over a local Unix socket
   (`$XDG_RUNTIME_DIR/opensc3/sc3d.sock`, mode `0600`, `SO_PEERCRED`), auto-applying the active profile on hotplug,
   detecting preset overwrites by chassis buttons (`DriftMonitor`), and serving an optional read-only **OBS Browser
-  Source overlay** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light&compact=1&lang=en|ru&meter=0|1`,
+  Source overlay** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light|auto&compact=1&lang=en|ru&meter=0|1&dsp=1&out=1&profile=0|1&fx=0|1&live=0|1&hide_when_ok=1&align=left|center|right&ws=ws://127.0.0.1:4466/ws`,
   off by default). The GUI and CLI fall back transparently to direct mode if `sc3d` is
   not running.
 - **Profiles & baseline:** built-in `PODCAST`, `STREAM`, `RADIO`, `STUDIO`, and `CLEAN` profiles plus 9 built-in voice
@@ -40,9 +40,13 @@ Only firmware **V22** is supported.
 - **Microphone mute & D-Bus remote control:** mute from the window, tray (PipeWire), or session D-Bus
   (`dev.s1dd1.opensc3` / `/Panel`: `activate`, `toggle`, `toggleMicMute`, `setMicMute`, `applyProfile`, `abToggle`,
   `openSection`). Ready recipes for OBS, Waybar, KDE, Hyprland, and Sway: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) (Russian).
-- **CLI** `sc3`: `doctor`, `status`, `state`, `dump`, `live`, `params`, `set`, `profile list|show|diff|apply`,
-  `undo`, `factory capture|import`, `daemon run|status`, `watch [--format json|waybar]`, `ab`, `voice list|show|apply`,
-  `electric <key|off>`, `overlay [--url|--check]`, `install [--daemon] [--autostart] [--completions]`.
+- **CLI** `sc3`: `doctor`, `status [--json]`, `descriptor`, `listen`, `state`, `dump`, `live [--json]`,
+  `config path|get|set|reset`, `params [--tier] [--json]`, `set`,
+  `profile list|show|diff|apply|save|delete|duplicate|export|import`, `undo [--list]`,
+  `factory status|capture|import`, `daemon run|status|refresh|cancel|section`,
+  `watch [--topics ...] [--format json|waybar] [--once]`, `ab`,
+  `voice list|show|apply|save|delete|duplicate`, `electric <key|off>`, `overlay [--url|--check]`,
+  `install [--daemon] [--autostart] [--completions]`, `uninstall`.
 - **Stream-aware:** while OBS is streaming, recording, or reconnecting — or when OBS status is unknown (fail-closed)
   — OpenSC3 sends zero control frames to the SC3 (read-only `obs-websocket`).
 

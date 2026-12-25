@@ -25,6 +25,13 @@ python3 -m opensc3 overlay --check
 - `compact`: `1` (компактная капсула) или `0`
 - `lang`: `ru` или `en`
 - `meter`: `1` (показывать VU-бар с peak-hold) или `0`
+- `out`: `1` (добавить второй VU-бар выхода) или `0`
+- `dsp`: `1` (показывать CPU/RAM DSP) или `0`
+- `profile`: `1` (по умолчанию) или `0` (скрыть имя профиля)
+- `fx`: `1` (по умолчанию) или `0` (скрыть бейджи голоса/ELECTRIC)
+- `live`: `1` (по умолчанию) или `0` (скрыть бейдж эфира)
+- `hide_when_ok`: `1` (скрывать оверлей, когда всё штатно и нет эфира/мута/ошибок) или `0`
+- `align`: `left`, `center`, `right`
 - `ws`: свой локальный WebSocket (принимаются только `ws://127.0.0.1:<порт>/…` и `ws://localhost:<порт>/…`)
 
 Оверлей строго read-only и не тянет никаких внешних шрифтов, скриптов или CDN (CSP `default-src 'none'`). Рекомендуемый размер источника: `420 × 84` (обычный вид) или `260 × 56` (`compact=1`).
@@ -42,7 +49,7 @@ python3 -m opensc3 overlay --check
 }
 ```
 
-CSS-классы для `~/.config/waybar/style.css`: `.connected`, `.disconnected`, `.active`, `.muted`, `.muted-hw`, `.muted-pw`, `.onair`, `.live-unknown`.
+CSS-классы для `~/.config/waybar/style.css`: `.connected`, `.disconnected`, `.no_access`, `.foreign`, `.error`, `.active`, `.muted`, `.muted-hw`, `.muted-pw`, `.onair`, `.live-unknown`.
 
 ```css
 #custom-opensc3.muted-hw { color: #ef4444; }
@@ -78,6 +85,8 @@ bind = SUPER, M, exec, qdbus6 dev.s1dd1.opensc3 /Panel toggleMicMute
 bind = SUPER SHIFT, S, exec, qdbus6 dev.s1dd1.opensc3 /Panel toggle
 bind = SUPER SHIFT, A, exec, sc3 ab --write
 ```
+
+> **Примечание:** для `electric` и `voice apply` требуется уровень допуска `safety.write_tier = "dsp_full"` (или явный `--tier dsp_full` в прямом режиме); в режиме `sc3d` служба проверяет `safety.write_tier` из `config.toml`.
 
 ### Sway
 

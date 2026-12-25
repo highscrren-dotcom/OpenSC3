@@ -2,12 +2,14 @@
 
 В AUR пакета **пока нет**. `PKGBUILD` собирает OpenSC3 из git (ветка по умолчанию на GitHub) и ставит:
 
-- пакет Python (`sc3`, `opensc3` в `/usr/bin`);
+- пакет Python (`sc3`, `sc3d`, `opensc3` в `/usr/bin`);
+- службу пользователя `/usr/lib/systemd/user/sc3d.service` (включить: `systemctl --user enable --now sc3d.service`);
+- автодополнение оболочки: `fish`, `bash` и `zsh` (`sc3`);
 - правило udev `/usr/lib/udev/rules.d/70-fifine-sc3.rules` (pacman сам перечитает правила и пошлёт `change`
   устройствам; правило с тем же именем в `/etc/udev/rules.d/` перекрывает пакетное);
 - ярлык `/usr/share/applications/opensc3.desktop`, значок приложения и значки трея в `hicolor`
   (то же, что `sc3 install` кладёт в `~/.local/share`);
-- `LICENSE`.
+- лицензии `LICENSE` и `Arimo-LICENSE.txt` (OFL-1.1).
 
 ## Собрать и поставить локально
 

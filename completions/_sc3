@@ -1,7 +1,7 @@
 #compdef sc3
 
 _sc3() {
-  local -a cmds profiles voices keys tiers
+  local -a cmds profiles voices keys tiers topics fakes sections cfg_keys
   cmds=(
     'doctor:Проверить подключение, udev и зависимости'
     'status:Сводка состояния SC3'
@@ -10,6 +10,7 @@ _sc3() {
     'listen:Слушать события кнопок'
     'live:Статус эфира/записи OBS'
     'state:Состояние в JSON'
+    'config:Конфигурация OpenSC3'
     'params:Список записываемых параметров'
     'set:Установить параметр'
     'profile:Профили звука'
@@ -18,7 +19,7 @@ _sc3() {
     'factory:Эталонный снимок без имён прошивки'
     'watch:Поток событий sc3d (JSON / Waybar)'
     'ab:Переключение A/B профилей'
-    'voice:Пресеты голосов'
+    'voice:Пресеты и пользовательские голоса'
     'electric:Автотюн ELECTRIC'
     'overlay:URL и проверка оверлея OBS'
     'install:Установить ярлык, значки, службу, автодополнение'
@@ -28,21 +29,67 @@ _sc3() {
   voices=(clear male female robot monster baby elder hall radio_fx)
   keys=(off Ab A Bb B C Db D Eb E F Gb G X chromatic)
   tiers=(dsp_safe dsp_full)
+  topics=(state notice write config section levels)
+  fakes=(normal muted hw-muted onair onair-muted unknown-live disconnected no-access foreign error write write-onair)
+  sections=(mic voice electric routing)
+  cfg_keys=(
+    safety.write_tier safety.cpu_ceiling_pct safety.ram_ceiling_pct safety.apply_mode
+    polling.interval_ms polling.background_mode
+    profiles.active profiles.auto_apply_on_hotplug profiles.hotplug_settle_ms profiles.on_button_overwrite profiles.ab_slot_b
+    obs.enabled obs.overlay_ws_enabled obs.overlay_ws_port
+    pipewire.companion_filter_node pipewire.warn_double_processing
+    ui.language ui.close_to_tray
+  )
 
   if (( CURRENT == 2 )); then
     _describe 'command' cmds
     return
   fi
 
-  case "$words[2]" in
-    status|state)
+  local cmd="$words[2]"
+  local sub="$words[3]"
+  shift words
+  (( CURRENT-- ))
+
+  case "$cmd" in
+    status)
+      _arguments '--direct[В обход sc3d]' '--json[Вывод в JSON]'
+      ;;
+    live)
+      _arguments '--json[Вывод в JSON]'
+      ;;
+    state)
       _arguments '--direct[В обход sc3d]'
       ;;
     dump)
       _arguments '(-o --output)'{-o,--output}'[Файл вывода]:file:_files'
       ;;
+    config)
+      if (( CURRENT == 2 )); then
+        _values 'action' path get set reset
+        return
+      fi
+      shift words
+      (( CURRENT-- ))
+      case "$sub" in
+        get)
+          _arguments "1:key:($cfg_keys)" '--json[Вывод в JSON]' '--direct[В обход sc3d]' '--socket[Путь к сокету sc3d]:file:_files'
+          ;;
+        set)
+          _arguments "1:key:($cfg_keys)" '2:value:' '--direct[В обход sc3d]' '--socket[Путь к сокету sc3d]:file:_files'
+          ;;
+        reset)
+          _arguments "1:key:($cfg_keys)" '--direct[В обход sc3d]' '--socket[Путь к сокету sc3d]:file:_files'
+          ;;
+      esac
+      ;;
+    params)
+      _arguments "--tier[Уровень допуска]:tier:($tiers)" '--json[Вывод в JSON]'
+      ;;
     set)
       _arguments \
+        '1:key:' \
+        '2:value:' \
         '--from[Дамп JSON]:file:_files' \
         '--direct[В обход sc3d]' \
         "--tier[Уровень допуска]:tier:($tiers)" \
@@ -50,19 +97,57 @@ _sc3() {
         '--write[Отправить в SC3]'
       ;;
     profile)
-      if (( CURRENT == 3 )); then
-        _values 'action' list show diff apply
-      else
-        _arguments \
-          "1:profile:($profiles)" \
-          '--from[Дамп JSON]:file:_files' \
-          '--direct[В обход sc3d]' \
-          "--tier[Уровень допуска]:tier:($tiers)" \
-          '--dry-run[Только план]' \
-          '--write[Отправить в SC3]'
+      if (( CURRENT == 2 )); then
+        _values 'action' list show diff apply save delete duplicate export import
+        return
       fi
+      shift words
+      (( CURRENT-- ))
+      case "$sub" in
+        list)
+          _arguments "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        show)
+          _arguments "1:profile:($profiles)" "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        diff)
+          _arguments "1:profile:($profiles)" '--from[Дамп JSON]:file:_files' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        apply)
+          _arguments \
+            "1:profile:($profiles)" \
+            '--from[Дамп JSON]:file:_files' \
+            '--direct[В обход sc3d]' \
+            "--tier[Уровень допуска]:tier:($tiers)" \
+            '--dry-run[Только план]' \
+            '--write[Отправить в SC3]'
+          ;;
+        save)
+          _arguments '1:slug:' '2:title:' '--from[Дамп JSON]:file:_files' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        delete)
+          _arguments "1:profile:($profiles)" '--direct[В обход sc3d]'
+          ;;
+        duplicate)
+          _arguments "1:src:($profiles)" '2:dst:' '--title[Заголовок копии]:title:' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        export)
+          _arguments "1:profile:($profiles)" '(-o --output)'{-o,--output}'[Файл вывода]:file:_files' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        import)
+          _arguments '1:file:_files' '--slug[Имя (slug) профиля]:slug:'
+          ;;
+      esac
       ;;
-    undo|ab)
+    undo)
+      _arguments \
+        '--list[Показать последние сеансы журнала]' \
+        '--direct[В обход sc3d]' \
+        "--tier[Уровень допуска]:tier:($tiers)" \
+        '--dry-run[Только план]' \
+        '--write[Отправить в SC3]'
+      ;;
+    ab)
       _arguments \
         '--direct[В обход sc3d]' \
         "--tier[Уровень допуска]:tier:($tiers)" \
@@ -70,37 +155,88 @@ _sc3() {
         '--write[Отправить в SC3]'
       ;;
     daemon)
-      if (( CURRENT == 3 )); then
-        _values 'action' run status
-      else
-        _arguments '--socket[Путь к сокету sc3d]:file:_files' '--fake[Сценарий]:scenario:(normal muted hw-muted on-air)'
+      if (( CURRENT == 2 )); then
+        _values 'action' run status refresh cancel section
+        return
       fi
+      shift words
+      (( CURRENT-- ))
+      case "$sub" in
+        run)
+          _arguments \
+            '--socket[Путь к сокету sc3d]:file:_files' \
+            '--config[Путь к config.toml]:file:_files' \
+            "--fake[Сценарий]:scenario:($fakes)"
+          ;;
+        section)
+          _arguments "1:section:($sections)" '--socket[Путь к сокету sc3d]:file:_files' '--json[Вывод в JSON]'
+          ;;
+        cancel)
+          _arguments '1:job_id:' '--socket[Путь к сокету sc3d]:file:_files' '--json[Вывод в JSON]'
+          ;;
+        status|refresh)
+          _arguments '--socket[Путь к сокету sc3d]:file:_files' '--json[Вывод в JSON]'
+          ;;
+      esac
       ;;
     factory)
-      if (( CURRENT == 3 )); then
-        _values 'action' capture import
-      else
-        _arguments '(-o --output)'{-o,--output}'[Файл снимка]:file:_files' '*:dump:_files'
+      if (( CURRENT == 2 )); then
+        _values 'action' status capture import
+        return
       fi
+      shift words
+      (( CURRENT-- ))
+      case "$sub" in
+        status)
+          _arguments '(-o --output)'{-o,--output}'[Файл снимка]:file:_files' '--json[Вывод в JSON]'
+          ;;
+        capture)
+          _arguments '(-o --output)'{-o,--output}'[Файл снимка]:file:_files' '--direct[В обход sc3d]' '--socket[Путь к сокету sc3d]:file:_files'
+          ;;
+        import)
+          _arguments '1:dump:_files' '(-o --output)'{-o,--output}'[Файл снимка]:file:_files'
+          ;;
+      esac
       ;;
     watch)
       _arguments \
-        '--topics[Темы]:topics:(state levels job config)' \
+        "--topics[Темы]:topics:($topics)" \
         '--format[Формат]:format:(json waybar)' \
         '--once[Один снимок и выход]' \
         '--socket[Путь к сокету sc3d]:file:_files'
       ;;
     voice)
-      if (( CURRENT == 3 )); then
-        _values 'action' list show apply
-      else
-        _arguments \
-          "1:voice:($voices)" \
-          '--direct[В обход sc3d]' \
-          "--tier[Уровень допуска]:tier:($tiers)" \
-          '--dry-run[Только план]' \
-          '--write[Отправить в SC3]'
+      if (( CURRENT == 2 )); then
+        _values 'action' list show apply save delete duplicate
+        return
       fi
+      shift words
+      (( CURRENT-- ))
+      case "$sub" in
+        list)
+          _arguments "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        show)
+          _arguments "1:voice:($voices)" "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        apply)
+          _arguments \
+            "1:voice:($voices)" \
+            '--direct[В обход sc3d]' \
+            "--tier[Уровень допуска]:tier:($tiers)" \
+            '--dry-run[Только план]' \
+            '--write[Отправить в SC3]'
+          ;;
+        save)
+          _arguments '1:slug:' '2:title:' '--from[Дамп JSON]:file:_files' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        delete)
+          _arguments "1:voice:($voices)" '--direct[В обход sc3d]'
+          ;;
+        duplicate)
+          _arguments "1:src:($voices)" '2:dst:' '--title[Заголовок копии]:title:' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+      esac
       ;;
     electric)
       _arguments \

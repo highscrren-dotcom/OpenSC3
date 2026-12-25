@@ -30,7 +30,7 @@ MVsilicon BP1048B2). Под Linux FIFINE для SC3 ничего не выпус
 - **Служба `sc3d` (`systemd --user`):** единый владелец USB-интерфейса 4 с локальным Unix-сокетом
   (`$XDG_RUNTIME_DIR/opensc3/sc3d.sock`, права `0600`, `SO_PEERCRED`), автоприменение активного профиля при
   подключении, слежение за перезаписью узлов кнопками корпуса (`DriftMonitor`) и опциональный read-only **оверлей OBS
-  Browser Source** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light&compact=1&lang=ru|en&meter=0|1`,
+  Browser Source** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light|auto&compact=1&lang=ru|en&meter=0|1&dsp=1&out=1&profile=0|1&fx=0|1&live=0|1&hide_when_ok=1&align=left|center|right&ws=ws://127.0.0.1:4466/ws`,
   по умолчанию выключен). Без запущенного `sc3d` окно и CLI автоматически работают напрямую.
 - **Профили и эталон:** встроенные `PODCAST`, `STREAM`, `RADIO`, `STUDIO` и `CLEAN`, 9 встроенных пресетов голосов
   (`clear`, `male`, `female`, `robot`, `monster`, `baby`, `elder`, `hall`, `radio_fx`), пользовательские профили и
@@ -40,10 +40,13 @@ MVsilicon BP1048B2). Под Linux FIFINE для SC3 ничего не выпус
 - **Mute микрофона и управление по D-Bus:** из окна, трея (PipeWire) или сессионной шины (`dev.s1dd1.opensc3` /
   `/Panel`: `activate`, `toggle`, `toggleMicMute`, `setMicMute`, `applyProfile`, `abToggle`, `openSection`). Готовые
   рецепты для OBS, Waybar, KDE, Hyprland и Sway — [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
-- **Командная строка** `sc3`: `doctor`, `status`, `state`, `dump`, `live`, `params`, `set`,
-  `profile list|show|diff|apply`, `undo`, `factory capture|import`, `daemon run|status`,
-  `watch [--format json|waybar]`, `ab`, `voice list|show|apply`, `electric <key|off>`, `overlay [--url|--check]`,
-  `install [--daemon] [--autostart] [--completions]`.
+- **Командная строка** `sc3`: `doctor`, `status [--json]`, `descriptor`, `listen`, `state`, `dump`, `live [--json]`,
+  `config path|get|set|reset`, `params [--tier] [--json]`, `set`,
+  `profile list|show|diff|apply|save|delete|duplicate|export|import`, `undo [--list]`,
+  `factory status|capture|import`, `daemon run|status|refresh|cancel|section`,
+  `watch [--topics ...] [--format json|waybar] [--once]`, `ab`,
+  `voice list|show|apply|save|delete|duplicate`, `electric <key|off>`, `overlay [--url|--check]`,
+  `install [--daemon] [--autostart] [--completions]`, `uninstall`.
 - **Помнит про эфир:** пока OBS ведёт трансляцию, запись, переподключается или не отвечает (fail-closed `UNKNOWN`),
   OpenSC3 к управляющему каналу микшера не обращается вовсе (read-only `obs-websocket`).
 

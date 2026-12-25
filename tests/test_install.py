@@ -121,6 +121,7 @@ class Install(unittest.TestCase):
         text = self.service.read_text()
         self.assertIn(f"\nExecStart={PY} -m opensc3.daemon\n", text)
         self.assertIn(f"\nWorkingDirectory={I.ROOT}\n", text)
+        self.assertIn("After=pipewire.service wireplumber.service", text)
         self.assertIn("systemctl --user enable --now sc3d.service", out)
 
         self.which = lambda name: "/usr/bin/sc3d" if name == "sc3d" else None

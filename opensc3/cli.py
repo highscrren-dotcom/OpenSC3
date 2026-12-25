@@ -1,21 +1,28 @@
 """sc3 — командная строка к микшеру fifine SC3. Чтение; запись — только по белому списку (docs/WRITE.md).
 
   sc3 doctor              подключён ли SC3, есть ли права (udev), всё ли на месте — ничего не шлёт устройству
-  sc3 status              сводка: сборка, микрофон, гейт, эффекты, EQ, усиления (~20 чтений ACP)
+  sc3 status [--json]     сводка: сборка, микрофон, гейт, эффекты, EQ, усиления (~20 чтений ACP или снимок sc3d)
   sc3 dump [-o файл]      всё, что читается (~123 чтения): блоки, типы, имена и значения 54 узлов
   sc3 descriptor          только стандартный GET_DESCRIPTOR интерфейса 4
   sc3 listen [секунд]     что шлют кнопки: evdev (без захвата) + сырой hidraw + громкость PipeWire по умолчанию
-  sc3 live                идёт ли эфир или запись в OBS (GetStreamStatus, GetRecordStatus) — к SC3 не обращается
+  sc3 live [--json]       идёт ли эфир или запись в OBS (GetStreamStatus, GetRecordStatus) — к SC3 не обращается
   sc3 state               состояние для окна (JSON): эфир → разрешение на ACP → один набор чтений (8) + PipeWire
-  sc3 install [--autostart] [--dry-run]   ярлык, значки (и автозапуск в трей) в ~/.local/share — без sudo; udev —
-                          только проверка и команды для fish (install.py)
+  sc3 config path|get|set|reset           конфигурация OpenSC3 (через sc3d или ~/.config/opensc3/config.toml)
+  sc3 daemon run|status|refresh|cancel|section   управление службой пользователя sc3d
+  sc3 factory status|capture|import       эталонный снимок узлов SC3 без имён прошивки
+  sc3 watch [--topics ...] [--format json|waybar] [--once]   поток событий sc3d
+  sc3 overlay [--url] [--check]           URL и проверка локального оверлея OBS Browser Source
+  sc3 install [--autostart] [--daemon] [--completions] [--dry-run]   ярлык, значки, служба и дополнения — без sudo
   sc3 uninstall [--dry-run]               убрать ровно поставленное (по манифесту ~/.local/share/opensc3/installed.json)
 
 Запись (этап 3; по умолчанию — сухой прогон: план и кадры, к SC3 не обращается; отправка — только с --write):
-  sc3 params              что можно писать: ключи белого списка, узлы, границы
+  sc3 params [--tier dsp_safe|dsp_full] [--json]   что можно писать: ключи белого списка, узлы, границы
   sc3 set <ключ> <знач.>  один параметр, например `sc3 set mic.trim 1`; --from дамп.json — «как было» из дампа
-  sc3 profile show|diff|apply <имя>   профиль (podcast): значения / сравнение с SC3 или дампом / запись
-  sc3 undo                вернуть исходные значения последнего сеанса записи (по журналу)
+  sc3 profile list|show|diff|apply|save|delete|duplicate|export|import   профили звука
+  sc3 voice list|show|apply|save|delete|duplicate                        пресеты и пользовательские голоса
+  sc3 electric <тональность> [--snap n|u|l] [--accuracy 0..10]           автотюн ELECTRIC (в т.ч. X и off)
+  sc3 ab                  переключение A/B между активным профилем и слотом B
+  sc3 undo [--list]       вернуть исходные значения последнего сеанса записи (по журналу)
 
 status, dump, descriptor, state, profile diff и запись идут к SC3 только вне эфира (OBS: OFF) и не чаще раза в 5 с
 (отметка общая с окном) — иначе отказ до открытия USB, код 3 (state — JSON с acp_note). Обхода нет. Запись — ещё и
@@ -312,9 +319,12 @@ def _ipc_run_write(client, method: str, params: dict, label: str) -> int:
         stream.close()
 
 
-def _status_from_snapshot(snap: dict) -> int:
+def _status_from_snapshot(snap: dict, *, as_json: bool = False) -> int:
     st = snap.get("state") or {}
     sc3 = st.get("sc3") or {}
+    if as_json:
+        print(json.dumps(snap, ensure_ascii=False, indent=1))
+        return 0 if sc3.get("link") == "connected" else 2
     audio = st.get("audio") or {}
     load = sc3.get("dsp_load")
     load_s = f"{round(load * 100)} %" if isinstance(load, (int, float)) else "?"
@@ -336,13 +346,14 @@ def _status_from_snapshot(snap: dict) -> int:
 
 
 def cmd_status(a) -> int:
+    as_json = bool(getattr(a, "json", False))
     client = _try_daemon_client(getattr(a, "direct", False))
     if client is not None:
         try:
             snap = client.call("state.snapshot")
         finally:
             client.close()
-        return _status_from_snapshot(snap)
+        return _status_from_snapshot(snap, as_json=as_json)
     from .reader import STEP, electric_key, voice
     with _acp() as s:
         v_raw = s.verify()
@@ -370,20 +381,64 @@ def cmd_status(a) -> int:
     sr = L.sample_rate(sysb.get("sr_index", -1))
     load = (f"{q['mcps']}/{q['cpu_mhz']} МГц ({100 * q['mcps'] // max(q['cpu_mhz'], 1)} %)"
             if q and q.get("cpu_mhz") else "?")
-    print(f"SC3: сборка V22 ({ver}); DSP {sr or '?'} Гц, загрузка {load}")
     vol = adc1.get("vol_l")
+    pga = L.mic_pga_db(pga1["mic1_gain"]) if "mic1_gain" in pga1 else None
+    boost_i = pga1.get("mic1_boost")
+    boost_s = L.MIC_BOOST[boost_i] if isinstance(boost_i, int) and 0 <= boost_i < len(L.MIC_BOOST) else "?"
+    hpf_i = adc1.get("hpf")
+    hpf_s = L.ADC_HPF[hpf_i] if isinstance(hpf_i, int) and 0 <= hpf_i < len(L.ADC_HPF) else "?"
+    vc = voice(nodes[0x85]) if nodes[0x85] and len(nodes[0x85]) > 1 else None
+    ek = electric_key(nodes[0x86]) if nodes[0x86] and len(nodes[0x86]) > 1 else None
+    if as_json:
+        eq_out: dict[str, object] = {}
+        for eq_addr in (0xA2, 0xA5):
+            if nodes[eq_addr]:
+                try:
+                    eq_out[f"{eq_addr:#04x}"] = L.eq(nodes[eq_addr])
+                except ValueError:
+                    eq_out[f"{eq_addr:#04x}"] = None
+        gains = {
+            f"{addr:#04x}": (
+                {"raw": nodes[addr][2], "db": round(L.q12_db(nodes[addr][2]), 2)}
+                if nodes[addr] and len(nodes[addr]) >= 3 else None
+            )
+            for addr in (0xAB, 0xAC, 0xAE, 0xB0, 0xB6)
+        }
+        payload = {
+            "source": "direct",
+            "firmware": ver,
+            "sample_rate_hz": sr,
+            "dsp_load": q,
+            "mic": {
+                "vol": vol,
+                "vol_db": round(L.adc_vol_db(vol), 2) if vol is not None else None,
+                "pga_db": round(pga, 2) if pga is not None else None,
+                "boost": boost_s,
+                "hpf": hpf_s,
+                "dc_blocker": bool(adc1["dc_blocker"]) if "dc_blocker" in adc1 else None,
+            },
+            "gate": {
+                "agc_gate": bool(agc1["gate_en"]) if "gate_en" in agc1 else None,
+                "agc_mode": bool(agc1["mode"]) if "mode" in agc1 else None,
+                "gate_threshold": agc1.get("gate_threshold"),
+                "ns_0x82": nodes[0x82],
+            },
+            "voice": vc,
+            "electric_key": ek,
+            "eq": eq_out,
+            "gains": gains,
+            "counters": {"ok": ok, "fail": fail},
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=1))
+        return 0 if not fail else 2
+    print(f"SC3: сборка V22 ({ver}); DSP {sr or '?'} Гц, загрузка {load}")
     if vol is None:
         mic_vol = "?"
     else:
         # MUTE MIC лишь обнуляет эту громкость (флаг mute в 0x07 не меняется): 0 — MUTE или ползунок внизу (§14)
         where = " — MUTE или ползунок внизу" if vol == 0 else f" — ползунок Mic, ступень {round(vol / STEP)}/31"
         mic_vol = f"{vol} ({L.adc_vol_db(vol):+.1f} дБ){where}"
-    pga = L.mic_pga_db(pga1["mic1_gain"]) if "mic1_gain" in pga1 else None
     pga_s = f"{pga:+.2f} дБ" if pga is not None else "?"
-    boost_i = pga1.get("mic1_boost")
-    boost_s = L.MIC_BOOST[boost_i] if isinstance(boost_i, int) and 0 <= boost_i < len(L.MIC_BOOST) else "?"
-    hpf_i = adc1.get("hpf")
-    hpf_s = L.ADC_HPF[hpf_i] if isinstance(hpf_i, int) and 0 <= hpf_i < len(L.ADC_HPF) else "?"
     dc_s = _onoff(adc1["dc_blocker"]) if "dc_blocker" in adc1 else "?"
     print(f"Микрофон: цифровая громкость {mic_vol}; PGA {pga_s}, boost {boost_s}; ФВЧ {hpf_s}, DC-блокер {dc_s}")
     ns = nodes[0x82]
@@ -406,8 +461,6 @@ def cmd_status(a) -> int:
         fx.append(f"автотюн (по SDK {at['key']}, привязка {at['snap']})")
     print("Эффекты голоса: " + (", ".join(fx) if fx else "все выключены")
           + (f"; тональность автотюна по SDK {at['key']}" if at and not at["enable"] else ""))
-    vc = voice(nodes[0x85]) if nodes[0x85] and len(nodes[0x85]) > 1 else None
-    ek = electric_key(nodes[0x86]) if nodes[0x86] and len(nodes[0x86]) > 1 else None
     print(f"Панель: CHANGE VOICE {vc or ('выкл.' if vc == '' else '?')}, "
           f"ELECTRIC {ek or ('выкл.' if ek == '' else '?')} (подпись как на панели)")
     for eq_addr in (0xA2, 0xA5):
@@ -530,10 +583,15 @@ def _clock(t: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(t))
 
 
-def cmd_live(_a) -> int:
+def cmd_live(a) -> int:
     from .app.view import duration_text
     from .obs import live_status
     live, since = live_status()
+    if getattr(a, "json", False):
+        dur = max(0.0, time.time() - since) if since is not None else None
+        print(json.dumps({"live": live.value, "since": since, "duration_s": round(dur, 1) if dur is not None else None},
+                         ensure_ascii=False))
+        return 0
     text = {"off": "не идёт", "on": "идёт эфир или запись", "unknown": "неизвестно — OBS не отвечает"}[live.value]
     if since is not None:
         text += f", с {_clock(since)} ({duration_text(time.time() - since)})"
@@ -686,14 +744,192 @@ def _write(plan, what: str, undoes: str | None = None, *, allowed_tier: str = "d
     return 0
 
 
-def cmd_params(_a) -> int:
-    from .write import PARAMS, human
+_EQ_COLLAPSE_PREFIXES = ("eq", "mon_eq", "rec_eq", "music_eq1", "music_eq2")
+
+
+def _parse_config_value(default_val: object, raw: str) -> object:
+    if isinstance(default_val, bool):
+        low = raw.strip().lower()
+        if low in ("true", "1", "yes", "on", "вкл", "да"):
+            return True
+        if low in ("false", "0", "no", "off", "выкл", "нет"):
+            return False
+        raise ValueError(f"ожидалось булево значение (true/false/on/off/1/0), получено: {raw!r}")
+    if isinstance(default_val, int):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            raise ValueError(f"ожидалось целое число, получено: {raw!r}") from None
+    return raw
+
+
+def _config_dict_read(direct: bool, socket: str | None) -> dict:
+    from . import config as C
+    from . import ipc
+    if not direct:
+        sock = Path(socket) if socket is not None else ipc.default_socket_path()
+        try:
+            with ipc.IpcClient(sock, timeout=1.5) as client:
+                client.ping(timeout=0.5)
+                res = client.call("config.get")
+            if isinstance(res, dict):
+                return res
+        except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError):
+            pass
+    return C.to_dict(C.load_config())
+
+
+def _config_patch_write(patch: dict, direct: bool, socket: str | None) -> dict:
+    from . import config as C
+    from . import ipc
+    if not direct:
+        sock = Path(socket) if socket is not None else ipc.default_socket_path()
+        try:
+            with ipc.IpcClient(sock, timeout=1.5) as client:
+                client.ping(timeout=0.5)
+                res = client.call("config.update", {"patch": patch})
+            if isinstance(res, dict):
+                return res
+        except ipc.IpcError as exc:
+            raise ValueError(exc.message) from None
+        except (ipc.IpcUnavailable, OSError, TimeoutError):
+            pass
+    new_cfg = C.update_config(C.load_config(), patch)
+    C.save_config(new_cfg)
+    return C.to_dict(new_cfg)
+
+
+def _fmt_cfg_scalar(val: object) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+def cmd_config(a) -> int:
+    from . import config as C
+    act = a.config_action
+    if act == "path":
+        print(C.default_config_path())
+        return 0
+    defaults = C.to_dict(C.Config())
+    if act == "get":
+        data = _config_dict_read(a.direct, a.socket)
+        key = a.key
+        if key is None:
+            if a.json:
+                print(json.dumps(data, ensure_ascii=False, indent=1))
+                return 0
+            for sec, body in data.items():
+                if isinstance(body, dict):
+                    for k, v in body.items():
+                        print(f"{sec}.{k} = {_fmt_cfg_scalar(v)}")
+                else:
+                    print(f"{sec} = {_fmt_cfg_scalar(body)}")
+            return 0
+        if "." in key:
+            parts = key.split(".")
+            if len(parts) != 2 or parts[0] not in data or not isinstance(data[parts[0]], dict) or parts[1] not in data[parts[0]]:
+                print(f"✗ неизвестный ключ конфигурации: {key}", file=sys.stderr)
+                return 1
+            val = data[parts[0]][parts[1]]
+            print(json.dumps(val, ensure_ascii=False) if a.json else _fmt_cfg_scalar(val))
+            return 0
+        if key not in data:
+            print(f"✗ неизвестная секция/ключ конфигурации: {key}", file=sys.stderr)
+            return 1
+        val = data[key]
+        if a.json:
+            print(json.dumps(val, ensure_ascii=False, indent=1))
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                print(f"{key}.{k} = {_fmt_cfg_scalar(v)}")
+        else:
+            print(_fmt_cfg_scalar(val))
+        return 0
+    if act == "set":
+        key = a.key
+        if "." not in key:
+            print(f"✗ нужен точечный ключ вида секция.поле (например safety.write_tier), получено: {key}", file=sys.stderr)
+            return 1
+        sec, field = key.split(".", 1)
+        if sec not in defaults or not isinstance(defaults[sec], dict) or field not in defaults[sec]:
+            print(f"✗ неизвестный ключ конфигурации: {key}", file=sys.stderr)
+            return 1
+        try:
+            parsed = _parse_config_value(defaults[sec][field], a.value)
+            res = _config_patch_write({key: parsed}, a.direct, a.socket)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"{key} = {_fmt_cfg_scalar(res[sec][field])}")
+        return 0
+    # reset
+    key = a.key
+    if key is None:
+        patch = {sec: dict(body) for sec, body in defaults.items() if isinstance(body, dict)}
+    elif "." in key:
+        sec, field = key.split(".", 1)
+        if sec not in defaults or not isinstance(defaults[sec], dict) or field not in defaults[sec]:
+            print(f"✗ неизвестный ключ конфигурации: {key}", file=sys.stderr)
+            return 1
+        patch = {key: defaults[sec][field]}
+    else:
+        if key not in defaults or not isinstance(defaults[key], dict):
+            print(f"✗ неизвестная секция конфигурации: {key}", file=sys.stderr)
+            return 1
+        patch = {key: dict(defaults[key])}
+    try:
+        res = _config_patch_write(patch, a.direct, a.socket)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    if key is None:
+        print("✓ конфигурация сброшена к значениям по умолчанию")
+    elif "." in key:
+        sec, field = key.split(".", 1)
+        print(f"✓ сброшено: {key} = {_fmt_cfg_scalar(res[sec][field])}")
+    else:
+        print(f"✓ секция сброшена: {key}")
+    return 0
+
+
+def cmd_params(a) -> int:
+    from .write import PARAMS, GroupParam, human
+    tier_filter = getattr(a, "tier", None)
+    as_json = bool(getattr(a, "json", False))
+    rows = []
     for p in PARAMS:
-        if p.key.startswith("eq.") and p.key.split(".")[1] != "1":
+        if tier_filter == "dsp_safe" and p.tier != "dsp_safe":
             continue
+        parts = p.key.split(".")
+        if not as_json and parts[0] in _EQ_COLLAPSE_PREFIXES and len(parts) >= 3 and parts[1].isdigit() and parts[1] != "1":
+            continue
+        rows.append(p)
+    if as_json:
+        out = [
+            {
+                "key": p.key,
+                "addr": f"{p.addr:#04x}",
+                "idx": p.idx,
+                "tier": p.tier,
+                "unit": p.unit,
+                "lo": p.lo,
+                "hi": p.hi,
+                "lo_human": human(p.unit, p.lo),
+                "hi_human": human(p.unit, p.hi),
+                "group": isinstance(p, GroupParam),
+                "text": p.text,
+            }
+            for p in rows
+        ]
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+    for p in rows:
         lo, hi = human(p.unit, p.lo), human(p.unit, p.hi)
-        print(f"{p.key:<14} {p.addr:#04x}[{p.idx:>2}]  {lo} … {hi:<14} {p.text}")
-    print("eq.N.* — фильтры N = 1…10 (показан первый). Включённый фильтр — всегда с частотой 20…20000 Гц и Q 0,3…8")
+        tier_tag = "safe" if p.tier == "dsp_safe" else "full"
+        print(f"{p.key:<22} {p.addr:#04x}[{p.idx:>2}] {tier_tag:<4}  {lo} … {hi:<14} {p.text}")
+    print("*.N.* (eq, mon_eq, rec_eq, music_eq1, music_eq2) — фильтры N = 1…10 (показан первый). "
+          "Включённый фильтр — всегда с частотой 20…20000 Гц и Q 0,3…8")
     return 0
 
 
@@ -715,8 +951,31 @@ def cmd_set(a) -> int:
     return 0
 
 
+def _capture_nodes_for_save(*, kind: str, source: str | None, direct: bool) -> tuple[dict[int, list[int]] | None, object | None]:
+    """Возвращает `(nodes, None)` для локального сохранения или `(None, daemon_client)` для сохранения через `sc3d`."""
+    from . import profiles as PR
+    from . import reader as R
+    if source is not None:
+        return _state_from(source) or {}, None
+    client = _try_daemon_client(direct)
+    if client is not None:
+        return None, client
+    if kind == "voice":
+        addrs = list(range(PR.VOICE_NODE_MIN, PR.VOICE_NODE_MAX + 1))
+    else:
+        from . import write as W
+        addrs = sorted({p.addr for p in W.PARAMS if p.tier == "dsp_safe"})
+    with _acp() as s:
+        s.verify()
+        nodes = R.read_nodes(s, addrs)
+    return nodes, None
+
+
 def cmd_profile(a) -> int:
+    import dataclasses
+
     from . import factory as F
+    from . import ipc
     from . import profiles as PR
     from .write import plan_write
     tier = _cli_tier(a)
@@ -729,11 +988,108 @@ def cmd_profile(a) -> int:
         for fname, reason in PR.list_profile_errors().items():
             print(f"  ✗ {fname}: {reason}", file=sys.stderr)
         return 0
+    if a.action == "save":
+        nodes, client = _capture_nodes_for_save(kind="profile", source=a.source, direct=a.direct)
+        if client is not None:
+            try:
+                res = client.call("profile.save", {"name": a.name, "title": a.target, "kind": "profile", "tier": tier})
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ профиль сохранён: {res.get('name')} — {res.get('title')} ({res.get('path')})")
+            return 0
+        try:
+            prof = PR.snapshot_to_profile(a.name, a.target, nodes or {}, kind="profile", tier=tier)
+            if not prof.items:
+                print("✗ нет прочитанных узлов SC3 для сохранения профиля", file=sys.stderr)
+                return 1
+            path = PR.save_profile(prof, kind="profile", validate=True)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"✗ не удалось сохранить профиль: {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ профиль сохранён: {prof.name} — {prof.title} ({path})")
+        return 0
+    if a.action == "delete":
+        client = _try_daemon_client(a.direct)
+        if client is not None:
+            try:
+                client.call("profile.delete", {"name": a.name, "kind": "profile"})
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ профиль удалён: {a.name}")
+            return 0
+        try:
+            PR.delete_profile(a.name, kind="profile")
+        except FileNotFoundError:
+            print(f"✗ профиль не найден: {a.name}", file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ профиль удалён: {a.name}")
+        return 0
+    if a.action == "duplicate":
+        client = _try_daemon_client(a.direct)
+        if client is not None:
+            try:
+                params: dict = {"src": a.name, "name": a.target, "kind": "profile"}
+                if a.title:
+                    params["title"] = a.title
+                res = client.call("profile.duplicate", params)
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ профиль скопирован: {res.get('name')} — {res.get('title')}")
+            return 0
+        try:
+            fp = F.factory_profile(F.load_baseline(), tier=tier)
+            prof = PR.duplicate_profile(a.name, a.target, a.title or None, kind="profile", factory_profile=fp)
+        except (FileNotFoundError, OSError, ValueError, TypeError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ профиль скопирован: {prof.name} — {prof.title}")
+        return 0
+    if a.action == "import":
+        src_path = Path(a.name)
+        try:
+            raw_text = src_path.read_text(encoding="utf-8")
+            prof = PR.profile_from_toml(raw_text, slug_hint=a.slug or src_path.stem, validate=True)
+            if a.slug:
+                prof = dataclasses.replace(prof, name=PR.validate_slug(a.slug))
+            out_path = PR.save_profile(prof, kind="profile", validate=True)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"✗ не удалось импортировать профиль {src_path}: {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ профиль импортирован: {prof.name} — {prof.title} ({out_path})")
+        return 0
     try:
         prof = _load_cli_profile(a.name, tier=tier)
     except (FileNotFoundError, OSError, ValueError, TypeError) as exc:
         print(f"✗ профиля «{a.name}» нет или он повреждён: {exc}", file=sys.stderr)
         return 1
+    if a.action == "export":
+        try:
+            text = PR.profile_to_toml(prof, validate=True)
+        except (ValueError, TypeError) as exc:
+            print(f"✗ не удалось экспортировать профиль: {exc}", file=sys.stderr)
+            return 1
+        if a.output:
+            try:
+                Path(a.output).write_text(text, encoding="utf-8")
+            except OSError as exc:
+                print(f"✗ не удалось сохранить {a.output}: {exc}", file=sys.stderr)
+                return 1
+            print(f"✓ профиль экспортирован: {a.output}")
+        else:
+            print(text, end="")
+        return 0
     if a.action == "show":
         print(f"{prof.title} ({prof.name}){' — черновик' if prof.draft else ''}:")
         for line in PR.lines(prof):
@@ -779,11 +1135,34 @@ def cmd_profile(a) -> int:
 
 def cmd_undo(a) -> int:
     from . import write as W
+    if getattr(a, "list", False):
+        jpath = W.default_journal()
+        rows = W._read_journal_rows(jpath)
+        if not rows:
+            print(f"журнал пуст: {jpath}")
+            return 0
+        sessions: dict[str, dict] = {}
+        for r in rows:
+            sid = r["session"]
+            entry = sessions.setdefault(sid, {"time": r.get("time", 0.0), "what": r.get("what", "?"),
+                                              "undoes": r.get("undoes"), "writes": 0, "rollbacks": 0, "ended": False})
+            op = r.get("op")
+            if op == "write":
+                entry["writes"] += 1
+            elif op == "rollback":
+                entry["rollbacks"] += 1
+            elif op == "end":
+                entry["ended"] = True
+        for sid, info in list(sessions.items())[-20:]:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(info["time"] or 0.0)))
+            status = "ok" if info["ended"] else "не завершён"
+            undo_s = f" (отменяет {info['undoes']})" if info["undoes"] else ""
+            rb_s = f", откатов {info['rollbacks']}" if info["rollbacks"] else ""
+            print(f"  {sid}  {ts}  {info['what']}{undo_s} — кадров {info['writes']}{rb_s} [{status}]")
+        return 0
     tier = _cli_tier(a)
     prepared = W.prepare_undo()
     if prepared is None:
-        if a.write:
-            return _write(W.Plan([], [], []), "undo", allowed_tier=tier, direct=a.direct, ipc_call=("write.undo", {}))
         print("возвращать нечего: журнал пуст или последний сеанс ничего не изменил")
         return 0
     session, writes = prepared
@@ -807,19 +1186,43 @@ def cmd_daemon(a) -> int:
         argv: list[str] = []
         if a.socket is not None:
             argv += ["--socket", str(a.socket)]
+        if a.config is not None:
+            argv += ["--config", str(a.config)]
         if a.fake is not None:
             argv += ["--fake", a.fake]
         return D.main(argv)
     sock = Path(a.socket) if a.socket is not None else ipc.default_socket_path()
     try:
         with ipc.IpcClient(sock, timeout=1.5) as client:
+            if a.daemon_action == "refresh":
+                res = client.call("device.refresh")
+                print(json.dumps(res, ensure_ascii=False) if a.json else
+                      f"✓ обновление запрошено (сброс блокировки: {'да' if res.get('circuit_reset') else 'нет'})")
+                return 0
+            if a.daemon_action == "cancel":
+                params = {"job_id": a.target} if a.target else {}
+                res = client.call("write.cancel", params)
+                print(json.dumps(res, ensure_ascii=False) if a.json else
+                      (f"✓ отмена запрошена: {res.get('job_id')}" if res.get("cancelled") else "• активной записи нет"))
+                return 0
+            if a.daemon_action == "section":
+                res = client.call("device.read_section", {"section": a.target})
+                print(json.dumps(res, ensure_ascii=False) if a.json else
+                      f"✓ секция {res.get('section')}: {'поставлена в очередь' if res.get('queued') else 'не поставлена'}")
+                return 0
             hello = client.ping()
             snap = client.call("state.snapshot")
-    except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError) as exc:
+    except ipc.IpcError as exc:
+        print(f"✗ {exc.message}", file=sys.stderr)
+        return 1
+    except (ipc.IpcUnavailable, OSError, TimeoutError) as exc:
         print(f"sc3d не запущен ({sock}): {exc}")
         return 1
     st = snap.get("state") or {}
     sc3 = st.get("sc3") or {}
+    if a.json:
+        print(json.dumps({"socket": str(sock), "hello": hello, "snapshot": snap}, ensure_ascii=False, indent=1))
+        return 0
     print(f"sc3d работает: {sock}; протокол {hello.get('protocol_version')}, epoch {hello.get('epoch')}, "
           f"seq {hello.get('seq')}, связь {sc3.get('link')}, эфир {str(st.get('live', '?')).upper()}")
     return 0
@@ -827,7 +1230,29 @@ def cmd_daemon(a) -> int:
 
 def cmd_factory(a) -> int:
     from . import factory as F
+    from . import ipc
     from . import reader as R
+    if a.factory_action == "status":
+        path = Path(a.output) if a.output else F.default_baseline_path()
+        data = F.load_baseline(path)
+        if a.json:
+            payload = {
+                "path": str(path),
+                "exists": data is not None,
+                "node_count": len((data or {}).get("nodes") or {}),
+                "firmware": (data or {}).get("firmware"),
+                "source": (data or {}).get("source"),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=1))
+            return 0 if data is not None else 1
+        if data is None:
+            print(f"• заводской снимок не найден: {path}")
+            return 1
+        nodes_d = data.get("nodes") or {}
+        print(f"✓ заводской снимок: {path}")
+        print(f"  узлов: {len(nodes_d)}, прошивка: {data.get('firmware') or '?'}, "
+              f"источник: {data.get('source') or '?'}")
+        return 0
     out_path = Path(a.output) if a.output else None
     if a.factory_action == "import":
         try:
@@ -837,6 +1262,28 @@ def cmd_factory(a) -> int:
             return 1
         print(f"✓ заводской снимок сохранён: {saved}")
         return 0
+    if out_path is None and not getattr(a, "direct", False):
+        sock = Path(a.socket) if getattr(a, "socket", None) is not None else ipc.default_socket_path()
+        client = _try_daemon_client(False) if a.socket is None else None
+        if a.socket is not None:
+            try:
+                client = ipc.IpcClient(sock, timeout=1.5)
+                client.ping(timeout=0.5)
+            except (ipc.IpcUnavailable, ipc.IpcError, OSError, TimeoutError):
+                if client is not None:
+                    client.close()
+                client = None
+        if client is not None:
+            try:
+                res = client.call("factory.capture", {"source": "cli_daemon_capture"})
+            except ipc.IpcError as exc:
+                hint = " (попробуйте --direct или откройте окно OpenSC3)" if exc.code == ipc.ERR_SC3_UNAVAILABLE else ""
+                print(f"✗ {exc.message}{hint}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ заводской снимок сохранён через sc3d ({res.get('node_count')} узлов): {res.get('path')}")
+            return 0
     addrs = [addr for addr in range(P.NODE_MIN, P.NODE_MAX + 1) if addr not in P.NEVER and addr not in P.WRITE_NEVER]
     with _acp() as s:
         s.verify()
@@ -1007,6 +1454,7 @@ def cmd_ab(a) -> int:
 
 
 def cmd_voice(a) -> int:
+    from . import ipc
     from . import profiles as PR
     from .write import WriteError, plan_write
     if a.voice_action == "list":
@@ -1014,6 +1462,74 @@ def cmd_voice(a) -> int:
             tag = "встроенный" if p.builtin else "пользовательский"
             desc = f" — {p.description}" if p.description else ""
             print(f"  {p.name:<14} {p.tier:<10} [{tag}] {p.title}{desc}")
+        return 0
+    if a.voice_action == "save":
+        voice_tier = a.tier or "dsp_full"
+        nodes, client = _capture_nodes_for_save(kind="voice", source=a.source, direct=a.direct)
+        if client is not None:
+            try:
+                res = client.call("profile.save", {"name": a.name, "title": a.target, "kind": "voice", "tier": voice_tier})
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ голос сохранён: {res.get('name')} — {res.get('title')} ({res.get('path')})")
+            return 0
+        try:
+            prof = PR.snapshot_to_profile(a.name, a.target, nodes or {}, kind="voice", tier=voice_tier)
+            if not prof.items:
+                print("✗ нет прочитанных голосовых узлов SC3 для сохранения", file=sys.stderr)
+                return 1
+            path = PR.save_profile(prof, kind="voice", validate=True)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"✗ не удалось сохранить голос: {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ голос сохранён: {prof.name} — {prof.title} ({path})")
+        return 0
+    if a.voice_action == "delete":
+        client = _try_daemon_client(a.direct)
+        if client is not None:
+            try:
+                client.call("profile.delete", {"name": a.name, "kind": "voice"})
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ голос удалён: {a.name}")
+            return 0
+        try:
+            PR.delete_profile(a.name, kind="voice")
+        except FileNotFoundError:
+            print(f"✗ голос не найден: {a.name}", file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ голос удалён: {a.name}")
+        return 0
+    if a.voice_action == "duplicate":
+        client = _try_daemon_client(a.direct)
+        if client is not None:
+            try:
+                params: dict = {"src": a.name, "name": a.target, "kind": "voice"}
+                if a.title:
+                    params["title"] = a.title
+                res = client.call("profile.duplicate", params)
+            except ipc.IpcError as exc:
+                print(f"✗ {exc.message}", file=sys.stderr)
+                return 1
+            finally:
+                client.close()
+            print(f"✓ голос скопирован: {res.get('name')} — {res.get('title')}")
+            return 0
+        try:
+            prof = PR.duplicate_profile(a.name, a.target, a.title or None, kind="voice")
+        except (FileNotFoundError, OSError, ValueError, TypeError) as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        print(f"✓ голос скопирован: {prof.name} — {prof.title}")
         return 0
     try:
         prof = PR.load_voice_preset(a.name)
@@ -1110,15 +1626,19 @@ def cmd_overlay(a) -> int:
         return 0
     health_ok = False
     health_note = ""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read(4096).decode("utf-8"))
                 health_ok = bool(isinstance(payload, dict) and payload.get("ok"))
+    except urllib.error.HTTPError as exc:
+        health_note = str(exc)
+        exc.close()
     except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as exc:
         health_note = str(exc)
     print(f"OBS Browser Source URL: {url}")
-    print(f"  параметры: {url}?theme=transparent&lang=ru&compact=0&meter=1")
+    print(f"  параметры: {url}?theme=transparent&lang=ru&compact=0&meter=1&dsp=1&out=1")
     print(f"  в конфиге: {'включён' if enabled else 'выключен'} (obs.overlay_ws_enabled)")
     if health_ok:
         print("  проверка /health: ✓ отвечает")
@@ -1194,6 +1714,7 @@ def main(argv=None) -> int:
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     stm = sub.add_parser("status")
     stm.add_argument("--direct", action="store_true", help="обратиться к SC3 напрямую, в обход sc3d")
+    stm.add_argument("--json", action="store_true", help="вывести сводку в JSON")
     stm.set_defaults(fn=cmd_status)
     sub.add_parser("descriptor").set_defaults(fn=cmd_descriptor)
     d = sub.add_parser("dump")
@@ -1202,11 +1723,24 @@ def main(argv=None) -> int:
     li = sub.add_parser("listen")
     li.add_argument("seconds", nargs="?", type=float, default=180.0)
     li.set_defaults(fn=cmd_listen)
-    sub.add_parser("live").set_defaults(fn=cmd_live)
+    lv = sub.add_parser("live")
+    lv.add_argument("--json", action="store_true", help="вывести статус эфира в JSON")
+    lv.set_defaults(fn=cmd_live)
     stp = sub.add_parser("state")
     stp.add_argument("--direct", action="store_true", help="обратиться к SC3 напрямую, в обход sc3d")
     stp.set_defaults(fn=cmd_state)
-    sub.add_parser("params").set_defaults(fn=cmd_params)
+    cf = sub.add_parser("config", help="чтение и изменение конфигурации OpenSC3")
+    cf.add_argument("config_action", choices=("path", "get", "set", "reset"))
+    cf.add_argument("key", nargs="?", help="ключ секция.поле (или секция для get/reset)")
+    cf.add_argument("value", nargs="?", help="значение для set")
+    cf.add_argument("--json", action="store_true", help="вывести в JSON (для get)")
+    cf.add_argument("--direct", action="store_true", help="работать напрямую с config.toml, в обход sc3d")
+    cf.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
+    cf.set_defaults(fn=cmd_config)
+    pm = sub.add_parser("params")
+    pm.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="фильтр по уровню допуска")
+    pm.add_argument("--json", action="store_true", help="вывести полный список параметров в JSON")
+    pm.set_defaults(fn=cmd_params)
     st = sub.add_parser("set")
     st.add_argument("key")
     st.add_argument("value")
@@ -1216,34 +1750,48 @@ def main(argv=None) -> int:
     _send_flags(st)
     st.set_defaults(fn=cmd_set)
     pr = sub.add_parser("profile")
-    pr.add_argument("action", choices=("list", "show", "diff", "apply"))
-    pr.add_argument("name", nargs="?")
+    pr.add_argument("action", choices=("list", "show", "diff", "apply", "save", "delete", "duplicate", "export", "import"))
+    pr.add_argument("name", nargs="?", metavar="ИМЯ")
+    pr.add_argument("target", nargs="?", metavar="ЗАГОЛОВОК|НОВЫЙ")
+    pr.add_argument("--title", default=None, help="заголовок для duplicate")
+    pr.add_argument("--slug", default=None, help="имя (slug) для import")
+    pr.add_argument("-o", "--output", default=None, help="файл для export")
     pr.add_argument("--from", dest="source", metavar="ДАМП")
     pr.add_argument("--direct", action="store_true", help="работать напрямую, в обход sc3d")
     pr.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
     _send_flags(pr)
     pr.set_defaults(fn=cmd_profile)
     un = sub.add_parser("undo")
+    un.add_argument("--list", action="store_true", help="показать последние сеансы журнала без обращения к SC3")
     un.add_argument("--direct", action="store_true", help="откатить напрямую, в обход sc3d")
     un.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
     _send_flags(un)
     un.set_defaults(fn=cmd_undo)
     dm = sub.add_parser("daemon", help="управление службой пользователя sc3d")
-    dm.add_argument("daemon_action", choices=("run", "status"))
+    dm.add_argument("daemon_action", choices=("run", "status", "refresh", "cancel", "section"))
+    dm.add_argument("target", nargs="?", metavar="ID|СЕКЦИЯ")
     dm.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
+    dm.add_argument("--config", default=None, help="для `run`: путь к config.toml")
     dm.add_argument("--fake", default=None, help="для `run`: сценарий поддельного устройства")
+    dm.add_argument("--json", action="store_true", help="вывести ответ в JSON")
     dm.set_defaults(fn=cmd_daemon)
     fc = sub.add_parser("factory", help="заводской снимок узлов SC3 без имён прошивки")
     fc_sub = fc.add_subparsers(dest="factory_action", required=True)
+    fc_st = fc_sub.add_parser("status")
+    fc_st.add_argument("-o", "--output", default=None)
+    fc_st.add_argument("--json", action="store_true", help="вывести статус в JSON")
+    fc_st.set_defaults(fn=cmd_factory)
     fc_cap = fc_sub.add_parser("capture")
     fc_cap.add_argument("-o", "--output", default=None)
+    fc_cap.add_argument("--direct", action="store_true", help="снять снимок напрямую, в обход sc3d")
+    fc_cap.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
     fc_cap.set_defaults(fn=cmd_factory)
     fc_imp = fc_sub.add_parser("import")
     fc_imp.add_argument("dump")
     fc_imp.add_argument("-o", "--output", default=None)
     fc_imp.set_defaults(fn=cmd_factory)
     wt = sub.add_parser("watch", help="поток состояния sc3d (JSON или Waybar)")
-    wt.add_argument("--topics", default="state", help="темы через запятую (state,levels,job,config)")
+    wt.add_argument("--topics", default="state", help="темы через запятую (state,notice,write,config,section,levels)")
     wt.add_argument("--format", choices=("json", "waybar"), default="json")
     wt.add_argument("--once", action="store_true", help="вывести снимок и завершиться")
     wt.add_argument("--socket", default=None, help="путь к Unix-сокету sc3d")
@@ -1254,8 +1802,11 @@ def main(argv=None) -> int:
     _send_flags(ab)
     ab.set_defaults(fn=cmd_ab)
     vo = sub.add_parser("voice", help="пресеты голосов и пользовательские голоса")
-    vo.add_argument("voice_action", choices=("list", "show", "apply"))
-    vo.add_argument("name", nargs="?")
+    vo.add_argument("voice_action", choices=("list", "show", "apply", "save", "delete", "duplicate"))
+    vo.add_argument("name", nargs="?", metavar="ИМЯ")
+    vo.add_argument("target", nargs="?", metavar="ЗАГОЛОВОК|НОВЫЙ")
+    vo.add_argument("--title", default=None, help="заголовок для duplicate")
+    vo.add_argument("--from", dest="source", metavar="ДАМП")
     vo.add_argument("--direct", action="store_true", help="работать напрямую, в обход sc3d")
     vo.add_argument("--tier", choices=("dsp_safe", "dsp_full"), default=None, help="уровень допуска записи")
     _send_flags(vo)
@@ -1283,14 +1834,36 @@ def main(argv=None) -> int:
     uni.add_argument("--dry-run", action="store_true", help="только список, ничего не удаляет")
     uni.set_defaults(fn=cmd_uninstall)
     a = ap.parse_args(argv)
-    if a.cmd == "profile" and a.action != "list" and not a.name:
-        ap.error(f"для `profile {a.action}` требуется имя профиля")
-    if a.cmd == "profile" and a.action in ("list", "show", "diff") and a.write:
-        ap.error(f"--write не поддерживается для `profile {a.action}`")
-    if a.cmd == "voice" and a.voice_action != "list" and not a.name:
-        ap.error(f"для `voice {a.voice_action}` требуется имя пресета голоса")
-    if a.cmd == "voice" and a.voice_action in ("list", "show") and a.write:
-        ap.error(f"--write не поддерживается для `voice {a.voice_action}`")
+    if a.cmd == "config":
+        if a.config_action == "set" and (not a.key or a.value is None):
+            ap.error("для `config set` требуются <ключ> и <значение>")
+        if a.config_action == "path" and (a.key is not None or a.value is not None):
+            ap.error("`config path` не принимает аргументов")
+    if a.cmd == "daemon":
+        if a.daemon_action == "section" and a.target not in ("mic", "voice", "electric", "routing"):
+            ap.error("для `daemon section` укажи секцию: mic, voice, electric или routing")
+        if a.daemon_action in ("run", "status", "refresh") and a.target is not None:
+            ap.error(f"`daemon {a.daemon_action}` не принимает позиционного аргумента")
+    if a.cmd == "profile":
+        if a.action != "list" and not a.name:
+            ap.error(f"для `profile {a.action}` требуется имя/путь")
+        if a.action == "save" and not a.target:
+            ap.error("для `profile save` требуются <slug> и <заголовок>")
+        if a.action == "duplicate" and not a.target:
+            ap.error("для `profile duplicate` требуются <исходный> и <новый_slug>")
+        if a.action != "apply" and a.write:
+            ap.error(f"--write не поддерживается для `profile {a.action}`")
+    if a.cmd == "voice":
+        if a.voice_action != "list" and not a.name:
+            ap.error(f"для `voice {a.voice_action}` требуется имя")
+        if a.voice_action == "save" and not a.target:
+            ap.error("для `voice save` требуются <slug> и <заголовок>")
+        if a.voice_action == "duplicate" and not a.target:
+            ap.error("для `voice duplicate` требуются <исходный> и <новый_slug>")
+        if a.voice_action != "apply" and a.write:
+            ap.error(f"--write не поддерживается для `voice {a.voice_action}`")
+    if a.cmd == "undo" and a.list and a.write:
+        ap.error("--list несовместим с --write")
     if getattr(a, "write", False) and getattr(a, "source", None):
         ap.error("--from — только для сухого прогона: перед записью снимок снимается с самого SC3")
     try:

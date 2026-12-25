@@ -1,6 +1,6 @@
 [Unit]
 Description=OpenSC3 daemon (fifine SC3 control arbiter)
-After=pipewire.service
+After=pipewire.service wireplumber.service
 
 [Service]
 Type=notify

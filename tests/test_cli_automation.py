@@ -29,6 +29,7 @@ class _DaemonFixture:
         self.journal_path = tmp_root / "state" / "opensc3" / "writes.jsonl"
         cfg = C.Config(
             safety=C.SafetyConfig(write_tier=write_tier),
+            polling=C.PollingConfig(background_mode="drift_only"),
             profiles=C.ProfilesConfig(ab_slot_b="clean"),
             obs=C.ObsConfig(overlay_ws_enabled=overlay, overlay_ws_port=port),
         )
@@ -204,6 +205,176 @@ class CliAutomation(unittest.TestCase):
 
         code, _out, err = self._run_cli(["ab", "--write"], sock=fix.sock_path)
         self.assertEqual(code, 0, err)
+
+    def test_milestone5_config_profile_voice_factory_daemon_and_json_cli(self):
+        # config path/get/set/reset (local fallback without daemon)
+        code, out, err = self._run_cli(["config", "path"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.strip().endswith("config.toml"))
+
+        code, out, err = self._run_cli(["config", "set", "obs.overlay_ws_port", "4477"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "obs.overlay_ws_port = 4477")
+
+        code, out, err = self._run_cli(["config", "get", "obs.overlay_ws_port", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), 4477)
+
+        code, out, err = self._run_cli(["config", "set", "obs.overlay_ws_enabled", "true"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "obs.overlay_ws_enabled = true")
+
+        code, out, err = self._run_cli(["config", "reset", "obs"])
+        self.assertEqual(code, 0, err)
+        code, out, err = self._run_cli(["config", "get", "obs.overlay_ws_port"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), "4466")
+
+        # params: eq.on & eq.pregain visible, repeated bands collapsed, --tier & --json
+        code, out, err = self._run_cli(["params"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("eq.on", out)
+        self.assertIn("eq.pregain", out)
+        self.assertIn("eq.1.freq", out)
+        self.assertNotIn("eq.2.freq", out)
+        self.assertNotIn("mon_eq.2.freq", out)
+
+        code, out, err = self._run_cli(["params", "--tier", "dsp_safe", "--json"])
+        self.assertEqual(code, 0, err)
+        plist = json.loads(out)
+        self.assertTrue(all(item["tier"] == "dsp_safe" for item in plist))
+        self.assertTrue(any(item["key"] == "eq.pregain" for item in plist))
+
+        # live --json (mock live_status)
+        from opensc3 import obs as OBS
+        from opensc3.model import Live
+        with mock.patch.object(OBS, "live_status", return_value=(Live.OFF, None)):
+            code, out, err = self._run_cli(["live", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["live"], "off")
+
+        # undo --list and empty undo --write returns 0 without opening USB
+        code, out, err = self._run_cli(["undo", "--list"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("журнал пуст", out)
+        with mock.patch.object(cli, "_write") as m_write:
+            code, out, err = self._run_cli(["undo", "--write"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("возвращать нечего", out)
+        m_write.assert_not_called()
+
+        # factory status (missing -> 1)
+        code, out, _err = self._run_cli(["factory", "status", "--json"])
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["exists"])
+
+        # profile save (--from dump), export, import, duplicate, delete
+        dump_path = self.root / "sample-dump.json"
+        dump_path.write_text(json.dumps({
+            "nodes": {
+                "0xac": {"values": [1, 0, 4096]},
+                "0x82": {"values": [1, -4500, 2, 10, 100]},
+                "0x88": {"values": [1, 120, 80]},
+            }
+        }), encoding="utf-8")
+        code, out, err = self._run_cli(["profile", "save", "night-test", "Night Test", "--from", str(dump_path)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("night-test", out)
+
+        exp_path = self.root / "night-exp.toml"
+        code, _out, err = self._run_cli(["profile", "export", "night-test", "-o", str(exp_path)])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(exp_path.is_file())
+
+        code, _out, err = self._run_cli(["profile", "import", str(exp_path), "--slug", "night-imp"])
+        self.assertEqual(code, 0, err)
+
+        code, _out, err = self._run_cli(["profile", "duplicate", "night-imp", "night-dup", "--title", "Night Dup"])
+        self.assertEqual(code, 0, err)
+
+        for slug in ("night-dup", "night-imp", "night-test"):
+            code, _out, err = self._run_cli(["profile", "delete", slug])
+            self.assertEqual(code, 0, err)
+
+        # voice save (--from dump), duplicate, delete
+        code, _out, err = self._run_cli(["voice", "save", "my-v", "My Voice", "--from", str(dump_path)])
+        self.assertEqual(code, 0, err)
+        code, _out, err = self._run_cli(["voice", "duplicate", "my-v", "my-v2", "--title", "My Voice 2"])
+        self.assertEqual(code, 0, err)
+        for slug in ("my-v2", "my-v"):
+            code, _out, err = self._run_cli(["voice", "delete", slug])
+            self.assertEqual(code, 0, err)
+
+        # daemon status --json, refresh, cancel, section, status --json, factory capture via daemon, config via daemon
+        fix = _DaemonFixture(self.root, write_tier="off")
+        fix.start()
+        self.addCleanup(fix.stop)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if W.MIC_TRIM in fix.daemon.state.sc3.nodes:
+                break
+            time.sleep(0.05)
+
+        code, out, err = self._run_cli(["daemon", "status", "--json", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("snapshot", json.loads(out))
+
+        code, out, err = self._run_cli(["status", "--json"], sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("state", json.loads(out))
+
+        code, out, err = self._run_cli(["daemon", "refresh", "--json", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["ok"])
+
+        code, out, err = self._run_cli(["daemon", "cancel", "--json", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["cancelled"])
+
+        code, out, err = self._run_cli(["daemon", "section", "voice", "--json", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["section"], "voice")
+
+        code, out, err = self._run_cli(["config", "set", "ui.language", "en", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fix.daemon.config.ui.language, "en")
+
+        code, out, err = self._run_cli(["factory", "capture", "--socket", str(fix.sock_path)],
+                                       sock=fix.sock_path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("через sc3d", out)
+        self.assertTrue(fix.base_path.is_file())
+
+        code, out, err = self._run_cli(["factory", "status", "-o", str(fix.base_path), "--json"])
+        self.assertEqual(code, 0, err)
+        fst = json.loads(out)
+        self.assertTrue(fst["exists"])
+        self.assertGreater(fst["node_count"], 0)
+        self.assertEqual(fst["source"], "cli_daemon_capture")
+        self.assertNotIn("captured_at", fst)
+
+        # profile duplicate kind="voice" via daemon RPC
+        with ipc.IpcClient(fix.sock_path, timeout=2.0) as client:
+            dup_res = client.call("profile.duplicate", {"src": "robot", "name": "robot-copy", "kind": "voice"})
+            self.assertEqual(dup_res["name"], "robot-copy")
+            client.call("profile.delete", {"name": "robot-copy", "kind": "voice"})
+
+        # overlay check bypasses HTTP_PROXY via build_opener(ProxyHandler({})) and closes HTTPError
+        import urllib.error
+        import urllib.request
+        fake_err = urllib.error.HTTPError("http://127.0.0.1:4466/health", 503, "Service Unavailable", {}, io.BytesIO(b""))
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = fake_err
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener) as m_build:
+            code, _out, _err = self._run_cli(["overlay", "--check"], sock=fix.sock_path)
+        self.assertEqual(code, 1)
+        m_build.assert_called_once()
+        self.assertTrue(fake_err.closed)
 
 
 if __name__ == "__main__":

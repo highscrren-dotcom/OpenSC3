@@ -1835,11 +1835,16 @@ class Daemon:
             src = params.get("src")
             name = params.get("name")
             title = params.get("title")
+            kind = str(params.get("kind", "profile"))
+            if kind not in ("profile", "voice"):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", f"неизвестный тип kind: {kind!r}")
             if not isinstance(src, str) or not src or not isinstance(name, str) or not name:
                 raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "требуются строковые поля src и name")
             clean_title = title.strip() if isinstance(title, str) and title.strip() else None
             try:
-                prof = PR.duplicate_profile(src, name, clean_title, factory_profile=self._load_factory())
+                prof = PR.duplicate_profile(
+                    src, name, clean_title, kind=kind, factory_profile=self._load_factory() if kind == "profile" else None
+                )
             except (FileNotFoundError, OSError, ValueError, TypeError, W.WriteError) as exc:
                 raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
             return _profile_summary(prof)
