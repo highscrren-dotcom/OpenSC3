@@ -294,7 +294,7 @@ def _ipc_run_write(client, method: str, params: dict, label: str) -> int:
             data = ev.get("data") or {}
             if data.get("job_id") != job_id:
                 continue
-            if name == "write.progress" and data.get("op") not in ("start", None):
+            if name == "write.progress" and data.get("op") not in ("start", "intent", None):
                 print(f"  [{data.get('done', 0)}/{data.get('total', '?')}] {data.get('key', '')}")
             elif name == "write.done":
                 status = data.get("status")

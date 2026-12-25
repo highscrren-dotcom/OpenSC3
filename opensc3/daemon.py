@@ -282,6 +282,7 @@ class Daemon:
         self._audio_thread: threading.Thread | None = None
         self._overlay_server = None
         self._overlay_clients: set[Any] = set()
+        self._overlay_tasks: set[asyncio.Task[Any]] = set()
         self._overlay_port: int | None = None
         self._overlay_levels_tick = 0
         self._stop_event: asyncio.Event | None = None
@@ -493,6 +494,7 @@ class Daemon:
 
     # -- оверлей HTTP + WebSocket (строго read-only, только 127.0.0.1) ------------------------------------
 
+    _OVERLAY_MAX_CLIENTS = 32
     _OVERLAY_HTML_PATH = Path(__file__).resolve().parent / "app" / "overlay.html"
     _OVERLAY_HTML_CACHE: bytes | None = None
     _OVERLAY_CSP = (
@@ -510,28 +512,59 @@ class Daemon:
         with self._state_lock:
             st = self._state
             prof_label = self._applied_profile
+            drift = self._drift_active
             query_dict = dict(self._query_dict) if self._query_dict is not None else None
+        with self._lock:
+            circuit_open = bool(self._blocked)
         dsp_load_pct = None
+        dsp_ram_pct = None
         if query_dict is not None:
             cpu_mhz = query_dict.get("cpu_mhz") or 0
+            ram_max = query_dict.get("ram_max_kb") or 0
             if cpu_mhz:
                 dsp_load_pct = round(100 * query_dict["mcps"] / cpu_mhz)
+            if ram_max:
+                dsp_ram_pct = round(100 * query_dict["ram_kb"] / ram_max)
+        electric_key = st.sc3.electric_key
+        at_node = st.sc3.nodes.get(R.AUTOTUNE)
+        if electric_key is None and at_node and len(at_node) >= 2 and at_node[0] and at_node[1] == ord("X"):
+            electric_key = "X"
+        prof_slug = st.profile or prof_label
+        prof_title = ""
+        if prof_slug:
+            if prof_slug in PR.PROFILES:
+                prof_title = PR.PROFILES[prof_slug].title
+            elif prof_slug == "factory":
+                prof_title = "Factory"
+            else:
+                prof_title = prof_slug
         return json.dumps({
             "type": "state",
             "link": st.sc3.link.value,
             "live": st.live.value,
+            "live_since": st.live_since,
             "mic_fader": st.sc3.mic.fader,
             "mic_muted": st.sc3.mic.muted,
+            "mic_trim_db": st.sc3.mic.trim_db,
             "pw_muted": st.audio.pw_muted,
             "line_in_fader": st.sc3.line_in.fader,
             "voice": st.sc3.voice,
-            "electric_key": st.sc3.electric_key,
-            "profile": st.profile or prof_label,
+            "electric_key": electric_key,
+            "profile": prof_slug,
+            "profile_title": prof_title,
             "to_pc_db": st.audio.to_pc_db,
             "from_pc_db": st.audio.from_pc_db,
             "audio_present": st.audio.present,
             "dsp_load_pct": dsp_load_pct,
+            "dsp_ram_pct": dsp_ram_pct,
+            "drift": drift,
+            "circuit_open": circuit_open,
         }, ensure_ascii=False, separators=(",", ":"))
+
+    def _spawn_overlay_broadcast(self, payload: str) -> None:
+        task = asyncio.create_task(self._broadcast_overlay(payload))
+        self._overlay_tasks.add(task)
+        task.add_done_callback(self._overlay_tasks.discard)
 
     def _schedule_overlay_push(self) -> None:
         loop = self._loop
@@ -539,7 +572,7 @@ class Daemon:
             return
         payload = self._overlay_payload()
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._broadcast_overlay(payload)))
+            loop.call_soon_threadsafe(self._spawn_overlay_broadcast, payload)
 
     def _schedule_overlay_levels(self, to_pc: float | None, from_pc: float | None) -> None:
         loop = self._loop
@@ -554,7 +587,7 @@ class Daemon:
             separators=(",", ":"),
         )
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._broadcast_overlay(payload)))
+            loop.call_soon_threadsafe(self._spawn_overlay_broadcast, payload)
 
     async def _broadcast_overlay(self, payload: str) -> None:
         dead: list[Any] = []
@@ -573,35 +606,54 @@ class Daemon:
         upgrade = request.headers.get("Upgrade", "")
         if upgrade.lower() == "websocket":
             return None
+        method = str(getattr(request, "method", "GET") or "GET").upper()
+        if method not in ("GET", "HEAD"):
+            body = b"Method Not Allowed\n"
+            headers = Headers([
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Allow", "GET, HEAD"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Length", str(len(body))),
+            ])
+            return Response(405, "Method Not Allowed", headers, body)
         path = request.path.split("?", 1)[0]
         if path in ("/", "/index.html", "/overlay", "/overlay.html"):
-            body = self._load_overlay_html()
+            body = b"" if method == "HEAD" else self._load_overlay_html()
             headers = Headers([
                 ("Content-Type", "text/html; charset=utf-8"),
                 ("Cache-Control", "no-store"),
+                ("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
                 ("Content-Security-Policy", self._OVERLAY_CSP),
-                ("Content-Length", str(len(body))),
+                ("Content-Length", str(len(self._load_overlay_html()))),
             ])
             return Response(200, "OK", headers, body)
         if path == "/health":
-            body = json.dumps({"ok": True, "protocol": ipc.PROTOCOL_VERSION}).encode("utf-8")
+            raw = json.dumps({"ok": True, "protocol": ipc.PROTOCOL_VERSION}).encode("utf-8")
+            body = b"" if method == "HEAD" else raw
             headers = Headers([
                 ("Content-Type", "application/json; charset=utf-8"),
                 ("Cache-Control", "no-store"),
+                ("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
-                ("Content-Length", str(len(body))),
+                ("Content-Length", str(len(raw))),
             ])
             return Response(200, "OK", headers, body)
-        body = b"Not Found\n"
+        body = b"Not Found\n" if method != "HEAD" else b""
         headers = Headers([
             ("Content-Type", "text/plain; charset=utf-8"),
+            ("Referrer-Policy", "no-referrer"),
             ("X-Content-Type-Options", "nosniff"),
-            ("Content-Length", str(len(body))),
+            ("Content-Length", str(len(b"Not Found\n"))),
         ])
         return Response(404, "Not Found", headers, body)
 
     async def _handle_overlay_ws(self, ws) -> None:
+        if len(self._overlay_clients) >= self._OVERLAY_MAX_CLIENTS:
+            with contextlib.suppress(Exception):
+                await ws.close(code=1013, reason="too many overlay clients")
+            return
         self._overlay_clients.add(ws)
         self._audio_wake.set()
         try:

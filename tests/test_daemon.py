@@ -528,14 +528,25 @@ class DaemonTests(unittest.TestCase):
             self.assertIn("text/html", ctype)
             csp = resp.headers.get("Content-Security-Policy", "")
             self.assertIn("default-src 'none'", csp)
+            self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
             html = resp.read().decode("utf-8")
             self.assertIn("OpenSC3 Overlay", html)
             self.assertIsNone(re.search(r"https?://", html))
+            self.assertIn("hide_when_ok", html)
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
             self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
             payload = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(payload["ok"])
+
+        req_post = urllib.request.Request(f"http://127.0.0.1:{port}/", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as post_ctx:
+            urllib.request.urlopen(req_post, timeout=2.0)
+        try:
+            self.assertEqual(post_ctx.exception.code, 405)
+        finally:
+            post_ctx.exception.close()
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/nope", timeout=2.0)
@@ -553,10 +564,11 @@ class DaemonTests(unittest.TestCase):
         for path in ("/", "/ws"):
             data = asyncio.run(check_ws(path))
             self.assertEqual(data["type"], "state")
-            self.assertIn("link", data)
-            self.assertIn("live", data)
-            self.assertIn("to_pc_db", data)
-            self.assertIn("dsp_load_pct", data)
+            for k in (
+                "link", "live", "live_since", "to_pc_db", "from_pc_db",
+                "dsp_load_pct", "dsp_ram_pct", "mic_trim_db", "drift", "circuit_open", "profile_title",
+            ):
+                self.assertIn(k, data)
 
     def test_profile_duplicate_and_voices_list(self):
         h = self._start()

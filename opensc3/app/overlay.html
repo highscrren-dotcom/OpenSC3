@@ -21,6 +21,12 @@
     --sc3-accent-dark: #f0a83a;
     --sc3-page-bg-light: #e9ecf0;
     --sc3-page-bg-dark: #0e1014;
+    --sc3-ok-fg-light: #166534;
+    --sc3-ok-fg-dark: #bbf7d0;
+    --sc3-hw-fg-light: #991b1b;
+    --sc3-hw-fg-dark: #fecaca;
+    --sc3-pw-fg-light: #92400e;
+    --sc3-pw-fg-dark: #fde68a;
 
     --sc3-card: var(--sc3-card-light);
     --sc3-border: var(--sc3-border-light);
@@ -29,6 +35,9 @@
     --sc3-track: var(--sc3-track-light);
     --sc3-accent: var(--sc3-accent-light);
     --sc3-page-bg: var(--sc3-page-bg-light);
+    --sc3-ok-fg: var(--sc3-ok-fg-light);
+    --sc3-hw-fg: var(--sc3-hw-fg-light);
+    --sc3-pw-fg: var(--sc3-pw-fg-light);
 
     --sc3-ok: #22c55e;
     --sc3-warn: #f59e0b;
@@ -52,6 +61,9 @@
       --sc3-track: var(--sc3-track-dark);
       --sc3-accent: var(--sc3-accent-dark);
       --sc3-page-bg: var(--sc3-page-bg-dark);
+      --sc3-ok-fg: var(--sc3-ok-fg-dark);
+      --sc3-hw-fg: var(--sc3-hw-fg-dark);
+      --sc3-pw-fg: var(--sc3-pw-fg-dark);
     }
   }
 
@@ -64,6 +76,9 @@
       --sc3-track: light-dark(var(--sc3-track-light), var(--sc3-track-dark));
       --sc3-accent: light-dark(var(--sc3-accent-light), var(--sc3-accent-dark));
       --sc3-page-bg: light-dark(var(--sc3-page-bg-light), var(--sc3-page-bg-dark));
+      --sc3-ok-fg: light-dark(var(--sc3-ok-fg-light), var(--sc3-ok-fg-dark));
+      --sc3-hw-fg: light-dark(var(--sc3-hw-fg-light), var(--sc3-hw-fg-dark));
+      --sc3-pw-fg: light-dark(var(--sc3-pw-fg-light), var(--sc3-pw-fg-dark));
     }
   }
 
@@ -76,6 +91,9 @@
     --sc3-track: var(--sc3-track-dark);
     --sc3-accent: var(--sc3-accent-dark);
     --sc3-page-bg: var(--sc3-page-bg-dark);
+    --sc3-ok-fg: var(--sc3-ok-fg-dark);
+    --sc3-hw-fg: var(--sc3-hw-fg-dark);
+    --sc3-pw-fg: var(--sc3-pw-fg-dark);
   }
 
   html[data-theme="light"] {
@@ -87,6 +105,9 @@
     --sc3-track: var(--sc3-track-light);
     --sc3-accent: var(--sc3-accent-light);
     --sc3-page-bg: var(--sc3-page-bg-light);
+    --sc3-ok-fg: var(--sc3-ok-fg-light);
+    --sc3-hw-fg: var(--sc3-hw-fg-light);
+    --sc3-pw-fg: var(--sc3-pw-fg-light);
   }
 
   html[data-theme="transparent"] {
@@ -98,11 +119,21 @@
     --sc3-track: var(--sc3-track-dark);
     --sc3-accent: var(--sc3-accent-dark);
     --sc3-page-bg: transparent;
+    --sc3-ok-fg: var(--sc3-ok-fg-dark);
+    --sc3-hw-fg: var(--sc3-hw-fg-dark);
+    --sc3-pw-fg: var(--sc3-pw-fg-dark);
   }
 
-  * {
-    box-sizing: border-box;
+  @media (prefers-color-scheme: light) {
+    html[data-theme="auto"] {
+      color-scheme: light;
+      --sc3-ok-fg: var(--sc3-ok-fg-light);
+      --sc3-hw-fg: var(--sc3-hw-fg-light);
+      --sc3-pw-fg: var(--sc3-pw-fg-light);
+    }
   }
+
+  * { box-sizing: border-box; }
 
   html, body {
     margin: 0;
@@ -118,6 +149,16 @@
     container-name: overlay;
     width: 100%;
     padding: 8px;
+    transition: opacity 0.2s ease;
+  }
+
+  .overlay-host.stale .card {
+    opacity: 0.68;
+  }
+
+  .overlay-host.auto-hidden {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .card {
@@ -140,6 +181,11 @@
     flex-wrap: nowrap;
     min-width: 0;
   }
+
+  .overlay-host[data-align="center"] .row { justify-content: center; }
+  .overlay-host[data-align="right"] .row { justify-content: flex-end; }
+  .overlay-host[data-align="center"] .meta,
+  .overlay-host[data-align="right"] .meta { margin-left: 0; }
 
   .dot {
     width: 9px;
@@ -170,28 +216,22 @@
   }
 
   .pill-mic-ok {
-    color: #bbf7d0;
+    color: var(--sc3-ok-fg);
     background: var(--sc3-ok-bg);
     border-color: rgba(34, 197, 94, 0.45);
   }
 
-  html[data-theme="light"] .pill-mic-ok { color: #166534; }
-
   .pill-mic-hw {
-    color: #fecaca;
+    color: var(--sc3-hw-fg);
     background: var(--sc3-muted-bg);
     border-color: rgba(239, 68, 68, 0.55);
   }
 
-  html[data-theme="light"] .pill-mic-hw { color: #991b1b; }
-
   .pill-mic-pw {
-    color: #fde68a;
+    color: var(--sc3-pw-fg);
     background: var(--sc3-pw-muted-bg);
     border-color: rgba(245, 158, 11, 0.55);
   }
-
-  html[data-theme="light"] .pill-mic-pw { color: #92400e; }
 
   .pill-mic-off {
     color: var(--sc3-dim);
@@ -207,26 +247,34 @@
   }
 
   .pill-unknown {
-    color: #fde68a;
+    color: var(--sc3-pw-fg);
     background: var(--sc3-pw-muted-bg);
     border-color: rgba(245, 158, 11, 0.55);
   }
 
-  html[data-theme="light"] .pill-unknown { color: #92400e; }
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sc3-warn);
+    flex: 0 0 auto;
+    animation: sc3-pulse 1.1s ease-in-out infinite;
+  }
 
   @keyframes sc3-pulse {
     0%, 100% { opacity: 1; }
-    50% { opacity: 0.72; }
+    50% { opacity: 0.65; }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pill-onair { animation: none; }
+    .pill-onair, .conn-dot { animation: none; }
+    .overlay-host { transition: none; }
   }
 
   .meta {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     margin-left: auto;
     min-width: 0;
     font-size: 12px;
@@ -252,12 +300,42 @@
     border-color: rgba(240, 168, 58, 0.45);
   }
 
+  .chip-warn {
+    color: var(--sc3-pw-fg);
+    background: var(--sc3-pw-muted-bg);
+    border-color: rgba(245, 158, 11, 0.5);
+  }
+
+  .meters {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .meter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .meter-tag {
+    font-family: var(--sc3-mono);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--sc3-dim);
+    width: 22px;
+    flex: 0 0 auto;
+    text-transform: uppercase;
+  }
+
   .meter-wrap {
     position: relative;
     height: 7px;
     border-radius: 999px;
     background: var(--sc3-track);
     overflow: hidden;
+    flex: 1 1 auto;
   }
 
   .meter-fill {
@@ -269,22 +347,19 @@
     will-change: transform;
   }
 
+  .meter-fill.out {
+    background: linear-gradient(90deg, #38bdf8 0%, #38bdf8 70%, #f59e0b 88%, #ef4444 100%);
+  }
+
   .meter-peak {
     position: absolute;
     top: 0;
     bottom: 0;
     width: 2px;
     left: 0;
-    transform: translateX(-2px);
     background: var(--sc3-text);
-    opacity: 0.85;
-    will-change: transform;
-  }
-
-  .meter-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    opacity: 0;
+    will-change: left;
   }
 
   .db-label {
@@ -304,14 +379,16 @@
 
   .hidden { display: none !important; }
 
-  /* Compact mode via ?compact=1 or narrow container */
+  /* Compact mode via ?compact=1 */
   .overlay-host.compact .card {
     padding: 6px 10px;
     gap: 5px;
     border-radius: 999px;
   }
   .overlay-host.compact .meta,
-  .overlay-host.compact .db-label {
+  .overlay-host.compact .db-label,
+  .overlay-host.compact .meter-tag,
+  .overlay-host.compact .status-line {
     display: none;
   }
   .overlay-host.compact .meter-wrap {
@@ -321,7 +398,8 @@
   /* Fallback media query for browsers without container queries */
   @media (max-width: 340px) {
     .overlay-host .meta,
-    .overlay-host .db-label {
+    .overlay-host .db-label,
+    .overlay-host .meter-tag {
       display: none;
     }
     .overlay-host .card {
@@ -330,20 +408,23 @@
     }
   }
 
+  /* Container query overrides fallback cleanly with matching specificity */
   @supports (container-type: inline-size) {
     @media (max-width: 340px) {
-      .overlay-host .meta,
-      .overlay-host .db-label {
+      .overlay-host:not(.compact) .meta,
+      .overlay-host:not(.compact) .db-label,
+      .overlay-host:not(.compact) .meter-tag {
         display: flex;
       }
     }
     @container overlay (max-width: 340px) {
-      .card {
+      .overlay-host .card {
         padding: 6px 10px;
         gap: 6px;
       }
-      .meta,
-      .db-label {
+      .overlay-host .meta,
+      .overlay-host .db-label,
+      .overlay-host .meter-tag {
         display: none;
       }
     }
@@ -351,7 +432,7 @@
 </style>
 </head>
 <body>
-<div id="host" class="overlay-host" role="status" aria-live="polite">
+<div id="host" class="overlay-host stale" data-align="left" role="status" aria-live="polite">
   <div class="card">
     <div class="row">
       <span id="micPill" class="pill pill-mic-off">
@@ -359,18 +440,31 @@
         <span id="micText">MIC</span>
       </span>
       <span id="livePill" class="pill pill-onair hidden">ON AIR</span>
+      <span id="connDot" class="conn-dot" title="Connecting"></span>
       <div class="meta">
         <span id="profileChip" class="chip hidden"></span>
         <span id="voiceChip" class="chip chip-accent hidden"></span>
         <span id="keyChip" class="chip chip-accent hidden"></span>
+        <span id="dspChip" class="chip hidden"></span>
       </div>
     </div>
-    <div id="meterRow" class="meter-row">
-      <div class="meter-wrap" style="flex: 1 1 auto;">
-        <div id="meterFill" class="meter-fill"></div>
-        <div id="meterPeak" class="meter-peak"></div>
+    <div id="metersWrap" class="meters">
+      <div id="meterInRow" class="meter-row">
+        <span id="inTag" class="meter-tag hidden">IN</span>
+        <div class="meter-wrap">
+          <div id="meterInFill" class="meter-fill"></div>
+          <div id="meterInPeak" class="meter-peak"></div>
+        </div>
+        <span id="dbInLabel" class="db-label">— дБ</span>
       </div>
-      <span id="dbLabel" class="db-label">— дБ</span>
+      <div id="meterOutRow" class="meter-row hidden">
+        <span class="meter-tag">OUT</span>
+        <div class="meter-wrap">
+          <div id="meterOutFill" class="meter-fill out"></div>
+          <div id="meterOutPeak" class="meter-peak"></div>
+        </div>
+        <span id="dbOutLabel" class="db-label">— дБ</span>
+      </div>
     </div>
     <div id="connNote" class="status-line hidden"></div>
   </div>
@@ -387,51 +481,100 @@
   const lang = (params.get("lang") || "ru").toLowerCase() === "en" ? "en" : "ru";
   document.documentElement.lang = lang;
 
+  const rawAlign = (params.get("align") || "left").toLowerCase();
+  const align = ["left", "center", "right"].includes(rawAlign) ? rawAlign : "left";
+
+  const showMeter = params.get("meter") !== "0";
+  const showOut = showMeter && params.get("out") === "1";
+  const showDsp = params.get("dsp") === "1";
+  const showProfile = params.get("profile") !== "0";
+  const showFx = params.get("fx") !== "0";
+  const showLive = params.get("live") !== "0";
+  const hideWhenOk = params.get("hide_when_ok") === "1";
+
   const I18N = {
     ru: {
       micOn: "MIC",
       muteHw: "MUTE HW",
       mutePw: "MUTE PW",
+      connecting: "ПОДКЛЮЧЕНИЕ",
       disconnected: "НЕТ СВЯЗИ",
+      noAccess: "НЕТ ДОСТУПА",
+      foreign: "ДРУГАЯ FW",
+      error: "ОШИБКА USB",
       onAir: "В ЭФИРЕ",
       liveUnknown: "ЭФИР ?",
       reconnecting: "Переподключение к sc3d…",
       dbUnit: "дБ",
+      voices: {
+        clear: "Обычный",
+        male: "Мужской",
+        female: "Женский",
+        robot: "Робот",
+        monster: "Монстр",
+        baby: "Ребёнок",
+        elder: "Пожилой",
+        hall: "Зал",
+        radio_fx: "Рация",
+      },
     },
     en: {
       micOn: "MIC",
       muteHw: "MUTE HW",
       mutePw: "MUTE PW",
+      connecting: "CONNECTING",
       disconnected: "OFFLINE",
+      noAccess: "NO ACCESS",
+      foreign: "FOREIGN FW",
+      error: "USB ERROR",
       onAir: "ON AIR",
       liveUnknown: "LIVE ?",
       reconnecting: "Reconnecting to sc3d…",
       dbUnit: "dB",
+      voices: {
+        clear: "Clear",
+        male: "Male",
+        female: "Female",
+        robot: "Robot",
+        monster: "Monster",
+        baby: "Baby",
+        elder: "Elder",
+        hall: "Hall",
+        radio_fx: "Radio FX",
+      },
     },
   };
   const T = I18N[lang];
 
   const host = document.getElementById("host");
+  host.setAttribute("data-align", align);
   if (params.get("compact") === "1") {
     host.classList.add("compact");
   }
-  const showMeter = params.get("meter") !== "0";
-  const meterRow = document.getElementById("meterRow");
+
+  const metersWrap = document.getElementById("metersWrap");
+  const meterOutRow = document.getElementById("meterOutRow");
+  const inTag = document.getElementById("inTag");
   if (!showMeter) {
-    meterRow.classList.add("hidden");
+    metersWrap.classList.add("hidden");
+  } else if (showOut) {
+    meterOutRow.classList.remove("hidden");
+    inTag.classList.remove("hidden");
   }
 
   const micPill = document.getElementById("micPill");
   const micDot = document.getElementById("micDot");
   const micText = document.getElementById("micText");
   const livePill = document.getElementById("livePill");
+  const connDot = document.getElementById("connDot");
   const profileChip = document.getElementById("profileChip");
   const voiceChip = document.getElementById("voiceChip");
   const keyChip = document.getElementById("keyChip");
-  const meterFill = document.getElementById("meterFill");
-  const meterPeak = document.getElementById("meterPeak");
-  const dbLabel = document.getElementById("dbLabel");
+  const dspChip = document.getElementById("dspChip");
   const connNote = document.getElementById("connNote");
+
+  micText.textContent = T.connecting;
+  connDot.title = T.reconnecting;
 
   const LOCAL_WS_RE = /^ws:\/\/(127\.0\.0\.1|localhost):\d{1,5}(\/.*)?$/;
   function resolveWsUrl() {
@@ -447,7 +590,7 @@
 
   const wsUrl = resolveWsUrl();
 
-  function setChip(el, text) {
+  function setChip(el, text, warn) {
     const clean = typeof text === "string" ? text.trim() : "";
     if (!clean) {
       el.textContent = "";
@@ -455,35 +598,102 @@
     } else {
       el.textContent = clean;
       el.classList.remove("hidden");
+      if (warn) el.classList.add("chip-warn");
+      else el.classList.remove("chip-warn");
     }
   }
 
-  let meterTarget = 0;
-  let meterCurrent = 0;
-  let peakLevel = 0;
-  let peakHoldUntil = 0;
-  let lastDb = null;
+  function makeMeter(fillId, peakId, labelId) {
+    return {
+      fill: document.getElementById(fillId),
+      peak: document.getElementById(peakId),
+      label: document.getElementById(labelId),
+      target: 0,
+      current: 0,
+      peakLevel: 0,
+      peakHoldUntil: 0,
+      lastDb: null,
+    };
+  }
+
+  const meterIn = makeMeter("meterInFill", "meterInPeak", "dbInLabel");
+  const meterOut = makeMeter("meterOutFill", "meterOutPeak", "dbOutLabel");
 
   function dbToUnit(db) {
     if (typeof db !== "number" || !Number.isFinite(db)) return 0;
     return Math.max(0, Math.min(1, (db + 60) / 60));
   }
 
-  function applyLevel(db) {
+  function applyLevel(meter, db) {
     if (typeof db === "number" && Number.isFinite(db)) {
-      lastDb = db;
-      meterTarget = dbToUnit(db);
+      meter.lastDb = db;
+      meter.target = dbToUnit(db);
       const now = performance.now();
-      if (meterTarget >= peakLevel) {
-        peakLevel = meterTarget;
-        peakHoldUntil = now + 900;
+      if (meter.target >= meter.peakLevel) {
+        meter.peakLevel = meter.target;
+        meter.peakHoldUntil = now + 900;
       }
-      dbLabel.textContent = db <= -99 ? `−∞ ${T.dbUnit}` : `${db.toFixed(0)} ${T.dbUnit}`;
+      meter.label.textContent = db <= -99 ? `−∞ ${T.dbUnit}` : `${db.toFixed(0)} ${T.dbUnit}`;
     } else {
-      lastDb = null;
-      meterTarget = 0;
-      dbLabel.textContent = `— ${T.dbUnit}`;
+      meter.lastDb = null;
+      meter.target = 0;
+      meter.peakLevel = 0;
+      meter.label.textContent = `— ${T.dbUnit}`;
     }
+  }
+
+  function stepMeter(meter, now) {
+    const alpha = meter.target >= meter.current ? 0.45 : 0.14;
+    meter.current += (meter.target - meter.current) * alpha;
+    if (meter.current < 0.001 && meter.target === 0) meter.current = 0;
+    if (now > meter.peakHoldUntil && meter.peakLevel > meter.current) {
+      meter.peakLevel = Math.max(meter.current, meter.peakLevel - 0.012);
+    }
+    meter.fill.style.transform = `scaleX(${meter.current.toFixed(4)})`;
+    const pct = Math.max(0, Math.min(100, meter.peakLevel * 100));
+    meter.peak.style.left = `${pct.toFixed(2)}%`;
+    meter.peak.style.opacity = meter.peakLevel > 0.01 && meter.lastDb !== null ? "0.85" : "0";
+  }
+
+  function formatElapsed(sinceSec) {
+    if (typeof sinceSec !== "number" || !Number.isFinite(sinceSec) || sinceSec <= 0) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - sinceSec));
+    const h = Math.floor(diff / 3600);
+    const m = Math.floor((diff % 3600) / 60);
+    const s = diff % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  let liveSince = null;
+  let lastLive = "off";
+
+  function updateLivePill() {
+    if (!showLive) {
+      livePill.className = "pill hidden";
+      return;
+    }
+    if (lastLive === "on") {
+      const elapsed = formatElapsed(liveSince);
+      livePill.textContent = elapsed ? `${T.onAir} ${elapsed}` : T.onAir;
+      livePill.className = "pill pill-onair";
+    } else if (lastLive === "unknown") {
+      livePill.textContent = T.liveUnknown;
+      livePill.className = "pill pill-unknown";
+    } else {
+      livePill.className = "pill hidden";
+    }
+  }
+
+  window.setInterval(() => {
+    if (lastLive === "on") updateLivePill();
+  }, 1000);
+
+  function linkLabel(link) {
+    if (link === "no_access") return T.noAccess;
+    if (link === "foreign") return T.foreign;
+    if (link === "error") return T.error;
+    return T.disconnected;
   }
 
   function applyState(msg) {
@@ -493,7 +703,8 @@
 
     if (!connected) {
       micPill.classList.add("pill-mic-off");
-      micText.textContent = T.disconnected;
+      micDot.classList.add(msg.link === "disconnected" ? "warn" : "bad");
+      micText.textContent = linkLabel(msg.link);
     } else if (msg.mic_muted === true) {
       micPill.classList.add("pill-mic-hw");
       micDot.classList.add("bad");
@@ -508,39 +719,55 @@
       micText.textContent = T.micOn;
     }
 
-    if (msg.live === "on") {
-      livePill.textContent = T.onAir;
-      livePill.className = "pill pill-onair";
-    } else if (msg.live === "unknown") {
-      livePill.textContent = T.liveUnknown;
-      livePill.className = "pill pill-unknown";
+    lastLive = msg.live || "off";
+    liveSince = typeof msg.live_since === "number" ? msg.live_since : null;
+    updateLivePill();
+
+    const profText = showProfile ? (msg.profile_title || msg.profile || "") : "";
+    setChip(profileChip, profText, false);
+
+    const vKey = typeof msg.voice === "string" ? msg.voice.trim() : "";
+    const vText = showFx && vKey ? (T.voices[vKey] || vKey) : "";
+    setChip(voiceChip, vText, false);
+
+    const eKey = typeof msg.electric_key === "string" ? msg.electric_key.trim() : "";
+    setChip(keyChip, showFx && eKey ? `♪ ${eKey}` : "", false);
+
+    if (showDsp) {
+      const parts = [];
+      if (typeof msg.dsp_load_pct === "number") parts.push(`CPU ${msg.dsp_load_pct}%`);
+      if (typeof msg.dsp_ram_pct === "number") parts.push(`RAM ${msg.dsp_ram_pct}%`);
+      const warnDsp = (typeof msg.dsp_load_pct === "number" && msg.dsp_load_pct >= 88)
+                   || (typeof msg.dsp_ram_pct === "number" && msg.dsp_ram_pct >= 84);
+      setChip(dspChip, parts.join(" · "), warnDsp);
     } else {
-      livePill.className = "pill hidden";
+      setChip(dspChip, "", false);
     }
 
-    setChip(profileChip, msg.profile || "");
-    setChip(voiceChip, msg.voice || "");
-    setChip(keyChip, msg.electric_key ? `♪ ${msg.electric_key}` : "");
-
     if (Object.prototype.hasOwnProperty.call(msg, "to_pc_db")) {
-      applyLevel(msg.to_pc_db);
+      applyLevel(meterIn, msg.to_pc_db);
+    }
+    if (showOut && Object.prototype.hasOwnProperty.call(msg, "from_pc_db")) {
+      applyLevel(meterOut, msg.from_pc_db);
+    }
+
+    if (hideWhenOk) {
+      const noteworthy = !connected
+        || msg.mic_muted === true
+        || msg.pw_muted === true
+        || lastLive !== "off"
+        || Boolean(vKey)
+        || Boolean(eKey)
+        || Boolean(msg.drift)
+        || Boolean(msg.circuit_open);
+      host.classList.toggle("auto-hidden", !noteworthy);
     }
   }
 
   function animate(now) {
-    const alpha = meterTarget >= meterCurrent ? 0.45 : 0.14;
-    meterCurrent += (meterTarget - meterCurrent) * alpha;
-    if (meterCurrent < 0.001 && meterTarget === 0) meterCurrent = 0;
-
-    if (now > peakHoldUntil && peakLevel > meterCurrent) {
-      peakLevel = Math.max(meterCurrent, peakLevel - 0.012);
-    }
-
     if (showMeter) {
-      meterFill.style.transform = `scaleX(${meterCurrent.toFixed(4)})`;
-      const pct = Math.max(0, Math.min(100, peakLevel * 100));
-      meterPeak.style.left = `${pct.toFixed(2)}%`;
-      meterPeak.style.opacity = peakLevel > 0.01 && lastDb !== null ? "0.85" : "0";
+      stepMeter(meterIn, now);
+      if (showOut) stepMeter(meterOut, now);
     }
     window.requestAnimationFrame(animate);
   }
@@ -560,6 +787,8 @@
 
     ws.addEventListener("open", () => {
       retryMs = 1000;
+      host.classList.remove("stale");
+      connDot.classList.add("hidden");
       connNote.classList.add("hidden");
       connNote.textContent = "";
     });
@@ -573,13 +802,19 @@
       }
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "levels") {
-        applyLevel(msg.to_pc_db);
+        applyLevel(meterIn, msg.to_pc_db);
+        if (showOut) applyLevel(meterOut, msg.from_pc_db);
       } else {
         applyState(msg);
       }
     });
 
     ws.addEventListener("close", () => {
+      host.classList.add("stale");
+      host.classList.remove("auto-hidden");
+      connDot.classList.remove("hidden");
+      applyLevel(meterIn, null);
+      if (showOut) applyLevel(meterOut, null);
       connNote.textContent = T.reconnecting;
       connNote.classList.remove("hidden");
       scheduleReconnect();
