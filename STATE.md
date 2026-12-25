@@ -1,6 +1,6 @@
 # Состояние проекта
 
-Обновлено: **2026-12-25**, s1dPC. Файл перезаписывается целиком в конце каждой сессии. История — `docs/JOURNAL.md`.
+Обновлено: **2026-12-26**, s1dPC. Файл перезаписывается целиком в конце каждой сессии. История — `docs/JOURNAL.md`.
 
 ## Что работает (проверено 25.12 вживую через `sc3d` и офлайн-тестами)
 
@@ -32,11 +32,17 @@
   - `profiles.py`: `RESERVED_VOICE_NAMES`, защита встроенных имён голосов в `validate_slug(..., kind=...)`, `save_profile`, `delete_profile`, `duplicate_profile`, копирование встроенных голосов через `load_voice_preset`;
   - `daemon.py`: helper `_enqueue_section`, отказ в `profile.save` при пустом снимке и автопостановка секции `voice` в очередь для `kind="voice"`;
   - автодополнения `fish`/`bash`/`zsh` установлены в `$HOME` командой `sc3 install --daemon --completions`.
-- **Проверки (26.12, ч. 2):** `sc3 doctor` — **всё в порядке** (0 проблем); `ruff check .` — чисто; offscreen-рендер `voice` `1200x1424` — без обрезки заголовков; `sc3d.service` — `active` (`connected`, эфир `OFF`, `kernel: clean`); полный прогон (при работающем `sc3d.service`) — **459/459 OK** за 66,02 с (0 ошибок, 0 пропусков, 0 предупреждений; включает `tests/test_safety.py`).
+- **Ночной пакет улучшений (26.12, этапы 1–6 — проверено и отправлено в `origin/main`):**
+  - `2062e14`: надёжность IPC (`EventStream` EOF → `IpcUnavailable`), `0xA6` в `SECTION_NODES["mic"]`, `wpctl get-volume` троттлинг + сброс `_pw_nodes` при потере PipeWire, `write.progress` на `intent`, `_running_job` для `write.cancel`, обработка `GroupParam` и синхронизация `_plan._seen` в `sc3d`, `dsp_metrics` и коалесцирование `mic.trim` в `backend.py`, убраны `ResourceWarning` в тестах `test_daemon.py`/`test_spectrum.py`;
+  - `b3bba1d`: OBS-оверлей `overlay.html` (100 % офлайн, строгий CSP + `Referrer-Policy: no-referrer`, `HEAD` 200 / `405`, лимит 32 WS-клиентов, новые поля `live_since`, `dsp_ram_pct`, `mic_trim_db`, `drift`, `circuit_open`, `profile_title`, `X`, параметры `dsp=1`, `out=1`, `profile=0|1`, `fx=0|1`, `live=0|1`, `hide_when_ok=1`, `align=`, `theme=auto`);
+  - `33ec94e`: полные настройки в `SettingsDialog.qml` (`interval_ms`, `hotplug_settle_ms`, `ab_slot_b`, `active`, валидация порта, диагностика), `eq.pregain` (59/59 Tier 1 `dsp_safe`), `mon_eq.pregain`, `rec_eq.pregain`, `drc_mon` `L/M/H` + `mode` + `q` + `pregain1/2` в `MicDrawer.qml`, `Pro`/`Classic`, `echo.direct`, `reverb.width/mono`, `plate.*`, `pitch.semitones` в `VoiceDrawer.qml`;
+  - `f953c51`: полная локализация RU/EN (в т.ч. трей и все ящики), убраны устаревшие подписи, добавлены горячие клавиши (`F5`, `Ctrl+R/M/B/Z/,/P/W/Q`, `Alt+1..4`, `Esc`) и расширенное меню трея (`Profiles`, `Undo`, `A/B`, `Stop write`);
+  - `51fad37`: паритет CLI (`config`, `profile save|delete|duplicate|export|import`, `voice save|delete|duplicate`, `factory status` + `capture` через `sc3d`, `daemon refresh|cancel|section|run --config|status --json`, `status --json`, `live --json`, `undo --list`, пустой `undo --write` без открытия USB, `params` с `eq.on`/`eq.pregain`, `--tier` и `--json`, `overlay` с `ProxyHandler({})`), переработаны `completions/{sc3.fish,sc3.bash,_sc3}`, обновлены `pyproject.toml`, `sc3d.service` (`After=pipewire.service wireplumber.service`), `opensc3.desktop`, `packaging/arch/README.md`, `README.md`, `README.ru.md`, `docs/INTEGRATIONS.md`;
+  - `b296d0b`: пойман и исправлен критический баг `Daemon._schedule()` (сброс `(self._t0, self._k)` при смене интервала `0.5 ↔ 2.0 с`, иначе `drift_only` прыгал в `+789 с` и замораживал опрос/запись), обновлён тест `SECTION_NODES["mic"]` в `tests/test_reader.py`.
+- **Проверки (26.12, финал):** `sc3 doctor` — **всё в порядке**; `ruff check .` — чисто; `udevadm verify` — `Success: 1 / Fail: 0`; `desktop-file-validate` — чисто; `bash -n`/`fish -n`/`zsh -n` — чисто; `sc3d.service` — `active` (`connected`, эфир `OFF`, `safety.write_tier = off`, `kernel: clean`); живой оверлей `http://127.0.0.1:4466/` (`GET` 200, 24 385 Б, `HEAD` 200, `POST` 405, `CSP` + `Referrer-Policy: no-referrer`, WS с новыми ключами `dsp_ram_pct`/`mic_trim_db`/`drift`/`circuit_open`/`profile_title`); `sc3 watch --once --format waybar` и `sc3 status --json` — валидный JSON; 4 offscreen-рендера (`default`, `mic`, `voice`, `routing`) проверены; `tests/test_safety.py` — **31/31 OK**; полный прогон с `-W default` при работающем `sc3d.service` — **466/466 OK за 64,417 с** (0 ошибок, 0 пропусков, 0 проектных предупреждений; только shutdown `gc: 58 uncollectable objects` от PySide6).
 
 ## Следующие шаги (по желанию владельца)
 
 1. **Прослушка вживую (вне эфира):** включить `write_tier = "dsp_safe"` в настройках окна, сделать A/B-прослушку «Подкаст» против PipeWire+OBS (`stream-style`), проверить `pw-top` под `batch_verify`, при желании — живые пробы `0xAD`/`0xAF`/голосов/`ELECTRIC` (`dsp_full`).
-2. **Публикация / `git push`:** изменения закоммичены локально на `main` (без `push`); отправить в remote — по команде владельца.
-3. **Если нужен Вариант B (патчи V22):** только после покупки запасного SC3, вскрытия платы (SiP vs внешняя SPI NOR Flash) и отработки точек перехвата (`0xFC`, `s0`–`s3`, `CUSTOM 1–4`, I2C RGB `0x3C`) из `firmware/v22-re-notes.md`.
-4. Каталог `~/dev/sc3-linux` → `~/dev/opensc3` — переименует владелец при удобном случае.
+2. **Если нужен Вариант B (патчи V22):** только после покупки запасного SC3, вскрытия платы (SiP vs внешняя SPI NOR Flash) и отработки точек перехвата (`0xFC`, `s0`–`s3`, `CUSTOM 1–4`, I2C RGB `0x3C`) из `firmware/v22-re-notes.md`.
+3. Каталог `~/dev/sc3-linux` → `~/dev/opensc3` — переименует владелец при удобном случае.

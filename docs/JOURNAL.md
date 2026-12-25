@@ -5,6 +5,26 @@
 
 ---
 
+## 2026-12-26 (s1dPC, ночь) — Надёжность `sc3d`/IPC, OBS-оверлей v2, полный DSP UI, RU/EN, паритет CLI и фикс `_schedule()`
+
+**Статус:** реализовано, проверено вживую (read-only, `safety.write_tier = "off"`) и полным прогоном при активном `sc3d.service`, отправлено в `origin/main` без `--force`.
+
+**Сделано (этапы 1–6).**
+- **Надёжность IPC/демона/бэкенда (`2062e14`):** `EventStream` при EOF поднимает `IpcUnavailable` вместо 100 % CPU-цикла; `0xA6` добавлен в `SECTION_NODES["mic"]`; троттлинг `wpctl get-volume` и сброс `_pw_nodes` в `_audio_loop`; `write.progress` для `intent`; `_running_job` в `write.cancel`; поддержка `GroupParam` и синхронизация `_plan._seen` в `sc3d`; `dsp_metrics` и коалесцирование `mic.trim` в `backend.py`; убраны проектные `ResourceWarning` в `test_daemon.py` и `test_spectrum.py`.
+- **OBS-оверлей (`b3bba1d`):** строгий `Referrer-Policy: no-referrer`, `HEAD` 200 / `POST` 405, лимит 32 WS-клиентов (`1013`), поля `live_since`, `dsp_ram_pct`, `mic_trim_db`, `drift`, `circuit_open`, `profile_title`, хроматический `X`, параметры `dsp=1`, `out=1`, `profile=0|1`, `fx=0|1`, `live=0|1`, `hide_when_ok=1`, `align=`, `theme=auto`, 100 % офлайн без внешних URL.
+- **Полный DSP UI и настройки (`33ec94e`):** `SettingsDialog.qml` (`polling.interval_ms`, `profiles.hotplug_settle_ms`, `ab_slot_b`, `active`, валидация порта, синхронизация черновика, диагностика); `eq.pregain` (59/59 Tier 1 `dsp_safe`), `mon_eq.pregain`, `rec_eq.pregain`, полный `drc_mon` `L/M/H` в `MicDrawer.qml`; `Pro`/`Classic`, `echo.direct`, `reverb.width/mono`, `plate.*`, `pitch.semitones` в `VoiceDrawer.qml`.
+- **RU/EN, хоткеи и трей (`f953c51`):** локализованный `tray_tooltip(lang=...)`, подменю `Profiles`, пункты `Undo`/`A/B`/`Stop write`, горячие клавиши в `Main.qml` (`F5`, `Ctrl+R/M/B/Z/,/P/W/Q`, `Alt+1..4`, `Esc`), убраны устаревшие заглушки во всех ящиках и диалогах.
+- **Паритет CLI, completions, упаковка и доки (`51fad37`):** `sc3 config path|get|set|reset`, `profile save|delete|duplicate|export|import`, `voice save|delete|duplicate`, `factory status` и `capture` через `sc3d`, `daemon refresh|cancel|section|run --config|status --json`, `status --json`, `live --json`, `undo --list` (пустой `undo --write` выходит до USB), `params` с `eq.on`/`eq.pregain`, `--tier` и `--json`, `overlay` с `ProxyHandler({})` и закрытием `HTTPError`; переработаны `completions/{sc3.fish,sc3.bash,_sc3}` (все 12 сценариев `fake.py`, реальные `ipc.ALL_TOPICS`, фикс zsh shift); обновлены `pyproject.toml`, `sc3d.service` (`After=pipewire.service wireplumber.service`), `opensc3.desktop`, `packaging/arch/README.md`, `README.md`, `README.ru.md`, `docs/INTEGRATIONS.md`.
+- **Фикс планировщика и теста `reader` (`b296d0b`):** на полном прогоне пойман реальный баг в `Daemon._schedule()` — при смене интервала `0.5 ↔ 2.0 с` (`drift_only`) счётчик `_k` не сбрасывался, и `_at` улетал на `+789 с` в будущее; добавлен `_sched_interval` со сбросом сетки и мгновенным пересчётом при сужении интервала + регрессионный тест `test_schedule_resets_grid_on_interval_change`; обновлено ожидание `SECTION_NODES["mic"]` в `tests/test_reader.py`.
+
+**Что поправили на проверке.**
+- Фикстура `_DaemonFixture` в `test_cli_automation.py` работала с `background_mode="off"` и без постоянного клиента не опрашивала `FakeCore`; переведена на `drift_only`, что и вскрыло баг сетки в `Daemon._schedule()`.
+- В `cmd_factory` удалено несуществующее поле `captured_at`, добавлена подсказка при `ERR_SC3_UNAVAILABLE`.
+
+**Проверки.** `sc3 install --daemon --completions` + `systemctl --user restart sc3d.service` (`active`, `connected`, эфир `OFF`, `safety.write_tier = off`, `kernel: clean`); `ruff check .`, `udevadm verify` (`Success: 1 / Fail: 0`), `desktop-file-validate`, `bash -n`/`fish -n`/`zsh -n`, `sc3 doctor` — чисто; живой оверлей `http://127.0.0.1:4466/` (`GET` 200 / 24 385 Б, `HEAD` 200, `POST` 405, `CSP` + `Referrer-Policy: no-referrer`, WS с `dsp_ram_pct`, `mic_trim_db`, `drift`, `circuit_open`, `profile_title`); `sc3 status --json` и `sc3 watch --once --format waybar` — валидный JSON; 4 offscreen-рендера (`default`, `mic`, `voice`, `routing`) — чисто; `tests/test_safety.py` — **31/31 OK**; полный прогон с `-W default` при работающем `sc3d.service` — **466/466 OK за 64,417 с** (0 ошибок, 0 пропусков, 0 проектных предупреждений; только shutdown `gc: 58 uncollectable objects` от PySide6).
+
+---
+
 ## 2026-12-26 (s1dPC, ч. 2) — Полировка заголовков `Card`, защита встроенных голосов и установка completions
 
 **Сделано.**
