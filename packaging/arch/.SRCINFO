@@ -1,6 +1,6 @@
 pkgbase = opensc3-git
 	pkgdesc = Open Linux control panel for the fifine AmpliGame SC3 USB mixer (unofficial)
-	pkgver = r3.715665e
+	pkgver = r19.9452497
 	pkgrel = 1
 	url = https://github.com/highscrren-dotcom/OpenSC3
 	arch = any

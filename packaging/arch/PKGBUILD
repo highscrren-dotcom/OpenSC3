@@ -3,7 +3,7 @@
 
 pkgname=opensc3-git
 _repo=OpenSC3
-pkgver=r3.715665e
+pkgver=r19.9452497
 pkgrel=1
 pkgdesc='Open Linux control panel for the fifine AmpliGame SC3 USB mixer (unofficial)'
 arch=(any)
@@ -37,12 +37,20 @@ build() {
 
 check() {
   cd "$_repo"
-  # Без железа, OBS и PipeWire; изолированный XDG_RUNTIME_DIR не задевает живой sc3d.sock
-  local _rt
-  _rt="$(mktemp -d)"
-  trap 'rm -rf "$_rt"' RETURN
-  XDG_RUNTIME_DIR="$_rt" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
-    python -B -m unittest discover -s tests -t .
+  # Без железа, OBS и PipeWire; изолируем HOME и все XDG-каталоги в $srcdir (ipc.py отвергает XDG_RUNTIME_DIR в /tmp)
+  local _th="${srcdir:?}/_test_home" _rc=0
+  rm -rf "$_th"
+  mkdir -p "$_th"/{cfg,data,state,run}
+  chmod 700 "$_th/run"
+  HOME="$_th" \
+  XDG_CONFIG_HOME="$_th/cfg" \
+  XDG_DATA_HOME="$_th/data" \
+  XDG_STATE_HOME="$_th/state" \
+  XDG_RUNTIME_DIR="$_th/run" \
+  QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+    python -B -m unittest discover -s tests -t . || _rc=$?
+  rm -rf "$_th"
+  return "$_rc"
 }
 
 package() {

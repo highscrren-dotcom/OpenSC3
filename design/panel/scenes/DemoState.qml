@@ -23,8 +23,8 @@ QtObject {
     property string customLit: "A"         // CUSTOM pad that is lit (playing)
     property real trimMic: 2.5             // software trims under the MIC and LINE IN faders, dB
     property bool trimMicPending: false    // the MIC trim is still being written (asked, not read back)
-    property real trimLineIn: 0.0          // LINE IN trim: not written yet (its path to the PC is unproven)
-    property bool writeEnabled: true       // the write fuse in the header gear («Разрешить запись в SC3»)
+    property real trimLineIn: 0.0          // LINE IN trim (0xAE: DAC-only branch on stock V22)
+    property bool writeEnabled: false      // default matches safety.write_tier = "off"
     property var unknown: ({})             // field -> true when it is not known: drawn neutral, no guess
     property var guess: ({})               // key -> true when it is lit by the poll's guess (MUTE): «≈» on the cap
     property var dsp: DemoDsp.dsp          // drawer data (EQ, gate, voices...): synthetic, mock-ups only
@@ -57,7 +57,7 @@ QtObject {
         { name: "Без обработки", note: "чистый сигнал микрофона" }
     ]
 
-    // --- Track 2D stubs (Backend properties planned for full DSP/config/daemon integration)
+    // --- DSP / config / daemon / profile-history state (mirrored from opensc3/app/backend.py)
     readonly property string writeTier: "off"
     readonly property string lang: "ru"
     readonly property int dspLoadPct: 74

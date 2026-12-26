@@ -59,7 +59,9 @@ CSS-классы для `~/.config/waybar/style.css`: `.connected`, `.disconnect
 
 ## 3. Горячие клавиши (D-Bus и CLI)
 
-Работающее окно OpenSC3 регистрирует на сессионной шине D-Bus интерфейс `dev.s1dd1.opensc3.Panel` по адресу `dev.s1dd1.opensc3` / `/Panel`:
+Работающее окно OpenSC3 (видимое или в трее) регистрирует на сессионной шине D-Bus интерфейс `dev.s1dd1.opensc3.Panel` по адресу `dev.s1dd1.opensc3` / `/Panel`.
+
+> **Важно:** D-Bus `/Panel` доступен только пока запущен GUI-процесс `opensc3` (окно или трей). Для управления без окна (headless) используйте команды CLI `sc3` — они напрямую обращаются к фоновой службе `sc3d` (`sc3 ab --write`, `sc3 profile apply ... --write`, `sc3 voice apply ... --write`, `sc3 electric ... --write`, `sc3 undo --list --json`, `sc3 doctor --report`).
 
 | Метод | Действие |
 |---|---|
@@ -105,7 +107,7 @@ bindsym $mod+Shift+v exec sc3 voice apply clear --write
 python3 -m opensc3 install --daemon --completions
 ```
 
-После установки доступны подсказки для всех подкоманд `sc3`, флагов (`--write`, `--direct`, `--tier`, `--format`, `--snap`, `--accuracy`), встроенных профилей, пресетов голосов и тональностей `ELECTRIC`.
+После установки доступны подсказки для всех подкоманд `sc3` (включая `doctor --json/--report`, `profile rename`, `voice rename/export/import`, `undo --list --json --limit`), ключей `config`, флагов (`--write`, `--direct`, `--tier`, `--format`, `--snap`, `--accuracy`), встроенных профилей, пресетов голосов и тональностей `ELECTRIC`.
 
 В Arch-пакете (`packaging/arch/PKGBUILD`) completions ставятся системно:
 - `/usr/share/fish/vendor_completions.d/sc3.fish`

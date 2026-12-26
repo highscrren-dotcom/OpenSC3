@@ -12,7 +12,7 @@ license-files = ["LICENSE", "opensc3/app/fonts/Arimo-LICENSE.txt"]
 requires-python = ">=3.11"
 dependencies = []           # ядро — только stdlib + системная libusb-1.0 (ctypes)
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 2 - Pre-Alpha",
   "Environment :: X11 Applications :: Qt",
   "License :: OSI Approved :: MIT License",
   "Operating System :: POSIX :: Linux",

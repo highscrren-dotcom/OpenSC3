@@ -143,7 +143,7 @@ def daemon_unit(template: str, exec_value: str, workdir: Path | None) -> str:
             seen = True
             out.append("ExecStart=" + exec_value)
             if workdir is not None:
-                out.append("WorkingDirectory=" + _no_newline(str(workdir)))
+                out.append("WorkingDirectory=" + _no_newline(str(workdir)).replace("%", "%%"))
         elif in_service and key == "WorkingDirectory":
             continue
         else:
@@ -374,6 +374,18 @@ def install(p: Plan, *, dry_run: bool = False, out: Out = print, which: Callable
             drop.append(path)
         else:
             out(f"  • {path} — был в прошлой установке, изменён после неё: оставлен (и забыт)")
+    keep_flags: list[str] = []
+    if any(d.name == "sc3d.service" and d.parent.parts[-2:] == ("systemd", "user") for d in drop):
+        keep_flags.append("--daemon")
+    comp_tails = tuple(rel.parts for _, _, rel, _ in COMPLETION_FILES)
+    if any(any(d.parts[-len(t):] == t for t in comp_tails) for d in drop):
+        keep_flags.append("--completions")
+    if any(d.name == f"{APP_ID}.desktop" and d.parent.name == "autostart" for d in drop):
+        keep_flags.append("--autostart")
+    if keep_flags:
+        flags = " ".join(keep_flags)
+        note = " (остановить службу: systemctl --user disable --now sc3d.service)" if "--daemon" in keep_flags else ""
+        out(f"  ! внимание: ранее установленные компоненты будут удалены; чтобы сохранить, добавь {flags}{note}")
     out(f"  манифест: {p.manifest}")
     if dry_run:
         return 0

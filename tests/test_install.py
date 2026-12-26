@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -120,8 +121,17 @@ class Install(unittest.TestCase):
         self.assertTrue(self.service.is_file())
         text = self.service.read_text()
         self.assertIn(f"\nExecStart={PY} -m opensc3.daemon\n", text)
-        self.assertIn(f"\nWorkingDirectory={I.ROOT}\n", text)
+        self.assertIn(f"\nWorkingDirectory={str(I.ROOT).replace('%', '%%')}\n", text)
         self.assertIn("After=pipewire.service wireplumber.service", text)
+        for directive in (
+            "UMask=0077",
+            "TimeoutStopSec=15",
+            "LockPersonality=yes",
+            "RestrictRealtime=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+        ):
+            self.assertIn(f"\n{directive}\n", text)
+        self.assertNotIn("MemoryDenyWriteExecute", text)
         self.assertIn("systemctl --user enable --now sc3d.service", out)
 
         self.which = lambda name: "/usr/bin/sc3d" if name == "sc3d" else None
@@ -136,12 +146,21 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(self.service.exists())
         self.assertIn(f"- {self.service}", out)
+        self.assertIn("! внимание:", out)
+        self.assertIn("--daemon", out)
 
         self.assertEqual(self.sc3("install", "--daemon")[0], 0)
         self.assertTrue(self.service.is_file())
         self.assertEqual(self.sc3("uninstall")[0], 0)
         self.assertFalse(self.service.exists())
         self.assertFalse((self.config / "systemd").exists())
+
+    def test_daemon_unit_escapes_percent_in_workdir(self):
+        tpl = I.DAEMON_UNIT.read_text(encoding="utf-8")
+        rendered = I.daemon_unit(tpl, f"{PY} -m opensc3.daemon", Path("/srv/100%dir/OpenSC3"))
+        self.assertIn("\nWorkingDirectory=/srv/100%%dir/OpenSC3\n", rendered)
+        with self.assertRaises(I.InstallError):
+            I.daemon_unit(tpl, f"{PY} -m opensc3.daemon", Path("/srv/bad\ndir"))
 
     def test_completions_only_by_flag_and_removed_on_uninstall(self):
         fish_dst = self.config / "fish" / "completions" / "sc3.fish"
@@ -151,9 +170,36 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 0, err)
         for dst in (fish_dst, bash_dst, zsh_dst):
             self.assertTrue(dst.is_file(), str(dst))
+        code, out, _ = self.sc3("install")
+        self.assertEqual(code, 0)
+        self.assertIn("! внимание:", out)
+        self.assertIn("--completions", out)
+        for dst in (fish_dst, bash_dst, zsh_dst):
+            self.assertFalse(dst.exists(), str(dst))
+        self.assertEqual(self.sc3("install", "--completions")[0], 0)
         self.assertEqual(self.sc3("uninstall")[0], 0)
         for dst in (fish_dst, bash_dst, zsh_dst):
             self.assertFalse(dst.exists(), str(dst))
+
+    def test_pkgbuild_check_isolates_xdg_outside_tmp(self):
+        pkgbuild = (I.ROOT / "packaging" / "arch" / "PKGBUILD").read_text(encoding="utf-8")
+        m = re.search(r"(?ms)^check\(\)\s*\{.*?^\}", pkgbuild)
+        self.assertIsNotNone(m)
+        body = m.group(0)
+        self.assertNotIn("mktemp -d", body)
+        self.assertIn("srcdir", body)
+        self.assertIn("_test_home", body)
+        self.assertIn("chmod 700", body)
+        for token in (
+            'HOME="$_th"',
+            'XDG_CONFIG_HOME="$_th/cfg"',
+            'XDG_DATA_HOME="$_th/data"',
+            'XDG_STATE_HOME="$_th/state"',
+            'XDG_RUNTIME_DIR="$_th/run"',
+            "QT_QPA_PLATFORM=offscreen",
+            "QT_QUICK_BACKEND=software",
+        ):
+            self.assertIn(token, body)
 
     def test_uninstall_removes_only_own(self):
         self.sc3("install", "--autostart")

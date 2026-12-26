@@ -15,37 +15,42 @@ Only firmware **V22** is supported.
 - **Native mixer window** (Qt6/QML, **RU/EN** switchable) that looks like the SC3 from above, mirrors physical
   faders in real time, shows active voice / ELECTRIC (auto-tune) state, guesses hardware MUTE keys, shows PipeWire
   input/output levels, and displays live DSP CPU/RAM load.
-- **Interactive DSP drawers:**
-  - **MIC:** draggable 10-band parametric EQ (`0xA2`) with inline band editor, optional live PipeWire **RTA spectrum**
-    overlay (0 USB frames), **5s RAM-only voice check** (off-air record/playback), noise gate/expander (`0x82`), mic trim
-    (`0xAC`), monitor EQ/DRC (`0xA5`/`0x9E`), and read-only hardware frontend diagnostics (`PGA1`/`ADC1`/`AGC1`).
-  - **VOICE** (`dsp_full` tier): 6 preset tiles, quick presets (`clear`, `hall`, `radio_fx`), saved user voice CRUD
-    (apply/delete), interactive 2D Pitch×Formant pad (`0x88`/`0x85`), Echo (`0x89`), Reverb (`0x8A`/`0x8B`), Freq Shifter
-    (`0x83`), Howling (`0x84`).
+- **Interactive DSP drawers (100 % coverage — 344 / 344 writable parameters across 29 nodes):**
+  - **MIC:** reusable 10-band parametric `EqEditor` for voice EQ (`0xA2`), monitor EQ (`0xA5`), and Rec DAC EQ (`0xA6`)
+    with inline slot/type editor, hover readout, double-click reset, optional live PipeWire **RTA spectrum** overlay
+    (0 USB frames), **5s RAM-only voice check** (off-air record/playback), noise gate/expander (`0x82`) with live input
+    bar, mic trim (`0xAC`), monitor DRC (`0x9E`, `DrcCard` with 2-word crossover `Q1`/`Q2` & `L/M/H` bands), and
+    read-only hardware frontend diagnostics (`PGA1`/`ADC1`/`AGC1`).
+  - **VOICE** (`dsp_full` tier): 6 preset tiles via `applyVoice`, quick presets (`clear`, `hall`, `radio_fx`), saved user
+    voice CRUD (**apply / duplicate / rename / TOML export-import / 2-step delete**), interactive 2D Pitch×Formant pad
+    (`0x88`/`0x85`), and **Spatial / Modulation** tabs: Echo (`0x89`), Reverb (`0x8A`), Plate (`0x8B`, `0–200 ms`,
+    `0–100 %`), Freq Shifter (`0x83`), Howling (`0x84`, 3-way mode), Pitch (`0x85`).
   - **ELECTRIC** (`dsp_full` tier): 12-key wheel plus **chromatic `X`** mode (unavailable on the hardware panel),
     snap mode (`n`/`u`/`l`), and accuracy.
-  - **Routing / Mix:** USB vs Monitor vs Line In trim overview (`0xAC`/`0xAD`/`0xAE`/`0xAF`/`0xB0`, `0xA7`–`0xAB`),
-    Line In CPU warning, and PipeWire companion-filter double-processing alert.
+  - **Routing / Mix (3 sub-tabs):** **Trims / Buses** (`0xAC`–`0xB0`, `0xA7`–`0xAB`, Line In CPU warning, PipeWire
+    companion-filter alert), **Music DSP** (`0x81` `music_gate`, `0xA0`/`0xA1` `music_eq1`/`music_eq2`, `0x9D`
+    `drc_music`), and **Rec DAC** (`0x9F` `drc_rec`, DAC-only on stock V22).
 - **Daemon `sc3d` (`systemd --user`):** single USB owner communicating over a local Unix socket
   (`$XDG_RUNTIME_DIR/opensc3/sc3d.sock`, mode `0600`, `SO_PEERCRED`), auto-applying the active profile on hotplug,
   detecting preset overwrites by chassis buttons (`DriftMonitor`), and serving an optional read-only **OBS Browser
   Source overlay** + WebSocket (`http://127.0.0.1:4466/`, `?theme=transparent|dark|light|auto&compact=1&lang=en|ru&meter=0|1&dsp=1&out=1&profile=0|1&fx=0|1&live=0|1&hide_when_ok=1&align=left|center|right&ws=ws://127.0.0.1:4466/ws`,
   off by default). The GUI and CLI fall back transparently to direct mode if `sc3d` is
   not running.
-- **Profiles & baseline:** built-in `PODCAST`, `STREAM`, `RADIO`, `STUDIO`, and `CLEAN` profiles plus 9 built-in voice
-  presets (`clear`, `male`, `female`, `robot`, `monster`, `baby`, `elder`, `hall`, `radio_fx`), user profiles and voices
-  in `~/.config/opensc3/{profiles,voices}/*.toml`, Profile Manager with **Diff / Clone / TOML import-export**, quick
-  `A/B` toggle, dynamic tray menu, and local `"Factory"` baseline (`~/.local/share/opensc3/factory-v22.json`, numeric
-  node values only — no vendor data bundled).
+- **Profiles, history & baseline:** built-in `PODCAST`, `STREAM`, `RADIO`, `STUDIO`, and `CLEAN` profiles plus 9
+  built-in voice presets (`clear`, `male`, `female`, `robot`, `monster`, `baby`, `elder`, `hall`, `radio_fx`), user
+  profiles and voices in `~/.config/opensc3/{profiles,voices}/*.toml`, Profile Manager with **Diff / Duplicate / Rename
+  / Metadata edit / TOML import-export / Write History & Undo tab**, dismissible **Drift banner**, quick `A/B` toggle,
+  interactive **OBS Overlay URL builder** in Settings, dynamic tray menu, and local `"Factory"` baseline
+  (`~/.local/share/opensc3/factory-v22.json`, numeric node values only — including DRC `GroupParam`s in `dsp_full`).
 - **Microphone mute & D-Bus remote control:** mute from the window, tray (PipeWire), or session D-Bus
   (`dev.s1dd1.opensc3` / `/Panel`: `activate`, `toggle`, `toggleMicMute`, `setMicMute`, `applyProfile`, `abToggle`,
   `openSection`). Ready recipes for OBS, Waybar, KDE, Hyprland, and Sway: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) (Russian).
-- **CLI** `sc3`: `doctor`, `status [--json]`, `descriptor`, `listen`, `state`, `dump`, `live [--json]`,
-  `config path|get|set|reset`, `params [--tier] [--json]`, `set`,
-  `profile list|show|diff|apply|save|delete|duplicate|export|import`, `undo [--list]`,
+- **CLI** `sc3`: `doctor [--json] [--report]`, `status [--json]`, `descriptor`, `listen`, `state`, `dump`,
+  `live [--json]`, `config path|get|set|reset`, `params [--tier] [--json]`, `set` (supports CSV/JSON DRC groups),
+  `profile list|show|diff|apply|save|delete|duplicate|rename|export|import`, `undo [--list [--json] [--limit N]]`,
   `factory status|capture|import`, `daemon run|status|refresh|cancel|section`,
   `watch [--topics ...] [--format json|waybar] [--once]`, `ab`,
-  `voice list|show|apply|save|delete|duplicate`, `electric <key|off>`, `overlay [--url|--check]`,
+  `voice list|show|apply|save|delete|duplicate|rename|export|import`, `electric <key|off>`, `overlay [--url|--check]`,
   `install [--daemon] [--autostart] [--completions]`, `uninstall`.
 - **Stream-aware:** while OBS is streaming, recording, or reconnecting — or when OBS status is unknown (fail-closed)
   — OpenSC3 sends zero control frames to the SC3 (read-only `obs-websocket`).
