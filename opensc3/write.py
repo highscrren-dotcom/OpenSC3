@@ -23,11 +23,14 @@
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import math
 import os
+import stat
 import struct
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -715,13 +718,44 @@ def _is_eq_band_on(p: AnyParam) -> bool:
             and p.idx >= 3 and (p.idx - 3) % 5 == 0)
 
 
-def _needs_budget_check(writes: Sequence[Write]) -> bool:
+def _is_eq_master_on(p: AnyParam) -> bool:
+    return not isinstance(p, GroupParam) and NODE_TYPES.get(p.addr) == EQ_T and p.idx == 0
+
+
+def _eq_enabled_bands(addr: int, state: dict[int, Sequence[int]] | None) -> int:
+    vals = (state or {}).get(addr)
+    if not vals:
+        return 0
+    return sum(1 for n in range(10) if (idx := 3 + 5 * n) < len(vals) and vals[idx] == 1)
+
+
+def _eq_final_enabled_bands(addr: int, state: dict[int, Sequence[int]], last: dict[str, Write]) -> int:
+    vals = state.get(addr)
+    if not vals:
+        return 0
+    count = 0
+    for n in range(10):
+        idx = 3 + 5 * n
+        if idx >= len(vals):
+            break
+        p = BY_SLOT.get((addr, idx))
+        val = last[p.key].value if p is not None and p.key in last else vals[idx]
+        if val == 1:
+            count += 1
+    return count
+
+
+def _needs_budget_check(writes: Sequence[Write], state: dict[int, Sequence[int]] | None = None) -> bool:
     for w in writes:
         if w.param.unit == "on" and w.value == 1:
             if w.param.addr in CPU_COSTS and w.param.idx == 0:
                 return True
             if _is_eq_band_on(w.param):
                 return True
+            if _is_eq_master_on(w.param) and state is not None:
+                was = w.before if w.before is not None else current(w.param, state)
+                if was == 0 and _eq_enabled_bands(w.param.addr, state) > 0:
+                    return True
     return False
 
 
@@ -747,9 +781,24 @@ def estimate_budget(targets: Iterable[Write] | Iterable[tuple[str, object]],
                 for peer in MUTEX_GROUPS[w.param.key]:
                     if peer not in last and current(BY_KEY[peer], state) == 1:
                         last[peer] = Write(BY_KEY[peer], 0, before=1)
+    # При переключении мастер-выключателя EQ (0 -> 1 или 1 -> 0) считаем полосы по узлу целиком без двойного счёта.
+    eq_master_addrs: set[int] = set()
+    if state is not None:
+        for w in last.values():
+            if not _is_eq_master_on(w.param):
+                continue
+            was = current(w.param, state)
+            if w.value == 1 and was == 0:
+                eq_master_addrs.add(w.param.addr)
+                cpu_delta += _eq_final_enabled_bands(w.param.addr, state, last) * EQ_BAND_CPU_COST
+            elif w.value == 0 and was == 1:
+                eq_master_addrs.add(w.param.addr)
+                cpu_delta -= _eq_enabled_bands(w.param.addr, state) * EQ_BAND_CPU_COST
     for w in last.values():
         was = current(w.param, state) if state is not None else None
         if _is_eq_band_on(w.param):
+            if w.param.addr in eq_master_addrs:
+                continue
             if w.value == 1 and was != 1:
                 cpu_delta += EQ_BAND_CPU_COST
             elif w.value == 0 and was == 1:
@@ -807,12 +856,114 @@ def plan_write(items: Iterable[tuple[str, object]] | Iterable[Write],
 # -- журнал -----------------------------------------------------------------------------------------------
 
 _SESSIONS = itertools.count(1)
+MAX_JOURNAL_BYTES = 4 * 1024 * 1024
+ROTATE_JOURNAL_BYTES = 2 * 1024 * 1024
+ROTATE_KEEP_SESSIONS = 50
+ROTATE_KEEP_BYTES = 512 * 1024
 
 
 def default_journal() -> Path:
     env = os.environ.get("XDG_STATE_HOME")
     base = Path(env) if env and os.path.isabs(env) else Path.home() / ".local" / "state"
     return base / "opensc3" / "writes.jsonl"
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _read_tail_bytes(path: Path, max_bytes: int) -> tuple[bytes, bool] | None:
+    """Читает до `max_bytes` с хвоста обычного файла без следования по симлинкам."""
+    if path.is_symlink() or path.parent.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        truncated = False
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            truncated = True
+        raw = bytearray()
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            raw.extend(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if truncated:
+        nl = raw.find(b"\n")
+        if nl < 0:
+            return b"", True
+        del raw[: nl + 1]
+    return bytes(raw), truncated
+
+
+def _select_recent_session_lines(raw_lines: list[bytes], keep_sessions: int, keep_bytes: int) -> bytes:
+    parsed: list[tuple[bytes, str | None]] = []
+    first_idx: dict[str, int] = {}
+    for idx, raw_ln in enumerate(raw_lines):
+        sid: str | None = None
+        try:
+            obj = json.loads(raw_ln.decode("utf-8", errors="replace"))
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("session"), str):
+            sid = obj["session"]
+            first_idx.setdefault(sid, idx)
+        parsed.append((raw_ln, sid))
+    session_order: list[str] = []
+    session_set: set[str] = set()
+    for _raw_ln, sid in reversed(parsed):
+        if sid is None or sid in session_set:
+            continue
+        session_set.add(sid)
+        session_order.append(sid)
+        if len(session_order) >= keep_sessions:
+            break
+    if not session_order:
+        return b""
+    suffix = [0] * (len(parsed) + 1)
+    for i in range(len(parsed) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + len(parsed[i][0]) + 1
+    kept_sids = list(session_order)
+    while len(kept_sids) > 1:
+        cut = min(first_idx[s] for s in kept_sids)
+        if suffix[cut] <= keep_bytes:
+            return b"".join(ln + b"\n" for ln, _ in parsed[cut:])
+        kept_sids.pop()
+    cut = first_idx[kept_sids[0]]
+    tail_lines = [ln + b"\n" for ln, _ in parsed[cut:]]
+    if suffix[cut] <= keep_bytes:
+        return b"".join(tail_lines)
+    out: list[bytes] = []
+    total = 0
+    for ln in reversed(tail_lines):
+        if total + len(ln) > keep_bytes:
+            break
+        out.append(ln)
+        total += len(ln)
+    out.reverse()
+    return b"".join(out)
 
 
 class Journal:
@@ -828,13 +979,99 @@ class Journal:
         self.fh = None
         self.broken = ""  # почему файл перестал дописываться посреди сеанса (строки остаются в памяти)
 
+    def _rotate_if_needed(self) -> None:
+        if self.path is None or not os.path.lexists(self.path):
+            return
+        st = os.lstat(self.path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= ROTATE_JOURNAL_BYTES:
+            return
+        backup = self.path.with_name(f"{self.path.name}.1")
+        if os.path.lexists(backup):
+            bst = os.lstat(backup)
+            if stat.S_ISLNK(bst.st_mode) or not stat.S_ISREG(bst.st_mode):
+                raise OSError(f"резервный файл журнала — симлинк или не обычный файл: {backup}")
+        res = _read_tail_bytes(self.path, MAX_JOURNAL_BYTES)
+        if res is None:
+            raise OSError(f"не удалось прочитать журнал для ротации: {self.path}")
+        raw_bytes, _truncated = res
+        kept = _select_recent_session_lines(raw_bytes.splitlines(), ROTATE_KEEP_SESSIONS, ROTATE_KEEP_BYTES)
+        old_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        old_fd = os.open(self.path, old_flags)
+        try:
+            ost = os.fstat(old_fd)
+            if not stat.S_ISREG(ost.st_mode):
+                raise OSError(f"журнал — не обычный файл: {self.path}")
+            if (stat.S_IMODE(ost.st_mode) & 0o077) and ost.st_uid == os.getuid():
+                os.fchmod(old_fd, 0o600)
+        finally:
+            os.close(old_fd)
+        parent = self.path.parent
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=parent)
+        tmp_path = Path(tmp_name)
+        tmp_bak: Path | None = None
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(kept)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.path.lexists(backup):
+                bst = os.lstat(backup)
+                if stat.S_ISLNK(bst.st_mode) or not stat.S_ISREG(bst.st_mode):
+                    raise OSError(f"резервный файл журнала — симлинк или не обычный файл: {backup}")
+            if self.path.is_symlink():
+                raise OSError(f"отказ ротировать симлинк журнала: {self.path}")
+            cand_bak = parent / f".{self.path.name}.{os.getpid()}.{time.monotonic_ns()}.bak.tmp"
+            try:
+                os.link(self.path, cand_bak, follow_symlinks=False)
+            except OSError:
+                os.replace(self.path, backup)
+                try:
+                    os.replace(tmp_path, self.path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.replace(backup, self.path)
+                    raise
+            else:
+                tmp_bak = cand_bak
+                os.replace(tmp_bak, backup)
+                tmp_bak = None
+                if self.path.is_symlink():
+                    raise OSError(f"отказ заменить симлинк журнала: {self.path}")
+                os.replace(tmp_path, self.path)
+            tmp_path = None
+            _fsync_dir(parent)
+        finally:
+            if tmp_bak is not None:
+                with contextlib.suppress(OSError):
+                    tmp_bak.unlink()
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+
     def open(self) -> None:
         if self.path is None or self.fh is not None:
             return
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            parent = self.path.parent
+            if os.path.lexists(parent):
+                pst = os.lstat(parent)
+                if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                    raise OSError(f"каталог журнала — симлинк или не каталог: {parent}")
+                if (stat.S_IMODE(pst.st_mode) & 0o077) and pst.st_uid == os.getuid():
+                    os.chmod(parent, 0o700)
+            else:
+                parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(parent, 0o700)
+            self._rotate_if_needed()
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(self.path, flags, 0o600)
             try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"журнал — не обычный файл: {self.path}")
+                if (stat.S_IMODE(st.st_mode) & 0o077) and st.st_uid == os.getuid():
+                    os.fchmod(fd, 0o600)
                 self.fh = os.fdopen(fd, "a", encoding="utf-8")
             except BaseException:
                 os.close(fd)
@@ -884,10 +1121,11 @@ class Journal:
 
 
 def _read_journal_rows(path: Path) -> list[dict]:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
+    res = _read_tail_bytes(path, MAX_JOURNAL_BYTES)
+    if res is None:
         return []
+    raw_bytes, _truncated = res
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     rows = []
     for ln in lines:  # битые строки (обрыв записи, правка руками) — мимо
         try:
@@ -897,6 +1135,57 @@ def _read_journal_rows(path: Path) -> list[dict]:
         if isinstance(r, dict) and isinstance(r.get("session"), str):
             rows.append(r)
     return rows
+
+
+def list_sessions(path: Path | None = None, limit: int = 20) -> list[dict]:
+    """Сводка сеансов журнала от новых к старым (пусто — журнала нет или `limit <= 0`).
+
+    Каждый элемент: `session`, `time`, `what`, `undoes`, `writes`, `rollbacks`, `ended`, `keys`, `count`
+    (число уникальных параметров в `keys`)."""
+    if limit <= 0:
+        return []
+    rows = _read_journal_rows(default_journal() if path is None else path)
+    if not rows:
+        return []
+    sessions: dict[str, dict] = {}
+    seen_keys: dict[str, set[str]] = {}
+    for r in rows:
+        sid = r["session"]
+        raw_t = r.get("time")
+        ts = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) else 0.0
+        undoes = r.get("undoes") if isinstance(r.get("undoes"), str) and r.get("undoes") else None
+        entry = sessions.get(sid)
+        if entry is None:
+            entry = {
+                "session": sid,
+                "time": ts,
+                "what": str(r.get("what", "?")),
+                "undoes": undoes,
+                "writes": 0,
+                "rollbacks": 0,
+                "ended": False,
+                "keys": [],
+                "count": 0,
+            }
+            sessions[sid] = entry
+            seen_keys[sid] = set()
+        elif entry["undoes"] is None and undoes is not None:
+            entry["undoes"] = undoes
+        op = r.get("op")
+        if op == "write":
+            entry["writes"] += 1
+        elif op == "rollback":
+            entry["rollbacks"] += 1
+        elif op == "end":
+            entry["ended"] = True
+        if op in ("intent", "write") and isinstance(r.get("key"), str):
+            key = r["key"]
+            if key not in seen_keys[sid]:
+                seen_keys[sid].add(key)
+                entry["keys"].append(key)
+    for entry in sessions.values():
+        entry["count"] = len(entry["keys"])
+    return list(reversed(list(sessions.values())))[:limit]
 
 
 def last_session_with_pending(path: Path) -> tuple[list[dict], list[list[dict]]]:
@@ -1059,10 +1348,13 @@ def _readback(sc3, p: AnyParam) -> WriteValue | None:
 
 
 def _check_budget(sc3, writes: Sequence[Write], state: dict[int, Sequence[int]], *,
-                  cpu_ceiling_pct: float, ram_ceiling_pct: float) -> None:
+                  cpu_ceiling_pct: float, ram_ceiling_pct: float,
+                  check_live: Callable[[], None] | None = None) -> None:
     """Проверить бюджет CPU/RAM через `0x02` перед первым кадром записи, если план включает узлы/полосы EQ."""
-    if not _needs_budget_check(writes):
+    if not _needs_budget_check(writes, state):
         return
+    if check_live is not None:
+        check_live()
     enables_heavy = any(
         w.param.addr in HEAVY_FX and not isinstance(w.param, GroupParam) and w.param.idx == 0 and w.value == 1
         for w in writes
@@ -1167,10 +1459,12 @@ def apply(sc3, plan: Plan | Sequence[Write], *, live: Callable[[], Live], guard,
             if w.param.key in MUTEX_GROUPS and w.value == 1:
                 addrs.update(BY_KEY[peer].addr for peer in MUTEX_GROUPS[w.param.key])
         done: list[Done] = []
+        pending_batch: list[tuple[Write, bool]] = []
 
         def _ensure_live() -> None:
             if note := guard.check_live(live()):
-                raise WriteRefused(f"{note} — запись остановлена", done)
+                reported = [*done, *(Done(bw, ack, None) for bw, ack in pending_batch)]
+                raise WriteRefused(f"{note} — запись остановлена", reported)
 
         check_types(sc3, addrs, check_live=_ensure_live)
         snap = snapshot(sc3, addrs, check_live=_ensure_live)
@@ -1178,9 +1472,12 @@ def apply(sc3, plan: Plan | Sequence[Write], *, live: Callable[[], Live], guard,
         if not fresh.writes:
             return Result(done, fresh.skipped)
         if check_budget:
-            _check_budget(sc3, fresh.writes, snap, cpu_ceiling_pct=cpu_ceiling_pct, ram_ceiling_pct=ram_ceiling_pct)
+            _check_budget(
+                sc3, fresh.writes, snap,
+                cpu_ceiling_pct=cpu_ceiling_pct, ram_ceiling_pct=ram_ceiling_pct,
+                check_live=_ensure_live,
+            )
         sent: list[Write] = []  # ушли или могли уйти: откатываем всё это
-        pending_batch: list[tuple[Write, bool]] = []
         rolling = False
         try:
             for i, w in enumerate(fresh.writes):
@@ -1198,6 +1495,7 @@ def apply(sc3, plan: Plan | Sequence[Write], *, live: Callable[[], Live], guard,
                         rolling = False
                         raise WriteError(f"{mw.param.key}: записал {mw.param.fmt(mw.value)}, прочитал "
                                          f"{mw.param.fmt(mback)}{merr}{_left_text(left)}", left, rolled=True)
+                    _ensure_live()
                 journal.intent("write", w)
                 sent.append(w)
                 pacer.mark()

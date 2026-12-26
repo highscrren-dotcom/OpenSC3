@@ -141,6 +141,96 @@ class Live_(unittest.TestCase):
                 self.assertIsNone(sess._ws)
         self.assertEqual(len(srv.asked), 4)
 
+    def test_obs_session_reconnects_once_on_dropped_socket(self):
+        srv = FakeObs(stream={"outputActive": False, "outputDuration": 0})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port,
+                                       "auth_required": True, "server_password": PASSWORD}))
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True), \
+                    obs.ObsSession(timeout=1.0) as sess:
+                self.assertEqual(sess.status(), (Live.OFF, None))
+                self.assertEqual(sess.last_error, "")
+                ws1 = sess._ws
+                ws1.close()  # simulate dropped socket
+                srv.stream = {"outputActive": True, "outputDuration": 2000}
+                live, _since = sess.status()
+                self.assertEqual(live, Live.ON)
+                self.assertIsNotNone(sess._ws)
+                self.assertIsNot(sess._ws, ws1)
+                self.assertEqual(sess.last_error, "")
+                # If both attempt and retry fail, return UNKNOWN with non-empty last_error
+                with mock.patch.object(obs, "_query", side_effect=ConnectionError("dropped")):
+                    self.assertEqual(sess.status(), (Live.UNKNOWN, None))
+                self.assertIsNone(sess._ws)
+                self.assertTrue(sess.last_error)
+
+    def test_config_paths_fallback_when_disabled_and_skips_symlink(self):
+        srv = FakeObs(stream={"outputActive": False, "outputDuration": 0})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            disabled_cfg = Path(d) / "disabled.json"
+            disabled_cfg.write_text(json.dumps({"server_enabled": False, "server_port": 1}))
+            enabled_cfg = Path(d) / "enabled.json"
+            enabled_cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port,
+                                               "auth_required": True, "server_password": PASSWORD}))
+            sym_cfg = Path(d) / "symlink.json"
+            sym_cfg.symlink_to(enabled_cfg)
+            with mock.patch.object(obs, "obs_running", return_value=True):
+                with mock.patch.object(obs, "config_paths", return_value=[disabled_cfg, enabled_cfg]):
+                    self.assertEqual(obs.live_status_detail(timeout=1.0), (Live.OFF, None, ""))
+                with mock.patch.object(obs, "config_paths", return_value=[sym_cfg, enabled_cfg]):
+                    self.assertEqual(obs.live_status_detail(timeout=1.0), (Live.OFF, None, ""))
+                with mock.patch.object(obs, "config_paths", return_value=[sym_cfg]):
+                    live, since, detail = obs.live_status_detail(timeout=1.0)
+                    self.assertEqual((live, since), (Live.UNKNOWN, None))
+                    self.assertIn("не найден", detail)
+
+    def test_last_error_and_live_status_detail_redact_password(self):
+        srv = FakeObs(stream={"outputActive": False, "outputDuration": 0})
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "config.json"
+            cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port,
+                                       "auth_required": True, "server_password": PASSWORD}))
+            with mock.patch.object(obs, "config_paths", return_value=[cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
+                with mock.patch.object(obs, "_ask", side_effect=RuntimeError(f"auth failed for {PASSWORD}")):
+                    live, since, detail = obs.live_status_detail(timeout=1.0)
+                self.assertEqual((live, since), (Live.UNKNOWN, None))
+                self.assertNotIn(PASSWORD, detail)
+                self.assertIn("***", detail)
+
+                with mock.patch.object(obs, "_ask", side_effect=RuntimeError('server_password="other-secret"')):
+                    live, since, detail = obs.live_status_detail(timeout=1.0)
+                self.assertEqual((live, since), (Live.UNKNOWN, None))
+                self.assertNotIn("other-secret", detail)
+                self.assertIn("***", detail)
+
+                with obs.ObsSession(timeout=1.0) as sess:
+                    self.assertEqual(sess.status()[0], Live.OFF)
+                    with mock.patch.object(obs, "_query", side_effect=RuntimeError(f"boom {PASSWORD}")):
+                        self.assertEqual(sess.status(), (Live.UNKNOWN, None))
+                    self.assertNotIn(PASSWORD, sess.last_error)
+                    self.assertIn("***", sess.last_error)
+                    self.assertEqual(sess._secret, "")
+
+            # Wrong password from server returns sanitized error
+            bad_cfg = Path(d) / "bad.json"
+            bad_cfg.write_text(json.dumps({"server_enabled": True, "server_port": srv.port,
+                                           "auth_required": True, "server_password": "wrong-password-val"}))
+            with mock.patch.object(obs, "config_paths", return_value=[bad_cfg]), \
+                    mock.patch.object(obs, "obs_running", return_value=True):
+                live, since, detail = obs.live_status_detail(timeout=1.0)
+                self.assertEqual((live, since), (Live.UNKNOWN, None))
+                self.assertNotIn("wrong-password-val", detail)
+                self.assertTrue(detail)
+
+        with mock.patch.object(obs, "obs_running", return_value=False):
+            self.assertEqual(obs.live_status_detail(timeout=1.0), (Live.OFF, None, ""))
+
 
 class Process(unittest.TestCase):
     def test_not_running_is_off_without_connecting(self):

@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 PROTOCOL_VERSION = "1.0"
 DEFAULT_MAX_LINE = 65536
 DEFAULT_MAX_QUEUE = 64
+DEFAULT_MAX_CLIENTS = 32
 DEFAULT_TOPICS = ("state", "notice", "write", "config", "section")
 ALL_TOPICS = (*DEFAULT_TOPICS, "levels")
 
@@ -189,6 +190,7 @@ class ClientSession:
         self.subscriptions: set[str] = set()
         self.queue: collections.deque[tuple[bool, bytes]] = collections.deque()
         self.wake = asyncio.Event()
+        self.draining = False
         self.closed = False
         self.dropped_levels = 0
         self.task: asyncio.Task[None] | None = None
@@ -238,6 +240,7 @@ class IpcServer:
         *,
         max_line: int = DEFAULT_MAX_LINE,
         max_queue: int = DEFAULT_MAX_QUEUE,
+        max_clients: int = DEFAULT_MAX_CLIENTS,
         on_client_change: Callable[[int], None] | None = None,
         on_subscribe_change: Callable[[dict[str, int]], None] | None = None,
         epoch: int | None = None,
@@ -246,6 +249,7 @@ class IpcServer:
         self.handler = handler
         self.max_line = max(1024, int(max_line))
         self.max_queue = max(1, int(max_queue))
+        self.max_clients = max(1, int(max_clients))
         self._on_client_change = on_client_change
         self._on_subscribe_change = on_subscribe_change
         self.epoch = int(time.time()) if epoch is None else int(epoch)
@@ -380,6 +384,8 @@ class IpcServer:
                     _drop, data = client.queue.popleft()
                     client.writer.write(data)
                     await client.writer.drain()
+                if client.draining:
+                    break
                 client.wake.clear()
                 if not client.queue and not client.closed:
                     await client.wake.wait()
@@ -388,6 +394,14 @@ class IpcServer:
         finally:
             with contextlib.suppress(Exception):
                 client.writer.close()
+
+    async def _flush_and_finish_writer(self, client: ClientSession, timeout: float = 0.5) -> None:
+        client.draining = True
+        client.wake.set()
+        task, client.task = client.task, None
+        if task is not None:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=timeout)
 
     async def _send_reply(self, client: ClientSession, req_id: Any, *, result: Any = None,
                           error: IpcError | None = None) -> None:
@@ -502,6 +516,13 @@ class IpcServer:
                 await writer.wait_closed()
             return
 
+        if len(self._clients) >= self.max_clients:
+            log.warning("IPC лимит клиентов (%d) достигнут — отказ в соединении", self.max_clients)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            return
+
         client = ClientSession(writer, self.max_queue)
         client.conn_task = asyncio.current_task()
         self._clients.add(client)
@@ -515,6 +536,7 @@ class IpcServer:
                     await self._send_reply(
                         client, None, error=IpcError(ERR_INVALID_REQUEST, "INVALID_REQUEST", "строка слишком длинная")
                     )
+                    await self._flush_and_finish_writer(client)
                     break
                 if not raw:
                     break
@@ -522,6 +544,7 @@ class IpcServer:
                     await self._send_reply(
                         client, None, error=IpcError(ERR_INVALID_REQUEST, "INVALID_REQUEST", "строка слишком длинная")
                     )
+                    await self._flush_and_finish_writer(client)
                     break
                 stripped = raw.strip()
                 if not stripped:
@@ -753,7 +776,13 @@ class IpcClient:
                     self._buf.extend(chunk)
                     if len(self._buf) > DEFAULT_MAX_LINE * 4:
                         raise IpcUnavailable("ответ sc3d превысил допустимый размер")
-            except (IpcError, TimeoutError):
+            except IpcError:
+                raise
+            except TimeoutError:
+                self._sock = None
+                self._buf.clear()
+                with contextlib.suppress(OSError):
+                    sock.close()
                 raise
             except (OSError, ValueError, UnicodeDecodeError) as exc:
                 self._sock = None

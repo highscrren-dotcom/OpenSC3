@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -108,6 +109,15 @@ class RealCore:
     def __init__(self) -> None:
         from opensc3 import guard
         self.continuous_polling = guard.CONTINUOUS_POLLING
+        self._obs_lock = threading.Lock()
+        self._obs_session: Any | None = None
+
+    def close(self) -> None:
+        """Безопасно закрывает кэшированную сессию OBS, если она была открыта."""
+        with self._obs_lock:
+            sess, self._obs_session = self._obs_session, None
+        if sess is not None:
+            sess.close()
 
     def guard(self) -> Guard:
         from opensc3.guard import AcpGuard, default_stamp
@@ -150,12 +160,19 @@ class RealCore:
         return sc3  # Sc3.read(ctrl) и close() — ровно Session
 
     def live_status(self) -> tuple[Live, float | None]:
-        from opensc3.obs import live_status
-        return live_status(timeout=LIVE_TIMEOUT)
+        with self._obs_lock:
+            if self._obs_session is None:
+                from opensc3.obs import ObsSession
+                self._obs_session = ObsSession(timeout=LIVE_TIMEOUT)
+            return self._obs_session.status()
 
     def find_sc3(self) -> Any | None:
         from opensc3 import pipewire
         return pipewire.find_sc3()
+
+    def scan_audio(self, filter_node: str = "") -> tuple[Any | None, bool]:
+        from opensc3 import pipewire
+        return pipewire.scan_audio(filter_node)
 
     def get_mute(self, nodes: Any) -> bool | None:
         from opensc3 import pipewire

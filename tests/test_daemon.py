@@ -19,7 +19,7 @@ from opensc3 import daemon as D
 from opensc3 import protocol as P
 from opensc3 import reader as R
 from opensc3 import write as W
-from opensc3.app.fake import EQ_PLAIN, GATE_PLAIN, FakeAcp, FakeCore, FakeSession
+from opensc3.app.fake import EQ_PLAIN, GATE_PLAIN, FakeAcp, FakeCore, FakeMeter, FakeNodes, FakeSession
 from opensc3.model import Link, Live
 
 
@@ -725,6 +725,290 @@ class DaemonTests(unittest.TestCase):
         d._schedule()
         self.assertAlmostEqual(d._at, 350.5)
         self.assertEqual(d._sched_interval, 0.5)
+        d._close_wake_pipe()
+
+    def test_overlay_origin_validation_and_profile_slug(self):
+        import socket
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        h = self._start(allow_overlay_ws=True)
+        with ipc.IpcClient(h.sock_path) as client:
+            client.call("config.update", {"obs": {"overlay_ws_enabled": True, "overlay_ws_port": port}})
+            self._wait_nodes(client)
+        h.daemon._applied_profile = "podcast"
+
+        async def ws_handshake(origin: str | None) -> tuple[int, dict | None]:
+            from websockets.asyncio.client import connect
+            from websockets.exceptions import InvalidStatus
+
+            headers = {} if origin is None else {"Origin": origin}
+            try:
+                async with connect(
+                    f"ws://127.0.0.1:{port}/ws",
+                    additional_headers=headers,
+                    origin=None,
+                ) as ws:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    return 101, json.loads(raw)
+            except InvalidStatus as exc:
+                self.assertEqual(exc.response.headers.get("Referrer-Policy"), "no-referrer")
+                return exc.response.status_code, None
+
+        status_evil, data_evil = asyncio.run(ws_handshake("https://evil.example"))
+        self.assertEqual(status_evil, 403)
+        self.assertIsNone(data_evil)
+
+        for ok_origin in (None, "null", f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+            with self.subTest(origin=ok_origin):
+                status, data = asyncio.run(ws_handshake(ok_origin))
+                self.assertEqual(status, 101)
+                self.assertIsNotNone(data)
+                self.assertEqual(data["profile_slug"], "podcast")
+
+        # Несколько заголовков Origin также отклоняются
+        from websockets.datastructures import Headers
+
+        req = mock.Mock()
+        req.headers = Headers([("Upgrade", "websocket"), ("Origin", "null"), ("Origin", f"http://127.0.0.1:{port}")])
+        resp = h.daemon._handle_overlay_http(None, req)
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+
+    def test_overlay_stalled_client_evicted_without_blocking_healthy(self):
+        d = D.Daemon(
+            FakeCore("normal", time_scale=40.0),
+            socket_path=self.root / "ov.sock",
+            config_path=self.root / "ov.toml",
+            baseline_path=self.root / "ov-base.json",
+            journal_path=self.root / "ov.jsonl",
+            allow_overlay_ws=False,
+        )
+        self.addCleanup(d._close_wake_pipe)
+        received: list[str] = []
+        healthy_at: list[float] = []
+        closed_stalled: list[bool] = []
+
+        class HealthyWs:
+            async def send(self, payload: str) -> None:
+                received.append(payload)
+                healthy_at.append(time.monotonic())
+
+            async def close(self) -> None:
+                pass
+
+        class StalledWs:
+            async def send(self, _payload: str) -> None:
+                await asyncio.sleep(5.0)
+
+            async def close(self) -> None:
+                closed_stalled.append(True)
+
+        healthy = HealthyWs()
+        stalled = StalledWs()
+        d._overlay_clients.update({healthy, stalled})
+        t0 = time.monotonic()
+        asyncio.run(d._broadcast_overlay('{"type":"state"}'))
+        elapsed = time.monotonic() - t0
+        self.assertEqual(received, ['{"type":"state"}'])
+        self.assertLess(healthy_at[0] - t0, 0.25)
+        self.assertLess(elapsed, 1.5)
+        self.assertIn(healthy, d._overlay_clients)
+        self.assertNotIn(stalled, d._overlay_clients)
+        self.assertTrue(closed_stalled)
+
+    def test_tier_downgrade_cancels_dsp_full_job_and_keeps_dsp_safe(self):
+        paused_mid_write = threading.Event()
+        resume_write = threading.Event()
+
+        class PausingTier2Core(_Tier2FakeCore):
+            def live_status(self):
+                if self.writes and not paused_mid_write.is_set() and len(self.writes) >= 1:
+                    paused_mid_write.set()
+                    resume_write.wait(timeout=3.0)
+                return super().live_status()
+
+        core = PausingTier2Core("normal", time_scale=40.0)
+        _extend_fake_nodes_for_tier2(core)
+        cfg = C.Config(safety=C.SafetyConfig(write_tier="dsp_full"))
+        h = self._start(cfg, core=core)
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("write",), timeout=2.0) as stream:
+            self._wait_nodes(client)
+            res = client.call(
+                "params.patch",
+                {
+                    "items": {
+                        "autotune.key": "X",
+                        "autotune.on": "on",
+                        "drc_rec.ratio": [3, 4, 5],
+                        "pitch.semitones": -2.0,
+                    }
+                },
+            )
+            self.assertTrue(paused_mid_write.wait(timeout=4.0), "запись dsp_full не дошла до паузы")
+            updated = client.call("config.update", {"safety.write_tier": "dsp_safe"})
+            self.assertEqual(updated["safety"]["write_tier"], "dsp_safe")
+            resume_write.set()
+            done = self._wait_write_done(stream, res["job_id"], timeout=5.0)
+            self.assertEqual(done["status"], "cancelled", done)
+
+            # Очередное задание dsp_safe при понижении dsp_full -> dsp_safe не отменяется
+            client.call("config.update", {"safety.write_tier": "dsp_full"})
+            safe_plan = W.plan_write([("mic.trim", 1.5)], allowed_tier="dsp_safe")
+            full_plan = W.plan_write([("autotune.on", "on")], allowed_tier="dsp_full")
+            with h.daemon._lock:
+                h.daemon._active_job = D._WriteJob(
+                    job_id="job-full-q", plan=full_plan, what="t", title="t", total=1
+                )
+            client.call("config.update", {"safety.write_tier": "dsp_safe"})
+            full_done = self._wait_write_done(stream, "job-full-q", timeout=2.0)
+            self.assertEqual(full_done["status"], "cancelled", full_done)
+
+            client.call("config.update", {"safety.write_tier": "dsp_full"})
+            with h.daemon._lock:
+                h.daemon._active_job = D._WriteJob(
+                    job_id="job-safe-q", plan=safe_plan, what="t", title="t", total=1
+                )
+            client.call("config.update", {"safety.write_tier": "dsp_safe"})
+            safe_done = self._wait_write_done(stream, "job-safe-q", timeout=4.0)
+            self.assertEqual(safe_done["status"], "ok", safe_done)
+
+    def test_level_meter_restarts_when_nodes_change(self):
+        meters: list[FakeMeter] = []
+
+        class TrackingCore(FakeCore):
+            def meter(self, nodes):
+                m = FakeMeter(self)
+                meters.append(m)
+                return m
+
+        core = TrackingCore("normal", time_scale=40.0)
+        h = self._start(core=core)
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("levels",), timeout=2.0):
+            self.assertTrue(_wait_until(lambda: len(meters) == 1 and meters[0].running, timeout=2.0))
+            core.nodes = FakeNodes(
+                source_id=51,
+                source_name="alsa_input.fake-sc3-replugged",
+                sink_id=52,
+                sink_name="alsa_output.fake-sc3-replugged",
+            )
+            client.call("device.refresh")
+            self.assertTrue(_wait_until(lambda: len(meters) >= 2 and meters[1].running, timeout=3.0))
+            self.assertFalse(meters[0].running)
+            self.assertTrue(meters[1].running)
+
+    def test_write_history_rpc(self):
+        cfg = C.Config(safety=C.SafetyConfig(write_tier="dsp_safe"))
+        h = self._start(cfg)
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("write",), timeout=2.0) as stream:
+            self._wait_nodes(client)
+            r1 = client.call("params.patch", {"items": {"mic.trim": 2}})
+            self.assertEqual(self._wait_write_done(stream, r1["job_id"])["status"], "ok")
+            r2 = client.call("params.patch", {"items": {"mic.trim": 1}})
+            self.assertEqual(self._wait_write_done(stream, r2["job_id"])["status"], "ok")
+
+            hist = client.call("write.history")
+            self.assertEqual(len(hist["sessions"]), 2)
+            self.assertIn("mic.trim", hist["sessions"][0]["keys"])
+            limited = client.call("write.history", {"limit": 1})
+            self.assertEqual(len(limited["sessions"]), 1)
+            clamped_low = client.call("write.history", {"limit": 0})
+            self.assertEqual(len(clamped_low["sessions"]), 1)
+            clamped_high = client.call("write.history", {"limit": 999})
+            self.assertEqual(len(clamped_high["sessions"]), 2)
+            with self.assertRaises(ipc.IpcError) as ctx:
+                client.call("write.history", {"limit": True})
+            self.assertEqual(ctx.exception.code, ipc.ERR_BAD_PARAMS)
+
+    def test_broken_watcher_disables_after_three_oserrors(self):
+        d = D.Daemon(
+            FakeCore("normal", time_scale=40.0),
+            socket_path=self.root / "watch.sock",
+            config_path=self.root / "watch.toml",
+            baseline_path=self.root / "watch-base.json",
+            journal_path=self.root / "watch.jsonl",
+            allow_overlay_ws=False,
+        )
+        self.addCleanup(d._close_wake_pipe)
+        closed = False
+
+        class FlakyWatcher:
+            def __init__(self):
+                self.fail = True
+
+            def fileno(self) -> int:
+                if self.fail:
+                    raise OSError("bad watcher fd")
+                return d._wake_r
+
+            def poll(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+
+        w = FlakyWatcher()
+        d._watcher = w
+        with mock.patch.object(d, "_probe"):
+            d._drain_watcher()
+            self.assertIs(d._watcher, w)
+            d._drain_watcher()
+            self.assertIs(d._watcher, w)
+            # Здоровый тик сбрасывает счётчик ошибок подряд
+            w.fail = False
+            d._drain_watcher()
+            self.assertIs(d._watcher, w)
+            w.fail = True
+            d._drain_watcher()
+            d._drain_watcher()
+            self.assertIs(d._watcher, w)
+            d._drain_watcher()
+            self.assertIsNone(d._watcher)
+            self.assertTrue(closed)
+
+    def test_ab_toggle_resets_after_explicit_profile_apply(self):
+        cfg = C.Config(
+            safety=C.SafetyConfig(write_tier="dsp_safe"),
+            profiles=C.ProfilesConfig(active="podcast", ab_slot_b="clean", auto_apply_on_hotplug=False),
+        )
+        h = self._start(cfg)
+        with ipc.IpcClient(h.sock_path) as client, client.subscribe(("write",), timeout=2.0) as stream:
+            self._wait_nodes(client)
+            ab1 = client.call("profile.ab_toggle", {})
+            self.assertEqual((ab1["slot"], ab1["profile"]), ("b", "clean"))
+            self.assertEqual(self._wait_write_done(stream, ab1["job_id"])["status"], "ok")
+
+            applied = client.call("profile.apply", {"name": "studio"})
+            self.assertEqual(self._wait_write_done(stream, applied["job_id"])["status"], "ok")
+
+            ab2 = client.call("profile.ab_toggle", {})
+            self.assertEqual((ab2["slot"], ab2["profile"]), ("b", "clean"))
+            self.assertEqual(self._wait_write_done(stream, ab2["job_id"])["status"], "ok")
+
+    def test_metadata_core_close_and_verbose_parser(self):
+        closed_core = False
+
+        class ClosingCore(FakeCore):
+            def close(self) -> None:
+                nonlocal closed_core
+                closed_core = True
+
+        h = self._start(core=ClosingCore("normal", time_scale=40.0))
+        with ipc.IpcClient(h.sock_path) as client:
+            self._wait_nodes(client)
+            cap = client.call("factory.capture", {"source": "meta_test"})
+            self.assertTrue(cap["partial"])
+            listed = client.call("profile.list")
+            self.assertIn("voice_errors", listed)
+            self.assertIsInstance(listed["voice_errors"], dict)
+        h.stop()
+        self.assertTrue(closed_core)
+        self.assertTrue(D._build_parser().parse_args(["-v"]).verbose)
+        self.assertTrue(D._build_parser().parse_args(["--verbose"]).verbose)
+        self.assertFalse(D._build_parser().parse_args([]).verbose)
 
 
 if __name__ == "__main__":

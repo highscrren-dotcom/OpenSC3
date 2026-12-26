@@ -14,6 +14,7 @@ pipewire-pulse): 25 значений в секунду, звук никуда н
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import struct
@@ -21,6 +22,8 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
 
 VID, PID = 0x3142, 0x0C33
 ALSA_COMPONENTS = "USB3142:0c33"
@@ -84,18 +87,19 @@ def parse_dump(objects: list) -> Sc3Nodes | None:
     return Sc3Nodes(source_id=src[0], source_name=src[1], sink_id=snk[0], sink_name=snk[1])
 
 
-def find_node_by_name(name: str, run=subprocess.run) -> bool:
-    """Есть ли в графе PipeWire узел с указанным `node.name` (по `pw-dump`)."""
-    if not isinstance(name, str) or not name or "\x00" in name or "\n" in name:
-        return False
+def _dump_objects(run=subprocess.run) -> list | None:
     try:
         r = run(["pw-dump"], capture_output=True, text=True, timeout=TIMEOUT, check=False)
         if r.returncode != 0:
-            return False
+            return None
         objects = json.loads(r.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    if not isinstance(objects, list):
+        return None
+    return objects if isinstance(objects, list) else None
+
+
+def _has_node_name(objects: list, name: str) -> bool:
+    if not isinstance(name, str) or not name or "\x00" in name or "\n" in name:
         return False
     for o in objects:
         if not isinstance(o, dict) or o.get("type") != "PipeWire:Interface:Node":
@@ -106,16 +110,28 @@ def find_node_by_name(name: str, run=subprocess.run) -> bool:
     return False
 
 
+def scan_audio(filter_node: str = "", run=subprocess.run) -> tuple[Sc3Nodes | None, bool]:
+    """Один вызов `pw-dump` → `(узлы SC3, найден ли узел filter_node)`."""
+    objects = _dump_objects(run)
+    if objects is None:
+        return None, False
+    nodes = parse_dump(objects)
+    present = _has_node_name(objects, filter_node) if filter_node else False
+    return nodes, present
+
+
+def find_node_by_name(name: str, run=subprocess.run) -> bool:
+    """Есть ли в графе PipeWire узел с указанным `node.name` (по `pw-dump`)."""
+    if not isinstance(name, str) or not name or "\x00" in name or "\n" in name:
+        return False
+    objects = _dump_objects(run)
+    return _has_node_name(objects, name) if objects is not None else False
+
+
 def find_sc3(run=subprocess.run) -> Sc3Nodes | None:
     """Узлы SC3 или None (нет SC3, нет PipeWire). ~60 мс — для событий, не для частого опроса."""
-    try:
-        r = run(["pw-dump"], capture_output=True, text=True, timeout=TIMEOUT, check=False)
-        if r.returncode != 0:
-            return None
-        objects = json.loads(r.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    return parse_dump(objects) if isinstance(objects, list) else None
+    objects = _dump_objects(run)
+    return parse_dump(objects) if objects is not None else None
 
 
 def _node(node_id) -> str:
@@ -183,6 +199,14 @@ def record_cmd(target: str, sink: bool, latency: str = "1024/48000") -> list[str
             "--format", "f32", "--raw", "-P", "{ " + spa + " }", "-"]
 
 
+def _close_stream(stream) -> None:
+    if stream is not None:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
 class _Stream:
     """Один пиковый поток в своём потоке Python: читает канал постоянно (pw-record не встанет на полном канале),
     при выходе процесса перезапускает его с паузой."""
@@ -199,19 +223,25 @@ class _Stream:
 
     def _run(self) -> None:
         delay = RETRY[0]
+        spawn_failed = False
         while not self.stop_ev.is_set():
             got = False
             p = None
             try:
                 p = self.spawn(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, close_fds=True)
-            except OSError:
+                spawn_failed = False
+            except OSError as exc:
                 p = None
+                if not spawn_failed:
+                    log.warning("PipeWire индикатор: не удалось запустить pw-record: %s", exc)
+                    spawn_failed = True
             with self.lock:
                 self.proc = p
                 stopping = self.stop_ev.is_set()
             if p is not None and stopping:
                 self._reap(close_stdout=True)
+                _close_stream(getattr(p, "stdout", None))
                 break
             if p is not None:
                 try:
@@ -236,6 +266,7 @@ class _Stream:
                                     self.last, self.at = v, self.clock()
                 finally:
                     self._reap(close_stdout=True)
+                    _close_stream(getattr(p, "stdout", None))
             delay = RETRY[0] if got else min(delay * 2, RETRY[1])
             self.stop_ev.wait(delay)
 
@@ -495,19 +526,25 @@ class SpectrumAnalyzer:
         sp = self._sp
         delay = RETRY[0]
         min_period = 1.0 / RTA_FPS
+        spawn_failed = False
         while not self._stop_ev.is_set():
             got = False
             p = None
             try:
                 p = self.spawn(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, close_fds=True)
-            except OSError:
+                spawn_failed = False
+            except OSError as exc:
                 p = None
+                if not spawn_failed:
+                    log.warning("PipeWire спектр: не удалось запустить pw-record: %s", exc)
+                    spawn_failed = True
             with self._lock:
                 self._proc = p
                 stopping = self._stop_ev.is_set()
             if p is not None and stopping:
                 self._reap(close_stdout=True)
+                _close_stream(getattr(p, "stdout", None))
                 break
             if p is not None:
                 try:
@@ -542,6 +579,7 @@ class SpectrumAnalyzer:
                                     self._at = now
                 finally:
                     self._reap(close_stdout=True)
+                    _close_stream(getattr(p, "stdout", None))
             delay = RETRY[0] if got else min(delay * 2, RETRY[1])
             self._stop_ev.wait(delay)
 
@@ -657,10 +695,12 @@ class VoiceCheck:
                 with self._lock:
                     proc, self._proc = self._proc, None
                 _reap_proc(proc, close_stdout=True)
+                _close_stream(getattr(p, "stdout", None))
         elif p is not None:
             with self._lock:
                 proc, self._proc = self._proc, None
             _reap_proc(proc, close_stdout=True)
+            _close_stream(getattr(p, "stdout", None))
         with self._lock:
             if buf:
                 self._clip = bytes(buf)
@@ -700,18 +740,21 @@ class VoiceCheck:
                     with self._lock:
                         self._progress = min(1.0, pos / total)
                 if stdin is not None:
-                    try:
-                        stdin.close()
-                    except OSError:
-                        pass
+                    _close_stream(stdin)
+                if not err and not self._stop_ev.is_set():
+                    deadline = self.clock() + len(clip) / (VOICE_CHECK_RATE * 4) + 2.5
+                    while not self._stop_ev.is_set() and p.poll() is None and self.clock() < deadline:
+                        self._stop_ev.wait(0.05)
             finally:
                 with self._lock:
                     proc, self._proc = self._proc, None
                 _reap_proc(proc, close_stdin=True)
+                _close_stream(getattr(p, "stdin", None))
         elif p is not None:
             with self._lock:
                 proc, self._proc = self._proc, None
             _reap_proc(proc, close_stdin=True)
+            _close_stream(getattr(p, "stdin", None))
         with self._lock:
             self._error = err
             self._state = "idle"

@@ -150,6 +150,15 @@ def _nodes_dict_int(nodes: Mapping[int, tuple[int, ...]]) -> dict[int, list[int]
     return {a: list(v) for a, v in nodes.items()}
 
 
+def _plan_exceeds_tier(job: _WriteJob | None, tier: str) -> bool:
+    if job is None:
+        return False
+    limit = W.TIERS.get(tier, 0)
+    return any(W.TIERS.get(w.param.tier, 99) > limit for w in job.plan.writes) or any(
+        W.TIERS.get(w.param.tier, 99) > limit for w in job.plan.targets
+    )
+
+
 def _eq_is_active(nodes: Mapping[int, tuple[int, ...]]) -> bool:
     vals = nodes.get(W.VOICE_EQ)
     if not vals or len(vals) < 53 or not vals[0]:
@@ -221,14 +230,20 @@ class Daemon:
 
         self._guard = self._core.guard()
         self._watcher = None
+        self._watcher_errors = 0
         self._lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._wake = threading.Event()
+        self._wake_lock = threading.Lock()
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
+        self._open_wake_pipe()
         self._audio_wake = threading.Event()
         self._stop = threading.Event()
         self._stop_req = False
         self._shutting_down = False
         self._running = False
+        self._refresh_pending = False
 
         # Состояние устройства и PipeWire
         self._link = Link.DISCONNECTED
@@ -277,7 +292,9 @@ class Daemon:
         # Клиенты, метр уровней, фоновая петля и оверлей WS
         self._client_count = 0
         self._levels_subs = 0
+        self._meter_lock = threading.Lock()
         self._meter = None
+        self._meter_nodes: tuple[str, str] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._control_thread: threading.Thread | None = None
         self._audio_thread: threading.Thread | None = None
@@ -311,7 +328,44 @@ class Daemon:
 
     @property
     def meter_running(self) -> bool:
-        return self._meter is not None and bool(getattr(self._meter, "running", True))
+        with self._meter_lock:
+            return self._meter is not None and bool(getattr(self._meter, "running", True))
+
+    def _open_wake_pipe(self) -> None:
+        with self._wake_lock:
+            if self._wake_r is not None and self._wake_w is not None:
+                return
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+            self._wake_r = r_fd
+            self._wake_w = w_fd
+
+    def _close_wake_pipe(self) -> None:
+        with self._wake_lock:
+            r_fd, self._wake_r = self._wake_r, None
+            w_fd, self._wake_w = self._wake_w, None
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _signal_wake(self) -> None:
+        self._wake.set()
+        with self._wake_lock:
+            fd = self._wake_w
+            if fd is not None:
+                with contextlib.suppress(BlockingIOError, OSError):
+                    os.write(fd, b"\x01")
+
+    def _drain_wake_pipe(self) -> None:
+        with self._wake_lock:
+            fd = self._wake_r
+        if fd is None:
+            return
+        with contextlib.suppress(BlockingIOError, OSError):
+            while os.read(fd, 256):
+                pass
 
     def _journal_path(self) -> Path | None:
         if self._explicit_journal is not None:
@@ -333,6 +387,8 @@ class Daemon:
             return
         self._running = True
         self._shutting_down = False
+        self._open_wake_pipe()
+        self._watcher_errors = 0
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
         try:
@@ -368,7 +424,7 @@ class Daemon:
             self._stop.set()
             self._hotplug_apply_at = None
             self._drift_reapply_pending = False
-        self._wake.set()
+        self._signal_wake()
         self._audio_wake.set()
 
         if self._control_thread is not None:
@@ -389,6 +445,11 @@ class Daemon:
 
         await self._stop_overlay_ws()
         await self._ipc.stop()
+        self._close_wake_pipe()
+        core_close = getattr(self._core, "close", None)
+        if callable(core_close):
+            with contextlib.suppress(Exception):
+                core_close()
         if self._stop_event is not None:
             self._stop_event.set()
         self._loop = None
@@ -406,7 +467,7 @@ class Daemon:
             self._shutting_down = True
             self._stop_req = True
             self._stop.set()
-        self._wake.set()
+        self._signal_wake()
         self._audio_wake.set()
         loop, ev = self._loop, self._stop_event
         if loop is not None and ev is not None and not loop.is_closed():
@@ -418,7 +479,7 @@ class Daemon:
     def _on_client_change(self, count: int) -> None:
         with self._lock:
             self._client_count = count
-        self._wake.set()
+        self._signal_wake()
 
     def _on_subscribe_change(self, counts: dict[str, int]) -> None:
         with self._lock:
@@ -552,6 +613,7 @@ class Daemon:
             "voice": st.sc3.voice,
             "electric_key": electric_key,
             "profile": prof_slug,
+            "profile_slug": prof_slug,
             "profile_title": prof_title,
             "to_pc_db": st.audio.to_pc_db,
             "from_pc_db": st.audio.from_pc_db,
@@ -590,15 +652,47 @@ class Daemon:
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(self._spawn_overlay_broadcast, payload)
 
+    async def _send_overlay_one(self, ws: Any, payload: str) -> Any | None:
+        try:
+            await asyncio.wait_for(ws.send(payload), timeout=0.5)
+            return None
+        except Exception:  # noqa: BLE001 — отключившийся или зависший клиент
+            return ws
+
+    async def _close_overlay_ws(self, ws: Any, timeout: float = 0.2) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(), timeout=timeout)
+
     async def _broadcast_overlay(self, payload: str) -> None:
-        dead: list[Any] = []
-        for ws in list(self._overlay_clients):
-            try:
-                await ws.send(payload)
-            except Exception:  # noqa: BLE001 — отключившийся клиент
-                dead.append(ws)
-        for ws in dead:
-            self._overlay_clients.discard(ws)
+        clients = list(self._overlay_clients)
+        if not clients:
+            return
+        results = await asyncio.gather(*(self._send_overlay_one(ws, payload) for ws in clients))
+        dead = [ws for ws in results if ws is not None]
+        if dead:
+            for ws in dead:
+                self._overlay_clients.discard(ws)
+            await asyncio.gather(*(self._close_overlay_ws(ws) for ws in dead))
+            self._audio_wake.set()
+
+    def _is_allowed_overlay_origin(self, request) -> bool:
+        get_all = getattr(request.headers, "get_all", None)
+        if callable(get_all):
+            origins = get_all("Origin")
+        else:
+            raw = request.headers.get("Origin")
+            origins = [] if raw is None else [raw]
+        if not origins:
+            return True
+        if len(origins) != 1:
+            return False
+        origin = origins[0]
+        if origin == "null":
+            return True
+        port = self._overlay_port
+        if port is None:
+            return False
+        return origin.lower() in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
 
     def _handle_overlay_http(self, _connection, request):
         from websockets.datastructures import Headers
@@ -606,6 +700,15 @@ class Daemon:
 
         upgrade = request.headers.get("Upgrade", "")
         if upgrade.lower() == "websocket":
+            if not self._is_allowed_overlay_origin(request):
+                body = b"Forbidden\n"
+                headers = Headers([
+                    ("Content-Type", "text/plain; charset=utf-8"),
+                    ("Referrer-Policy", "no-referrer"),
+                    ("X-Content-Type-Options", "nosniff"),
+                    ("Content-Length", str(len(body))),
+                ])
+                return Response(403, "Forbidden", headers, body)
             return None
         method = str(getattr(request, "method", "GET") or "GET").upper()
         if method not in ("GET", "HEAD"):
@@ -700,19 +803,37 @@ class Daemon:
     async def _stop_overlay_ws(self) -> None:
         srv, self._overlay_server = self._overlay_server, None
         self._overlay_port = None
-        for ws in list(self._overlay_clients):
-            with contextlib.suppress(Exception):
-                await ws.close()
+        tasks = list(self._overlay_tasks)
+        self._overlay_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1.0)
+        clients = list(self._overlay_clients)
         self._overlay_clients.clear()
+        for ws in clients:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(ws.close(), timeout=0.5)
         if srv is not None:
             srv.close()
             with contextlib.suppress(Exception):
-                await srv.wait_closed()
+                await asyncio.wait_for(srv.wait_closed(), timeout=1.0)
 
     # -- рабочий поток управления SC3 и OBS ---------------------------------------------------------------
 
     def _control_loop(self) -> None:
         while not self._shutting_down:
+            with self._lock:
+                refresh_pending = self._refresh_pending
+                self._refresh_pending = False
+            if refresh_pending:
+                self._next_probe_at = 0.0
+                self._fails = 0
+                self._probe()
+                if self._plan is not None:
+                    self._plan.refresh()
+
             now = self._mono()
             if now >= self._next_live_at:
                 self._live_status()
@@ -740,6 +861,19 @@ class Daemon:
 
         self._stop_poll("служба остановлена")
 
+    def _on_watcher_error(self, exc: OSError) -> None:
+        self._watcher_errors += 1
+        log.warning("hotplug (%d/3): %s", self._watcher_errors, exc)
+        if self._watcher_errors >= 3:
+            watcher, self._watcher = self._watcher, None
+            self._next_probe_at = self._mono() + PROBE_FALLBACK
+            if watcher is not None:
+                close = getattr(watcher, "close", None)
+                if close is not None:
+                    with contextlib.suppress(Exception):
+                        close()
+            log.warning("hotplug отключён после 3 ошибок подряд — переход на периодическую проверку")
+
     def _drain_watcher(self) -> None:
         watcher = self._watcher
         if watcher is None:
@@ -748,24 +882,64 @@ class Daemon:
             fd = watcher.fileno()
             ready, _, _ = select.select([fd], [], [], 0.0)
             if ready and watcher.poll():
+                self._watcher_errors = 0
+                self._probe()
+            else:
+                self._watcher_errors = 0
+        except OSError as exc:
+            self._on_watcher_error(exc)
+            if self._watcher is not None:
                 self._probe()
         except Exception as exc:  # noqa: BLE001
             log.warning("hotplug: %s", exc)
             self._probe()
 
     def _wait_control(self, real_seconds: float) -> None:
+        if self._wake.is_set():
+            self._wake.clear()
+            self._drain_wake_pipe()
+            return
         timeout = max(0.002, min(real_seconds, 0.05))
+        fds: list[int] = []
         watcher = self._watcher
+        watcher_fd: int | None = None
         if watcher is not None:
             try:
-                fd = watcher.fileno()
-                ready, _, _ = select.select([fd], [], [], timeout)
-                if ready:
-                    if watcher.poll():
-                        self._probe()
-                    return
+                watcher_fd = watcher.fileno()
+                fds.append(watcher_fd)
+            except OSError as exc:
+                self._on_watcher_error(exc)
+                watcher = None
+                watcher_fd = None
             except Exception as exc:  # noqa: BLE001
                 log.debug("ожидание watcher: %s", exc)
+                watcher = None
+                watcher_fd = None
+        with self._wake_lock:
+            wake_r = self._wake_r
+        if wake_r is not None:
+            fds.append(wake_r)
+        if fds:
+            try:
+                ready, _, _ = select.select(fds, [], [], timeout)
+            except OSError as exc:
+                if watcher is not None:
+                    self._on_watcher_error(exc)
+                ready = []
+                self._wake.wait(timeout)
+            if wake_r is not None and wake_r in ready:
+                self._drain_wake_pipe()
+                self._wake.clear()
+            if watcher is not None and watcher_fd is not None and watcher_fd in ready:
+                try:
+                    if watcher.poll():
+                        self._watcher_errors = 0
+                        self._probe()
+                except OSError as exc:
+                    self._on_watcher_error(exc)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("ожидание watcher: %s", exc)
+            return
         self._wake.wait(timeout)
         self._wake.clear()
 
@@ -959,8 +1133,9 @@ class Daemon:
         assert self._plan is not None
         if self._plan.queue:
             return None, self._plan.next()
-        if self._section_queue:
-            return self._section_queue.pop(0)
+        with self._lock:
+            if self._section_queue:
+                return self._section_queue.pop(0)
         if self._client_count == 0 and self._cfg.polling.background_mode == "drift_only" and self._active_job is None:
             ctrl = R.PITCH if (self._drift_turn % 2 == 0) else R.AUTOTUNE
             self._drift_turn += 1
@@ -1022,7 +1197,8 @@ class Daemon:
             self._update_double_processing()
             self._emit_state()
             return
-        done = all(sec != section for sec, _ in self._section_queue)
+        with self._lock:
+            done = all(sec != section for sec, _ in self._section_queue)
         if done:
             failed = section in self._section_failed
             self._section_failed.discard(section)
@@ -1390,6 +1566,8 @@ class Daemon:
                     self._drift_active = False
                     if job.ab_slot in ("a", "b"):
                         self._ab_side = job.ab_slot
+                    else:
+                        self._ab_side = "a"
                 with self._state_lock:
                     self._state = replace(self._state, profile=job.profile_name)
             elif job.undoes is not None:
@@ -1505,11 +1683,25 @@ class Daemon:
 
     def _scan_audio(self) -> None:
         self._last_audio_scan = self._mono()
+        pw_cfg = self.config.pipewire
+        filter_name = pw_cfg.companion_filter_node if (pw_cfg.warn_double_processing and pw_cfg.companion_filter_node) else ""
+        filter_present: bool | None = None
         try:
-            nodes = self._core.find_sc3()
+            core_scan = getattr(self._core, "scan_audio", None)
+            if callable(core_scan):
+                nodes, filter_present = core_scan(filter_name)
+            elif (
+                isinstance(self._core, RealCore)
+                and hasattr(PW, "scan_audio")
+                and (not filter_name or self._find_filter is PW.find_node_by_name)
+            ):
+                nodes, filter_present = PW.scan_audio(filter_name)
+            else:
+                nodes = self._core.find_sc3()
         except Exception as exc:  # noqa: BLE001
             log.warning("PipeWire: %s", exc)
             nodes = None
+            filter_present = False if filter_name else None
         changed = False
         with self._state_lock:
             if nodes != self._pw_nodes:
@@ -1520,7 +1712,7 @@ class Daemon:
             self._sync_meter()
         self._mute_dirty = False
         self._read_mute(emit_on_change=True)
-        self._update_double_processing()
+        self._update_double_processing(filter_present=filter_present)
         if changed:
             self._emit_state()
 
@@ -1565,40 +1757,61 @@ class Daemon:
         return self._read_mute(emit_on_change=True)
 
     def _sync_meter(self) -> None:
-        want = (
-            (self._levels_subs > 0 or bool(self._overlay_clients))
-            and self._pw_nodes is not None
-            and not self._shutting_down
+        with self._state_lock:
+            pw_nodes = self._pw_nodes
+        with self._lock:
+            want = (
+                (self._levels_subs > 0 or bool(self._overlay_clients))
+                and pw_nodes is not None
+                and not self._shutting_down
+            )
+        key = (
+            (str(getattr(pw_nodes, "source_name", "") or ""), str(getattr(pw_nodes, "sink_name", "") or ""))
+            if pw_nodes is not None
+            else None
         )
-        if want and self._meter is None:
-            try:
-                meter = self._core.meter(self._pw_nodes)
-                meter.start()
-                self._meter = meter
-            except Exception as exc:  # noqa: BLE001
-                log.warning("LevelMeter: %s", exc)
-                self._meter = None
-        elif not want and self._meter is not None:
+        need_stop = False
+        with self._meter_lock:
+            if want:
+                if self._meter is not None and self._meter_nodes != key:
+                    old_meter, self._meter, self._meter_nodes = self._meter, None, None
+                    with contextlib.suppress(Exception):
+                        old_meter.stop()
+                if self._meter is None:
+                    try:
+                        meter = self._core.meter(pw_nodes)
+                        meter.start()
+                        self._meter = meter
+                        self._meter_nodes = key
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("LevelMeter: %s", exc)
+                        self._meter = None
+                        self._meter_nodes = None
+            elif self._meter is not None:
+                need_stop = True
+        if need_stop:
             self._stop_meter()
 
     def _stop_meter(self) -> None:
-        meter, self._meter = self._meter, None
-        if meter is not None:
-            with contextlib.suppress(Exception):
-                meter.stop()
+        with self._meter_lock:
+            meter, self._meter, self._meter_nodes = self._meter, None, None
+            if meter is not None:
+                with contextlib.suppress(Exception):
+                    meter.stop()
         with self._state_lock:
             if self._state.audio.to_pc_db is not None or self._state.audio.from_pc_db is not None:
                 self._state = replace(self._state, audio=replace(self._state.audio, to_pc_db=None, from_pc_db=None))
 
     def _emit_levels(self) -> None:
-        meter = self._meter
-        if meter is None:
-            return
-        try:
-            to_pc, from_pc = meter.peaks()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("LevelMeter peaks: %s", exc)
-            return
+        with self._meter_lock:
+            meter = self._meter
+            if meter is None:
+                return
+            try:
+                to_pc, from_pc = meter.peaks()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("LevelMeter peaks: %s", exc)
+                return
         with self._state_lock:
             self._state = replace(
                 self._state, audio=replace(self._state.audio, to_pc_db=to_pc, from_pc_db=from_pc)
@@ -1606,21 +1819,24 @@ class Daemon:
         self._emit("levels", {"to_pc_db": to_pc, "from_pc_db": from_pc}, droppable=True)
         self._schedule_overlay_levels(to_pc, from_pc)
 
-    def _update_double_processing(self) -> None:
+    def _update_double_processing(self, *, filter_present: bool | None = None) -> None:
         cfg = self.config.pipewire
-        filter_present = False
-        if cfg.warn_double_processing and cfg.companion_filter_node and self._find_filter is not None:
-            try:
-                filter_present = bool(self._find_filter(cfg.companion_filter_node))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("проверка фильтра PipeWire: %s", exc)
-                filter_present = False
+        present = False
+        if cfg.warn_double_processing and cfg.companion_filter_node:
+            if filter_present is not None:
+                present = bool(filter_present)
+            elif self._find_filter is not None:
+                try:
+                    present = bool(self._find_filter(cfg.companion_filter_node))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("проверка фильтра PipeWire: %s", exc)
+                    present = False
         with self._state_lock:
             active_prof = self._applied_profile not in ("", "clean", "factory")
             eq_active = _eq_is_active(self._state.sc3.nodes)
-            dp = bool(filter_present and (active_prof or eq_active))
-            changed = (dp != self._double_processing) or (filter_present != self._filter_present)
-            self._filter_present = filter_present
+            dp = bool(present and (active_prof or eq_active))
+            changed = (dp != self._double_processing) or (present != self._filter_present)
+            self._filter_present = present
             self._double_processing = dp
         if changed:
             self._emit_state()
@@ -1712,7 +1928,7 @@ class Daemon:
         if job.ab_slot is not None:
             result["slot"] = job.ab_slot
         self._remember_idempotency(job.idempotency_key, result)
-        self._wake.set()
+        self._signal_wake()
         return result
 
     def _load_factory(self) -> PR.Profile | None:
@@ -1779,7 +1995,7 @@ class Daemon:
                 if pair not in existing:
                     self._section_queue.append(pair)
                     queued.append(addr)
-        self._wake.set()
+        self._signal_wake()
         return queued
 
     # -- диспетчер JSON-RPC 2.0 ---------------------------------------------------------------------------
@@ -1836,6 +2052,7 @@ class Daemon:
                 "profiles": [_profile_summary(p) for p in profs],
                 "voices": [_profile_summary(v) for v in voices],
                 "errors": PR.list_profile_errors(),
+                "voice_errors": PR.list_profile_errors(kind="voice"),
                 "active": self.config.profiles.active,
                 "ab_slot_b": self.config.profiles.ab_slot_b,
                 "has_factory": factory is not None,
@@ -1944,6 +2161,14 @@ class Daemon:
             job = self._prepare_profile_job(target_name, ab_slot=target_slot, idempotency_key=idem_key)
             return self._queue_job(job)
 
+        if method == "write.history":
+            raw_limit = params.get("limit", 20)
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "limit должен быть целым числом")
+            limit = max(1, min(100, raw_limit))
+            sessions = await asyncio.to_thread(W.list_sessions, self._journal_path(), limit)
+            return {"sessions": sessions}
+
         if method == "write.undo":
             idem_key, cached = self._check_idempotency(params)
             if cached is not None:
@@ -2001,7 +2226,7 @@ class Daemon:
                 self._finish_job(
                     queued_job, status="cancelled", done_count=0, skipped=[], error="отменено до начала записи"
                 )
-            self._wake.set()
+            self._signal_wake()
             return {"cancelled": True, "job_id": cancelled_id}
 
         if method == "audio.set_mute":
@@ -2023,22 +2248,35 @@ class Daemon:
                 C.save_config(new_cfg, self._config_path)
             except (OSError, ValueError, TypeError) as exc:
                 raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
+            drop_reason = ""
             with self._lock:
+                old_tier = self._cfg.safety.write_tier
+                new_cfg_tier = new_cfg.safety.write_tier
                 self._cfg = new_cfg
-                lowered_to_off = new_cfg.safety.write_tier == "off"
+                lowered = W.TIERS.get(new_cfg_tier, 0) < W.TIERS.get(old_tier, 0)
+                lowered_to_off = new_cfg_tier == "off"
                 if lowered_to_off:
                     self._hotplug_apply_at = None
                     self._drift_reapply_pending = False
-                    if self._in_apply:
+                    if self._in_apply or self._running_job is not None:
                         self._stop_req = True
                         self._stop.set()
-            if lowered_to_off:
-                self._drop_queued_job(WRITE_OFF)
+                    drop_reason = WRITE_OFF
+                elif lowered:
+                    if (self._in_apply or self._running_job is not None) and _plan_exceeds_tier(
+                        self._running_job, new_cfg_tier
+                    ):
+                        self._stop_req = True
+                        self._stop.set()
+                    if _plan_exceeds_tier(self._active_job, new_cfg_tier):
+                        drop_reason = f"отменено: уровень записи понижен до {new_cfg_tier}"
+            if drop_reason:
+                self._drop_queued_job(drop_reason)
             await self._sync_overlay_ws()
             self._update_double_processing()
             cfg_dict = C.to_dict(new_cfg)
             self._emit("config", cfg_dict)
-            self._wake.set()
+            self._signal_wake()
             return cfg_dict
 
         if method == "factory.capture":
@@ -2057,19 +2295,18 @@ class Daemon:
                 )
             except (OSError, ValueError, TypeError) as exc:
                 raise ipc.IpcError(ipc.ERR_INTERNAL, "INTERNAL", str(exc)) from None
-            return {"path": str(path), "node_count": len(st.nodes)}
+            return {"path": str(path), "node_count": len(st.nodes), "partial": len(st.nodes) < 25}
 
         if method == "device.refresh":
             with self._lock:
                 was_blocked = bool(self._blocked)
                 self._blocked = ""
                 self._blocked_link = None
-                self._fails = 0
                 self._next_live_at = 0.0
-                if self._plan is not None:
-                    self._plan.refresh()
+                self._refresh_pending = True
+                self._last_audio_scan = -math.inf
             self._audio_wake.set()
-            self._wake.set()
+            self._signal_wake()
             return {"ok": True, "circuit_reset": was_blocked}
 
         if method == "device.read_section":
@@ -2086,11 +2323,16 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--socket", type=Path, default=None, help="путь к Unix-сокету sc3d")
     ap.add_argument("--config", type=Path, default=None, help="путь к config.toml")
     ap.add_argument("--fake", default=None, help="запуск на поддельном устройстве (имя сценария)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="подробный вывод журнала (DEBUG)")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     if args.fake is not None:
         from .app.fake import FakeCore
         core: Core = FakeCore(args.fake)

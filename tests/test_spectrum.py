@@ -207,6 +207,81 @@ class PipeWireCommandsAndWorkers(unittest.TestCase):
         self.assertTrue(procs[-1].stdin.closed)
         vc.stop()
 
+    def test_voice_check_play_waits_for_drain_without_terminate(self):
+        rec_bytes = b"\x05\x00" * 2000
+
+        class _TimedWriter(_MemWriter):
+            def __init__(self, on_close) -> None:
+                super().__init__()
+                self._on_close = on_close
+
+            def close(self) -> None:
+                super().close()
+                self._on_close()
+
+        class _DrainingPlayProc:
+            def __init__(self) -> None:
+                self.close_time: float | None = None
+                self.exit_seen_at: float | None = None
+                self.terminated = False
+                self.killed = False
+                self._rc: int | None = None
+                self.stdin = _TimedWriter(self._on_stdin_close)
+
+            def _on_stdin_close(self) -> None:
+                if self.close_time is None:
+                    self.close_time = time.monotonic()
+
+            def poll(self) -> int | None:
+                if self._rc is not None:
+                    return self._rc
+                if self.close_time is not None and time.monotonic() - self.close_time >= 0.15:
+                    self._rc = 0
+                    self.exit_seen_at = time.monotonic()
+                return self._rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = -15
+
+            def kill(self) -> None:
+                self.killed = True
+                self._rc = -9
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0 if self._rc is None else self._rc
+
+        play_proc = _DrainingPlayProc()
+
+        def spawn(cmd, **kw):
+            return _FakePipeProc(rec_bytes) if "pw-record" in cmd else play_proc
+
+        vc = PW.VoiceCheck("alsa_input.sc3", "alsa_output.sc3", max_seconds=0.5, spawn=spawn)
+        vc.start_record()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st, _prog, has_clip, _err = vc.status()
+            if st == "idle" and has_clip:
+                break
+            time.sleep(0.02)
+        self.assertTrue(vc.status()[2])
+
+        vc.start_play()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if vc.status()[0] == "idle":
+                break
+            time.sleep(0.02)
+        self.assertEqual(vc.status()[0], "idle")
+        self.assertEqual(bytes(play_proc.stdin.data), rec_bytes)
+        self.assertTrue(play_proc.stdin.closed)
+        self.assertIsNotNone(play_proc.close_time)
+        self.assertIsNotNone(play_proc.exit_seen_at)
+        self.assertGreaterEqual(play_proc.exit_seen_at - play_proc.close_time, 0.15)
+        self.assertFalse(play_proc.terminated)
+        self.assertFalse(play_proc.killed)
+        vc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

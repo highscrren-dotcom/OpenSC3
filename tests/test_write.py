@@ -174,9 +174,9 @@ class Apply(unittest.TestCase):
     def test_live_starts_mid_session(self):
         sc3, t, clock = device()
         items = [("gate.release", 120), ("gate.on", 1), ("mic.trim", 2)]
-        # CLI нет; apply + check_types + snapshot(2 узла) + кадр 1 (до и перед чтением) = 6×OFF, перед кадром 2 — ON
+        # CLI нет; apply + check_types + snapshot(2 узла) + _check_budget + кадр 1 (до и перед чтением) = 7×OFF, перед кадром 2 — ON
         with self.assertRaises(W.WriteRefused) as cm:
-            run(sc3, clock, items, live=[Live.OFF] * 6 + [Live.ON])
+            run(sc3, clock, items, live=[Live.OFF] * 7 + [Live.ON])
         self.assertEqual(len(writes_sent(t)), 1)  # после начала эфира — ни кадра, и отката тоже
         self.assertEqual([d.write.param.key for d in cm.exception.done], ["gate.release"])
 
@@ -445,8 +445,8 @@ class Review(unittest.TestCase):
 
         t.set_output = set_output
         j = W.Journal()
-        with self.assertRaises(W.WriteError) as cm:  # перед откатом — эфир: откат не начат
-            run(sc3, clock, [("gate.on", 1), ("mic.trim", 3)], live=[Live.OFF] * 8 + [Live.ON], journal=j)
+        with self.assertRaises(W.WriteError) as cm:  # перед откатом — эфир (+1 вызов live в _check_budget): откат не начат
+            run(sc3, clock, [("gate.on", 1), ("mic.trim", 3)], live=[Live.OFF] * 9 + [Live.ON], journal=j)
         self.assertEqual([w.param.key for w in cm.exception.left], ["mic.trim", "gate.on"])
         undo = W.undo_writes(j.entries)
         self.assertEqual([(w.param.key, w.value, w.expect) for w in undo],
@@ -975,6 +975,230 @@ class Track2B(unittest.TestCase):
         plan = W.plan_write([("music_gate.release", 120)], nodes, allowed_tier="dsp_full")
         self.assertEqual([(w.param.key, w.value) for w in plan.writes],
                          [("music_gate.on", 0), ("music_gate.release", 120), ("music_gate.on", 1)])
+
+
+class ClusterB(unittest.TestCase):
+    """Milestone 1 Cluster B: batch_verify live checks, budget eq.on, journal rotation/list_sessions, guard, config."""
+
+    def test_batch_verify_refused_includes_pending_and_no_double_journal(self):
+        sc3, t, clock = device()
+        j = W.Journal()
+        items = [("eq.4.type", "highpass"), ("eq.4.freq", 80), ("eq.4.q", 0.7), ("eq.4.on", "on")]
+        # start + check_types + snapshot + _check_budget + i=0(type)=OFF, i=1(freq)=ON
+        seq = [Live.OFF] * 5 + [Live.ON]
+        with self.assertRaises(W.WriteRefused) as cm:
+            run(sc3, clock, items, live=seq, journal=j, batch_verify=True)
+        self.assertEqual([d.write.param.key for d in cm.exception.done], ["eq.4.type"])
+        self.assertTrue(cm.exception.done[0].ack)
+        self.assertIsNone(cm.exception.done[0].readback)
+        self.assertEqual(len(writes_sent(t)), 1)
+        self.assertEqual([(e["op"], e["key"], e.get("readback")) for e in j.entries],
+                         [("intent", "eq.4.type", None), ("write", "eq.4.type", None)])
+
+    def test_batch_verify_refused_before_final_flush_includes_all_pending(self):
+        sc3, t, clock = device()
+        j = W.Journal()
+        items = [("eq.4.type", "highpass"), ("eq.4.freq", 80), ("eq.4.q", 0.7)]
+        # start + check_types + snapshot + i=0(type) + i=1(freq) + i=2(q) = 6×OFF, after send before flush = ON
+        seq = [Live.OFF] * 6 + [Live.ON]
+        with self.assertRaises(W.WriteRefused) as cm:
+            run(sc3, clock, items, live=seq, journal=j, batch_verify=True)
+        self.assertEqual([d.write.param.key for d in cm.exception.done], ["eq.4.type", "eq.4.freq", "eq.4.q"])
+        self.assertTrue(all(d.readback is None for d in cm.exception.done))
+        self.assertEqual(len(writes_sent(t)), 3)
+        self.assertEqual([e["key"] for e in j.entries if e["op"] == "write"],
+                         ["eq.4.type", "eq.4.freq", "eq.4.q"])
+
+    def test_batch_verify_post_flush_live_check_before_enable(self):
+        sc3, t, clock = device()
+        j = W.Journal()
+        items = [("eq.4.type", "highpass"), ("eq.4.freq", 80), ("eq.4.q", 0.7), ("eq.4.on", "on")]
+        # start + check_types + snapshot + _check_budget + i=0 + i=1 + i=2 + i=3(pre-flush) = 8×OFF, post-flush = ON
+        seq = [Live.OFF] * 8 + [Live.ON]
+        with self.assertRaises(W.WriteRefused) as cm:
+            run(sc3, clock, items, live=seq, journal=j, batch_verify=True)
+        self.assertEqual([d.write.param.key for d in cm.exception.done], ["eq.4.type", "eq.4.freq", "eq.4.q"])
+        self.assertTrue(all(d.readback is not None for d in cm.exception.done))
+        self.assertEqual(len(writes_sent(t)), 3)  # eq.4.on НЕ ушёл
+        self.assertEqual(t.nodes[W.VOICE_EQ][18], 0)
+        self.assertEqual([e["key"] for e in j.entries if e["op"] == "write"],
+                         ["eq.4.type", "eq.4.freq", "eq.4.q"])
+
+    def test_check_budget_passes_check_live(self):
+        sc3, t, clock = device()
+        # start + check_types + snapshot = 3×OFF, перед чтением 0x02 в _check_budget — ON
+        with self.assertRaises(W.WriteRefused):
+            run(sc3, clock, [("gate.on", 1)], live=[Live.OFF] * 3 + [Live.ON])
+        self.assertFalse(any(f[2] == 0x02 for f in t.sent))
+        self.assertEqual(writes_sent(t), [])
+
+    def test_eq_master_enable_budget_accounting(self):
+        qd = {"mcps": 288, "cpu_mhz": 320, "ram_kb": 160, "ram_max_kb": 320}  # 90.0%
+        eq_off_with_bands = eq_node(
+            (1, 4, 80, 700, 0), (1, 3, 12000, 700, 0), (1, 0, 400, 700, 256), (1, 0, 2000, 700, 256), (1, 0, 5000, 700, 0)
+        )
+        eq_off_with_bands[0] = 0
+        for prefix, addr in (("eq", W.VOICE_EQ), ("mon_eq", W.MON_EQ), ("rec_eq", W.REC_EQ),
+                             ("music_eq1", W.MUSIC_EQ1), ("music_eq2", W.MUSIC_EQ2)):
+            st = {addr: list(eq_off_with_bands)}
+            tier = "dsp_safe" if addr == W.VOICE_EQ else "dsp_full"
+            plan = W.plan_write([(f"{prefix}.on", 1)], st, allowed_tier=tier)
+            with self.subTest(prefix=prefix):
+                self.assertTrue(W._needs_budget_check(plan.writes, st))
+                cpu_pct, _ram_pct = W.estimate_budget(plan.writes, st, qd)
+                self.assertAlmostEqual(cpu_pct, 92.5)  # 90.0 + 5 * 0.5
+        # Без включённых полос проверка 0x02 не требуется
+        empty_eq_off = [0] + [0] * 52
+        st_empty = {W.VOICE_EQ: empty_eq_off}
+        plan_empty = W.plan_write([("eq.on", 1)], st_empty)
+        self.assertFalse(W._needs_budget_check(plan_empty.writes, st_empty))
+        # Комбинированное включение мастера + новой полосы и выключение одной старой: 5 + 1 - 1 = 5
+        st_voice = {W.VOICE_EQ: list(eq_off_with_bands)}
+        cpu_combo, _ = W.estimate_budget([("eq.on", 1), ("eq.6.on", 1), ("eq.1.on", 0)], st_voice, qd)
+        self.assertAlmostEqual(cpu_combo, 92.5)
+        # Выключение мастера + полосы не должно вычитать полосу дважды
+        eq_on_with_bands = list(eq_off_with_bands)
+        eq_on_with_bands[0] = 1
+        cpu_off, _ = W.estimate_budget([("eq.on", 0), ("eq.1.on", 0)], {W.VOICE_EQ: eq_on_with_bands}, qd)
+        self.assertAlmostEqual(cpu_off, 87.5)
+        # apply отклоняет eq.on=1, если уже включённые полосы выводят CPU за потолок
+        high_cpu = b"\xff" + (288).to_bytes(2, "little") + (100).to_bytes(2, "little") + b"\x00" + (320).to_bytes(2, "little") * 2
+        sc3, t, clock = device(nodes={W.VOICE_EQ: eq_off_with_bands}, blocks={0x02: high_cpu})
+        with self.assertRaises(W.WriteError) as cm:
+            run(sc3, clock, [("eq.on", 1)], cpu_ceiling_pct=92.0)
+        self.assertIn("превышен бюджет DSP", str(cm.exception))
+        self.assertEqual(writes_sent(t), [])
+
+    def test_list_sessions_and_tail_cap(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "writes.jsonl"
+            self.assertEqual(W.list_sessions(path), [])
+            rows = [
+                {"session": "s1", "time": 10.0, "what": "first", "op": "intent", "phase": "write", "key": "mic.trim"},
+                {"session": "s1", "time": 10.1, "what": "first", "op": "write", "key": "mic.trim"},
+                {"session": "s1", "time": 10.2, "what": "first", "op": "end"},
+                {"session": "s2", "time": float("nan"), "what": "second", "undoes": "s1",
+                 "op": "intent", "phase": "write", "key": "eq.3.on"},
+                {"session": "s2", "time": 20.1, "what": "second", "undoes": "s1", "op": "write", "key": "eq.3.on"},
+                {"session": "s2", "time": 20.2, "what": "second", "undoes": "s1", "op": "write", "key": "eq.3.type"},
+                {"session": "s2", "time": 20.3, "what": "second", "undoes": "s1", "op": "rollback", "key": "eq.3.type"},
+            ]
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            got = W.list_sessions(path, limit=10)
+            self.assertEqual([s["session"] for s in got], ["s2", "s1"])
+            self.assertEqual(got[0], {
+                "session": "s2", "time": 0.0, "what": "second", "undoes": "s1",
+                "writes": 2, "rollbacks": 1, "ended": False, "keys": ["eq.3.on", "eq.3.type"], "count": 2,
+            })
+            self.assertEqual(got[1], {
+                "session": "s1", "time": 10.0, "what": "first", "undoes": None,
+                "writes": 1, "rollbacks": 0, "ended": True, "keys": ["mic.trim"], "count": 1,
+            })
+            self.assertEqual([s["session"] for s in W.list_sessions(path, limit=1)], ["s2"])
+            self.assertEqual(W.list_sessions(path, limit=0), [])
+            # Чтение с хвоста при превышении MAX_JOURNAL_BYTES
+            with unittest.mock.patch.object(W, "MAX_JOURNAL_BYTES", 260):
+                tail_rows = W._read_journal_rows(path)
+                self.assertTrue(tail_rows)
+                self.assertEqual(tail_rows[-1]["session"], "s2")
+                self.assertNotEqual(tail_rows[0]["session"], "s1")
+
+    def test_journal_symlink_parent_and_rotation(self):
+        import json
+        import stat
+        with tempfile.TemporaryDirectory() as d:
+            real_dir = Path(d) / "real"
+            real_dir.mkdir(mode=0o700)
+            sym_dir = Path(d) / "sym"
+            sym_dir.symlink_to(real_dir)
+            with self.assertRaises(W.WriteError):
+                W.Journal(sym_dir / "writes.jsonl").open()
+            (real_dir / "writes.jsonl").write_text(
+                json.dumps({"session": "s1", "op": "end"}) + "\n", encoding="utf-8"
+            )
+            self.assertEqual(W._read_journal_rows(sym_dir / "writes.jsonl"), [])
+            # Ротация > 2 MiB: старый файл -> .1 (0o600), в активном — свежие сеансы <= 512 KiB
+            jp = real_dir / "writes.jsonl"
+            pad = "x" * 35000
+            lines = [
+                json.dumps({"session": f"s{i:03d}", "time": float(i), "what": pad, "op": "end"})
+                for i in range(65)
+            ]
+            jp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            jp.chmod(0o644)
+            self.assertGreater(jp.stat().st_size, W.ROTATE_JOURNAL_BYTES)
+            j = W.Journal(jp)
+            j.open()
+            j.end()
+            j.close()
+            bak = real_dir / "writes.jsonl.1"
+            self.assertTrue(bak.exists())
+            self.assertEqual(stat.S_IMODE(bak.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(jp.stat().st_mode), 0o600)
+            self.assertGreater(bak.stat().st_size, W.ROTATE_JOURNAL_BYTES)
+            self.assertLessEqual(jp.stat().st_size, W.ROTATE_KEEP_BYTES + 4096)
+            sessions = [s["session"] for s in W.list_sessions(jp, limit=100)]
+            self.assertEqual(sessions[0], j.session)
+            self.assertIn("s064", sessions)
+            self.assertNotIn("s000", sessions)
+            # Симлинк на .1 блокирует ротацию
+            jp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            bak.unlink()
+            bak.symlink_to(real_dir / "victim")
+            with self.assertRaises(W.WriteError):
+                W.Journal(jp).open()
+
+    def test_guard_default_stamp_and_symlink_refusal(self):
+        from opensc3 import guard as G
+        with unittest.mock.patch.dict(G.os.environ, {"XDG_RUNTIME_DIR": "/tmp/evil"}):
+            self.assertEqual(G.default_stamp(), Path.home() / ".local" / "state" / "opensc3" / "acp-last")
+        with unittest.mock.patch.object(G.os.environ, "get", return_value="/run/user/1000\x00bad"):
+            self.assertEqual(G.default_stamp(), Path.home() / ".local" / "state" / "opensc3" / "acp-last")
+        with tempfile.TemporaryDirectory() as d:
+            real_stamp = Path(d) / "real-stamp"
+            real_stamp.write_text("999.0\n", encoding="utf-8")
+            sym_stamp = Path(d) / "acp-last"
+            sym_stamp.symlink_to(real_stamp)
+            c = Clock(1000.0)
+            g = G.AcpGuard(clock=c, stamp=sym_stamp)
+            # Чтение игнорирует симлинк
+            self.assertEqual(g.check(Live.OFF), "")
+            # Запись не трогает цель симлинка и сам симлинк
+            g.mark()
+            self.assertTrue(sym_stamp.is_symlink())
+            self.assertEqual(real_stamp.read_text(encoding="utf-8"), "999.0\n")
+            # Симлинк на родительский каталог тоже игнорируется
+            real_dir = Path(d) / "rdir"
+            real_dir.mkdir(mode=0o700)
+            (real_dir / "acp-last").write_text("999.0\n", encoding="utf-8")
+            sym_dir = Path(d) / "sdir"
+            sym_dir.symlink_to(real_dir)
+            g2 = G.AcpGuard(clock=c, stamp=sym_dir / "acp-last")
+            self.assertEqual(g2.check(Live.OFF), "")
+            g2.mark()
+            self.assertEqual((real_dir / "acp-last").read_text(encoding="utf-8"), "999.0\n")
+
+    def test_config_parent_mode_and_toml_numeric_arrays(self):
+        import stat
+        import tomllib
+
+        from opensc3 import config as C
+        with tempfile.TemporaryDirectory() as d:
+            parent = Path(d) / "loose"
+            parent.mkdir(mode=0o755)
+            parent.chmod(0o755)
+            C._ensure_private_parent(parent)
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+        self.assertEqual(C._toml_value([-24.0, -24.0, -24.0]), "[-24.0, -24.0, -24.0]")
+        self.assertEqual(C._toml_value([0.7, 0.7]), "[0.7, 0.7]")
+        self.assertEqual(C._toml_value((1, 2, 3)), "[1, 2, 3]")
+        parsed = tomllib.loads(f"a = {C._toml_value([-24.0, -18.0, -10.0])}\nb = {C._toml_value([1, 2])}\n")
+        self.assertEqual(parsed, {"a": [-24.0, -18.0, -10.0], "b": [1, 2]})
+        for bad in ([], (), [True, False], [1, True], [1, 2.0], [1.0, float("nan")],
+                    [float("inf")], [float("-inf")], ["a", "b"], [[1, 2]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                C._toml_value(bad)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 """Тесты локального Unix-сокет IPC (`opensc3/ipc.py`): права, SO_PEERCRED, JSON-RPC 2.0, NDJSON, сериализация."""
 import asyncio
+import json
 import os
 import socket
 import stat
 import struct
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -225,6 +227,78 @@ class IpcTransport(unittest.TestCase):
             shutdown()
             with self.assertRaises(ipc.IpcUnavailable):
                 stream.next(timeout=0.5)
+
+    def test_client_timeout_closes_socket_and_next_call_succeeds(self):
+        async def handler(method, _params, _client):
+            if method == "slow":
+                await asyncio.sleep(0.25)
+                return {"tag": "late"}
+            return {"tag": "ok"}
+
+        srv = ipc.IpcServer(self.sock_path, handler, epoch=11)
+        _loop, shutdown = _run_server_in_thread(srv)
+        self.addCleanup(shutdown)
+
+        with ipc.IpcClient(self.sock_path, timeout=1.0) as client:
+            with self.assertRaises(TimeoutError):
+                client.call("slow", timeout=0.05)
+            self.assertIsNone(client._sock)
+            self.assertEqual(len(client._buf), 0)
+            res = client.call("fast", timeout=1.0)
+            self.assertEqual(res, {"tag": "ok"})
+
+    def test_oversized_line_receives_invalid_request_json(self):
+        max_line = 1024
+        srv = ipc.IpcServer(self.sock_path, lambda m, p, c: {"ok": True}, max_line=max_line, epoch=12)
+        _loop, shutdown = _run_server_in_thread(srv)
+        self.addCleanup(shutdown)
+
+        for payload in (b"a" * (max_line + 128), b"b" * max_line + b"\n"):
+            with self.subTest(size=len(payload), has_nl=payload.endswith(b"\n")):
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(2.0)
+                try:
+                    sock.connect(str(self.sock_path))
+                    sock.sendall(payload)
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                finally:
+                    sock.close()
+                self.assertTrue(raw, "ожидался JSON-ответ ERR_INVALID_REQUEST, а получен EOF")
+                msg = json.loads(raw.decode("utf-8").strip())
+                self.assertEqual(msg["error"]["code"], ipc.ERR_INVALID_REQUEST)
+                self.assertEqual(msg["error"]["data"]["error_code"], "INVALID_REQUEST")
+
+    def test_max_clients_rejects_excess_connections(self):
+        srv = ipc.IpcServer(self.sock_path, lambda m, p, c: {"ok": True}, max_clients=2, epoch=13)
+        _loop, shutdown = _run_server_in_thread(srv)
+        self.addCleanup(shutdown)
+
+        c1 = ipc.IpcClient(self.sock_path)
+        c2 = ipc.IpcClient(self.sock_path)
+        c3 = ipc.IpcClient(self.sock_path)
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        self.addCleanup(c3.close)
+
+        self.assertTrue(c1.ping()["ok"])
+        self.assertTrue(c2.ping()["ok"])
+        self.assertEqual(srv.client_count, 2)
+        with self.assertRaises(ipc.IpcUnavailable):
+            c3.ping()
+        self.assertEqual(srv.client_count, 2)
+
+        c1.close()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and srv.client_count >= 2:
+            time.sleep(0.01)
+        self.assertEqual(srv.client_count, 1)
+        self.assertTrue(c3.ping()["ok"])
 
 
 if __name__ == "__main__":

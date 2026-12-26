@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -27,11 +29,18 @@ MIN_INTERVAL_FLOOR = 0.5    # чаще раза в 0,5 с — никогда, д
 POLL_INTERVAL = 0.5         # лёгкий опрос: не больше одного чтения ACP за 0,5 с (решение 9)
 
 
+def _is_under_tmp(path: Path) -> bool:
+    parts = path.parts
+    return len(parts) >= 2 and parts[0] == "/" and parts[1] == "tmp"
+
+
 def default_stamp() -> Path:
-    """Файл отметки в каталоге сеанса ($XDG_RUNTIME_DIR), общий для CLI и окна."""
+    """Файл отметки в каталоге сеанса ($XDG_RUNTIME_DIR), общий для CLI и окна (никогда `/tmp`)."""
     env = os.environ.get("XDG_RUNTIME_DIR")
-    if env and os.path.isabs(env):
-        return Path(env) / "opensc3" / "acp-last"
+    if env and "\x00" not in env and os.path.isabs(env):
+        cand = Path(env)
+        if not _is_under_tmp(cand):
+            return cand / "opensc3" / "acp-last"
     return Path.home() / ".local" / "state" / "opensc3" / "acp-last"
 
 
@@ -53,8 +62,15 @@ class AcpGuard:
     @contextlib.contextmanager
     def _lock(self):
         parent = self.stamp.parent
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.path.lexists(parent):
+            pst = os.lstat(parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                raise OSError(f"каталог отметки — симлинк или не каталог: {parent}")
+        else:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = parent / f"{self.stamp.name}.lock"
+        if lock_path.is_symlink():
+            raise OSError(f"отказ использовать симлинк lock-файла: {lock_path}")
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -62,20 +78,37 @@ class AcpGuard:
         finally:
             os.close(fd)
 
+    def _read_stamp(self) -> float | None:
+        if self.stamp.is_symlink() or self.stamp.parent.is_symlink():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(self.stamp, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            raw = os.read(fd, 128)
+        finally:
+            os.close(fd)
+        return float(raw.decode("utf-8").strip())
+
     def _last_mark(self) -> float | None:
         last = self._last
-        if self.stamp is not None and self.stamp.exists():
+        if self.stamp is not None and os.path.lexists(self.stamp):
+            if self.stamp.is_symlink() or self.stamp.parent.is_symlink():
+                return last
+            t: float | None = None
             try:
                 with self._lock():
-                    t = float(self.stamp.read_text().strip())
+                    t = self._read_stamp()
             except OSError:
                 try:
-                    t = float(self.stamp.read_text().strip())
+                    t = self._read_stamp()
                 except (OSError, ValueError):
                     t = None
             except ValueError:
                 t = None
-            if t is not None and t <= self.clock() and (last is None or t > last):
+            if t is not None and math.isfinite(t) and t <= self.clock() and (last is None or t > last):
                 last = t  # отметка из будущего (другая загрузка, порча) — не в счёт
         return last
 
@@ -103,16 +136,21 @@ class AcpGuard:
     def mark(self) -> None:
         """Сразу после набора чтений — удачного или нет: устройство всё равно опрашивали."""
         self._last = self.clock()
-        if self.stamp is None:
+        if self.stamp is None or self.stamp.is_symlink() or self.stamp.parent.is_symlink():
             return
         tmp_path: Path | None = None
         try:
             with self._lock():
+                if self.stamp.is_symlink():
+                    return
                 fd, tmp_name = tempfile.mkstemp(prefix=".acp-last-", dir=self.stamp.parent)
                 tmp_path = Path(tmp_name)
+                os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(f"{self._last:.3f}\n")
                     fh.flush()
+                if self.stamp.is_symlink():
+                    raise OSError(f"отказ заменить симлинк отметки: {self.stamp}")
                 os.replace(tmp_path, self.stamp)
                 tmp_path = None
         except OSError:

@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Self
@@ -50,9 +51,12 @@ def config_paths() -> list[Path]:
 
 
 def _load_config() -> tuple[str, str, bool]:
-    """Читает первый найденный config.json → (url, password, auth_required)."""
+    """Читает первый подходящий (не symlink, включённый) config.json → (url, password, auth_required)."""
+    disabled = False
     for p in config_paths():
         try:
+            if p.is_symlink():
+                continue
             if not p.is_file():
                 continue
             if p.stat().st_size > MAX_CONFIG_BYTES:
@@ -65,17 +69,23 @@ def _load_config() -> tuple[str, str, bool]:
         if not isinstance(c, dict):
             raise ObsError("некорректный config.json OBS")
         if not c.get("server_enabled", True):
-            raise ObsError("obs-websocket выключен")
+            disabled = True
+            continue
         raw_port = c.get("server_port", 4455)
         if isinstance(raw_port, bool):
             raise ObsError("некорректный порт OBS")
-        port = int(raw_port)
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            raise ObsError("некорректный порт OBS") from None
         if not 1 <= port <= 65535:
             raise ObsError(f"порт OBS вне диапазона: {port}")
         raw_auth = c.get("auth_required", True)
         auth_required = True if not isinstance(raw_auth, bool) else raw_auth
         password = str(c.get("server_password", "")) if auth_required else ""
         return f"ws://{HOST}:{port}", password, auth_required
+    if disabled:
+        raise ObsError("obs-websocket выключен")
     raise ObsError("config.json OBS не найден")
 
 
@@ -189,15 +199,31 @@ def interpret(answers: dict[str, dict], now: float) -> tuple[Live, float | None]
     return Live.ON, (now - max(durations) / 1000 if durations else None)
 
 
+def _sanitize_error(exc: BaseException, secret: str = "") -> str:
+    text = str(exc).strip() or type(exc).__name__
+    if secret:
+        text = text.replace(secret, "***")
+    text = re.sub(
+        r'((?:server_password|password|authentication)\s*["\']?\s*[:=]\s*["\']?)([^"\'\s,}]+)',
+        r"\1***",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(text.split())[:160]
+
+
 class ObsSession:
     """Долгоживущая read-only сессия obs-websocket (на время многокадровой записи): один сокет,
-    но каждый `status()` шлёт свежие запросы. При любой ошибке — закрывает сокет и возвращает UNKNOWN."""
+    но каждый `status()` шлёт свежие запросы. При обрыве сокета — один повтор в рамках бюджета timeout;
+    при любой другой ошибке — закрывает сокет и возвращает UNKNOWN."""
 
     def __init__(self, timeout: float = 1.0):
         self.timeout = timeout
         self._cm = None
         self._ws = None
         self._seq = 0
+        self._secret = ""
+        self.last_error = ""
 
     def __enter__(self) -> Self:
         return self
@@ -208,6 +234,7 @@ class ObsSession:
     def close(self) -> None:
         cm, self._cm = self._cm, None
         ws, self._ws = self._ws, None
+        self._secret = ""
         if cm is not None:
             with contextlib.suppress(Exception):
                 cm.__exit__(None, None, None)
@@ -220,6 +247,7 @@ class ObsSession:
         from websockets.typing import Subprotocol
 
         url, password, auth_required = _load_config()
+        self._secret = password
         cm = connect(url, subprotocols=[Subprotocol("obswebsocket.json")], open_timeout=left(), close_timeout=0.2,
                      proxy=None, compression=None, max_size=2**20)
         ws = cm.__enter__()
@@ -235,6 +263,7 @@ class ObsSession:
     def status(self) -> tuple[Live, float | None]:
         if not obs_running():
             self.close()
+            self.last_error = ""
             return Live.OFF, None
         deadline = time.monotonic() + self.timeout
 
@@ -244,25 +273,49 @@ class ObsSession:
                 raise TimeoutError("OBS не ответила вовремя")
             return r
 
-        try:
-            if self._ws is None:
-                self._connect(left)
-            self._seq += 1
-            answers = _query(self._ws, left, prefix=f"{self._seq}-")
-            return interpret(answers, time.time())
-        except Exception:  # noqa: BLE001 — fail-closed: любая ошибка значит UNKNOWN
-            self.close()
-            return Live.UNKNOWN, None
+        reused = self._ws is not None
+        for attempt in range(2):
+            try:
+                if self._ws is None:
+                    self._connect(left)
+                self._seq += 1
+                answers = _query(self._ws, left, prefix=f"{self._seq}-")
+                live, since = interpret(answers, time.time())
+                self.last_error = ""
+                return live, since
+            except Exception as exc:  # noqa: BLE001 — fail-closed: любая ошибка значит UNKNOWN
+                secret = self._secret
+                can_retry = (
+                    reused
+                    and attempt == 0
+                    and not isinstance(exc, (ObsError, TimeoutError))
+                    and deadline - time.monotonic() > 0
+                )
+                self.close()
+                if can_retry:
+                    reused = False
+                    continue
+                self.last_error = _sanitize_error(exc, secret)
+                return Live.UNKNOWN, None
+        return Live.UNKNOWN, None
+
+
+def live_status_detail(timeout: float = 1.0) -> tuple[Live, float | None, str]:
+    """Как `live_status()`, но третьим элементом возвращает безопасное описание ошибки (или `""`)."""
+    if not obs_running():
+        return Live.OFF, None, ""
+    secret = ""
+    try:
+        url, secret, auth_required = _load_config()
+        answers = _ask(url, secret, timeout, auth_required=auth_required)
+        live, since = interpret(answers, time.time())
+        return live, since, ""
+    except Exception as exc:  # noqa: BLE001 — нет библиотеки, отказ, таймаут, мусор: любая ошибка значит «не знаем»
+        return Live.UNKNOWN, None, _sanitize_error(exc, secret)
 
 
 def live_status(timeout: float = 1.0) -> tuple[Live, float | None]:
     """OFF — OBS не запущена или ничего не ведёт; ON — эфир или запись (и с какого момента); UNKNOWN — не узнать.
     Блокирует до `timeout` секунд (для окна — вызывать не в потоке интерфейса)."""
-    if not obs_running():
-        return Live.OFF, None
-    try:
-        url, password, auth_required = _load_config()
-        answers = _ask(url, password, timeout, auth_required=auth_required)
-        return interpret(answers, time.time())
-    except Exception:  # noqa: BLE001 — нет библиотеки, отказ, таймаут, мусор: любая ошибка значит «не знаем»
-        return Live.UNKNOWN, None
+    live, since, _err = live_status_detail(timeout=timeout)
+    return live, since

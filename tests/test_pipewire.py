@@ -2,8 +2,10 @@
 ⚠ Настоящий `wpctl set-mute` здесь не вызывается никогда — только подделка `run`."""
 import json
 import math
+import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -78,6 +80,27 @@ class Nodes(unittest.TestCase):
         for bad in (Run("не json"), Run("", returncode=1), Run(exc=FileNotFoundError("pw-dump")),
                     Run(exc=subprocess.TimeoutExpired("pw-dump", 3)), Run("{}")):
             self.assertIsNone(PW.find_sc3(bad))
+
+    def test_scan_audio_single_pw_dump(self):
+        run = Run(json.dumps(DUMP))
+        nodes, present = PW.scan_audio("obs", run)
+        self.assertEqual(nodes.source_id, 56)
+        self.assertTrue(present)
+        self.assertEqual(run.calls, [["pw-dump"]])
+        nodes2, present2 = PW.scan_audio("missing", run)
+        self.assertEqual(nodes2.source_id, 56)
+        self.assertFalse(present2)
+        self.assertEqual(len(run.calls), 2)
+        nodes3, present3 = PW.scan_audio("", run)
+        self.assertEqual(nodes3.source_id, 56)
+        self.assertFalse(present3)
+        self.assertEqual(len(run.calls), 3)
+        nodes4, present4 = PW.scan_audio("bad\nname", run)
+        self.assertEqual(nodes4.source_id, 56)
+        self.assertFalse(present4)
+        self.assertEqual(len(run.calls), 4)
+        for bad in (Run("не json"), Run("", returncode=1), Run(exc=FileNotFoundError("pw-dump")), Run("{}")):
+            self.assertEqual(PW.scan_audio("obs", bad), (None, False))
 
 
 class Mute(unittest.TestCase):
@@ -221,6 +244,180 @@ class Meter(unittest.TestCase):
         self.assertEqual(PW.to_db(0.0), PW.FLOOR_DB)
         self.assertEqual(PW.to_db(1e-9), PW.FLOOR_DB)
         self.assertAlmostEqual(PW.to_db(1.0), 0.0)
+
+
+def _blocking_stdout_proc():
+    r_fd, w_fd = os.pipe()
+    stdout = os.fdopen(r_fd, "rb", buffering=0)
+
+    class _Proc:
+        def __init__(self):
+            self.stdout = stdout
+            self.stdin = None
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = -15
+
+        def kill(self):
+            self._rc = -9
+
+        def wait(self, timeout=None):
+            self._rc = 0 if self._rc is None else self._rc
+            return self._rc
+
+    return _Proc(), w_fd, r_fd
+
+
+class WorkerCleanup(unittest.TestCase):
+    def _assert_join_timeout_closes_stdout(self, worker, start_fn, stop_fn, get_thread, get_proc):
+        proc, w_fd, r_fd = _blocking_stdout_proc()
+        spawned = threading.Event()
+        w_closed = False
+
+        def spawn(cmd, **kw):
+            spawned.set()
+            return proc
+
+        worker.spawn = spawn
+        start_fn()
+        try:
+            self.assertTrue(spawned.wait(timeout=2.0))
+            self.assertTrue(wait_for(lambda: get_proc() is proc))
+            time.sleep(0.03)  # let worker block inside os.read
+            t = get_thread()
+            orig_join = t.join
+            with mock.patch.object(t, "join", return_value=None):
+                stop_fn()
+            # stop() saw thread alive and cleared proc without closing stdout
+            self.assertIsNone(get_proc())
+            self.assertFalse(proc.stdout.closed)
+            os.close(w_fd)
+            w_closed = True
+            orig_join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(proc.stdout.closed)
+            with self.assertRaises(OSError):
+                os.fstat(r_fd)
+        finally:
+            if not w_closed:
+                os.close(w_fd)
+
+    def test_stop_join_timeout_closes_stream_stdout(self):
+        s = PW._Stream(PW.record_cmd("alsa_input.sc3", sink=False), spawn=None, clock=time.monotonic)
+        self._assert_join_timeout_closes_stdout(s, s.start, s.stop, lambda: s.thread, lambda: s.proc)
+
+    def test_stop_join_timeout_closes_spectrum_stdout(self):
+        rta = PW.SpectrumAnalyzer("alsa_input.sc3", spawn=None, clock=time.monotonic)
+        self._assert_join_timeout_closes_stdout(rta, rta.start, rta.stop, lambda: rta._thread, lambda: rta._proc)
+
+    def test_stop_join_timeout_closes_voice_record_stdout(self):
+        vc = PW.VoiceCheck("alsa_input.sc3", "alsa_output.sc3", spawn=None, clock=time.monotonic)
+        self._assert_join_timeout_closes_stdout(vc, vc.start_record, vc.stop, lambda: vc._thread, lambda: vc._proc)
+
+    def test_stop_join_timeout_closes_voice_play_stdin(self):
+        in_write = threading.Event()
+        release = threading.Event()
+
+        class _BlockingStdin:
+            def __init__(self):
+                self.closed = False
+
+            def write(self, chunk):
+                in_write.set()
+                release.wait(timeout=2.0)
+                return len(chunk)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class _Proc:
+            def __init__(self):
+                self.stdin = _BlockingStdin()
+                self.stdout = None
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = -15
+
+            def kill(self):
+                self._rc = -9
+
+            def wait(self, timeout=None):
+                self._rc = 0 if self._rc is None else self._rc
+                return self._rc
+
+        proc = _Proc()
+        vc = PW.VoiceCheck("alsa_input.sc3", "alsa_output.sc3", spawn=lambda cmd, **kw: proc, clock=time.monotonic)
+        vc._clip = b"\x01\x00" * 100
+        vc.start_play()
+        self.assertTrue(in_write.wait(timeout=2.0))
+        t = vc._thread
+        orig_join = t.join
+        try:
+            with mock.patch.object(t, "join", return_value=None):
+                vc.stop()
+            self.assertIsNone(vc._proc)
+            self.assertFalse(proc.stdin.closed)
+        finally:
+            release.set()
+        orig_join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(proc.stdin.closed)
+
+    def test_spawn_oserror_warning_rate_limited(self):
+        class _ExitProc:
+            def __init__(self):
+                self.stdout = None
+                self._rc = 1
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self._rc
+
+        for label, factory in (
+            ("stream", lambda sp: PW._Stream(PW.record_cmd("alsa_input.sc3", sink=False), sp, time.monotonic)),
+            ("spectrum", lambda sp: PW.SpectrumAnalyzer("alsa_input.sc3", spawn=sp, clock=time.monotonic)),
+        ):
+            with self.subTest(worker=label), mock.patch.object(PW, "RETRY", (0.01, 0.02)):
+                attempts = 0
+                done = threading.Event()
+
+                def spawn(cmd, _done=done, **kw):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts in (1, 2, 4):
+                        raise OSError("missing pw-record")
+                    if attempts == 3:
+                        return _ExitProc()
+                    _done.set()
+                    raise OSError("missing pw-record")
+
+                worker = factory(spawn)
+                with self.assertLogs("opensc3.pipewire", level="WARNING") as logs:
+                    worker.start()
+                    try:
+                        self.assertTrue(done.wait(timeout=2.0))
+                    finally:
+                        worker.stop()
+                self.assertEqual(len(logs.output), 2)
 
 
 if __name__ == "__main__":

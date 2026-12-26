@@ -28,9 +28,20 @@ class Contract(unittest.TestCase):
         self.assertTrue(g.check(Live.UNKNOWN))
 
     def test_live_status_with_timeout(self):
-        with mock.patch.object(obs, "live_status", return_value=(Live.OFF, None)) as f:
+        sess = mock.MagicMock()
+        sess.status.return_value = (Live.OFF, None)
+        with mock.patch.object(obs, "ObsSession", return_value=sess) as cls:
             self.assertEqual(self.core.live_status(), (Live.OFF, None))
-        f.assert_called_once_with(timeout=LIVE_TIMEOUT)
+            self.assertEqual(self.core.live_status(), (Live.OFF, None))
+        cls.assert_called_once_with(timeout=LIVE_TIMEOUT)
+        self.assertEqual(sess.status.call_count, 2)
+        self.core.close()
+        sess.close.assert_called_once_with()
+
+    def test_scan_audio_delegates_to_pipewire(self):
+        with mock.patch.object(pipewire, "scan_audio", return_value=(NODES, True)) as scan:
+            self.assertEqual(self.core.scan_audio("rnnoise"), (NODES, True))
+        scan.assert_called_once_with("rnnoise")
 
     def test_read_state_opens_reads_closes(self):
         dev = mock.MagicMock()

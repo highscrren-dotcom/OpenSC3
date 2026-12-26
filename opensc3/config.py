@@ -102,8 +102,12 @@ def _fsync_dir(directory: Path) -> None:
 
 def _ensure_private_parent(parent: Path) -> None:
     if os.path.lexists(parent):
-        if parent.is_symlink() or not parent.is_dir():
+        st = os.lstat(parent)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise OSError(f"родительский путь — не каталог или симлинк: {parent}")
+        if (stat.S_IMODE(st.st_mode) & 0o077) and st.st_uid == os.getuid():
+            with contextlib.suppress(OSError):
+                os.chmod(parent, 0o700)
         return
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(parent, 0o700)
@@ -180,6 +184,15 @@ def _toml_value(value: Any) -> str:
         return str(value)
     if isinstance(value, str):
         return _toml_string(value)
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ValueError("пустой список не поддерживается для числового значения TOML")
+        elem_type = type(value[0])
+        if elem_type not in (int, float):
+            raise ValueError(f"список TOML должен содержать только int или float: {value!r}")
+        if any(type(x) is not elem_type for x in value):
+            raise ValueError(f"список TOML должен быть однородным (только int или только float): {value!r}")
+        return "[" + ", ".join(_toml_value(x) for x in value) + "]"
     raise ValueError(f"неподдерживаемый тип значения TOML: {type(value).__name__}")
 
 
