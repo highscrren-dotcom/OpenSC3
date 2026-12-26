@@ -592,6 +592,7 @@ class Shape(BackendCase):
             "patchParams(QVariant)",
             "applyProfile(QString)",
             "saveProfile(QString,QString)",
+            "saveProfile(QString,QString,QString)",
             "deleteProfile(QString)",
             "abToggle()",
             "captureFactory()",
@@ -600,6 +601,8 @@ class Shape(BackendCase):
             "setLanguage(QString)",
             "requestSectionNodes(QString)",
             "clearNote()",
+            "dismissDrift()",
+            "refreshWriteHistory()",
             "setRtaEnabled(bool)",
             "startVoiceCheck()",
             "playVoiceCheck()",
@@ -607,11 +610,18 @@ class Shape(BackendCase):
             "copyText(QString)",
             "profileDiff(QString)",
             "duplicateProfile(QString,QString,QString)",
+            "renameProfile(QString,QString)",
+            "renameProfile(QString,QString,QString)",
+            "updateProfileMeta(QString,QString,QString,QVariant)",
             "exportProfileToml(QString)",
             "importProfileToml(QString,QString)",
             "saveVoice(QString,QString)",
             "applyVoice(QString)",
             "deleteVoice(QString)",
+            "duplicateVoice(QString,QString,QString)",
+            "renameVoice(QString,QString,QString)",
+            "exportVoiceToml(QString)",
+            "importVoiceToml(QString,QString)",
         ):
             self.assertGreaterEqual(meta.indexOfMethod(slot), 0, slot)
 
@@ -712,8 +722,334 @@ class Shape(BackendCase):
             b.setMicTrim(2.5)
             b._flush_daemon_patch()
             self.assertEqual(enqueued, [("params.patch", {"items": [["mic.trim", 2.5]]})])
+            self.assertTrue(b.property("trimMicPending"))
+            b._ipcActionError.emit("Параметры DSP: error")
+            self.assertFalse(b.property("trimMicPending"))
+            self.assertIsNone(b._trim_target)
         finally:
             b.stop()
+
+
+class Milestone3ClusterA(BackendCase):
+    def test_daemon_drift_clears_slug_and_dismiss(self):
+        from pathlib import Path
+
+        from opensc3 import ipc
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+        from opensc3.model import AppState, Link, Live, Sc3State
+
+        b = Backend(FakeCore("normal"), use_daemon=True, socket_path=Path("/tmp/nonexistent-sc3d.sock"))
+        self.addCleanup(b.stop)
+        drift_events = []
+        b.driftChanged.connect(lambda: drift_events.append((b.property("drift"), b.property("driftProfile"))))
+
+        st_pod = AppState(sc3=Sc3State(link=Link.CONNECTED, firmware="V22"), live=Live.OFF, profile="podcast")
+        b._apply_ipc_snapshot({"state": ipc.serialize_state(st_pod), "profile_label": "Подкаст", "drift": False})
+        self.assertEqual(b._active_profile_slug, "podcast")
+        self.assertFalse(b.property("drift"))
+
+        st_empty = AppState(sc3=Sc3State(link=Link.CONNECTED, firmware="V22"), live=Live.OFF, profile="")
+        b._apply_ipc_snapshot({"state": ipc.serialize_state(st_empty), "profile_label": "", "drift": True})
+        self.assertEqual(b._active_profile_slug, "")
+        self.assertTrue(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "podcast")
+        self.assertTrue(drift_events)
+
+        b.dismissDrift()
+        self.assertFalse(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "")
+        # Repeated snapshot with drift=True keeps banner dismissed until reset/new notice.
+        b._apply_ipc_snapshot({"state": ipc.serialize_state(st_empty), "profile_label": "", "drift": True})
+        self.assertFalse(b.property("drift"))
+
+        # New drift notice re-shows drift banner.
+        b._active_profile_slug = "studio"
+        b._on_ipc_event("notice", {"kind": "drift", "message": "drift detected"})
+        self.assertEqual(b._active_profile_slug, "")
+        self.assertTrue(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "studio")
+
+        # write.done ok resets drift state.
+        b._on_ipc_event("write.done", {"status": "ok", "title": "Podcast", "profile": "podcast", "done_count": 3})
+        self.assertFalse(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "")
+
+        # Empty st.profile without explicit drift key still clears _active_profile_slug.
+        b._active_profile_slug = "radio"
+        b._apply_ipc_snapshot({"state": ipc.serialize_state(st_empty), "profile_label": ""})
+        self.assertEqual(b._active_profile_slug, "")
+
+    def test_direct_mode_drift_on_preset_changed(self):
+        _core, b = self.visible("write")
+        self.assertTrue(wait_until(lambda: b.property("connected"), timeout=4))
+        b._active_profile_slug = "podcast"
+        b._on_polled({"preset_changed": True})
+        self.assertTrue(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "podcast")
+        self.assertEqual(b._active_profile_slug, "")
+        b.dismissDrift()
+        self.assertFalse(b.property("drift"))
+        self.assertEqual(b.property("driftProfile"), "")
+
+    def test_ipc_callbacks_marshaled_to_main_thread_and_hello_omits_topics(self):
+        import queue
+        from pathlib import Path
+        from unittest import mock
+
+        from opensc3 import ipc
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+
+        b = Backend(FakeCore("normal"), use_daemon=True, socket_path=Path("/tmp/nonexistent-sc3d.sock"))
+        self.addCleanup(b.stop)
+        b._ipc_stop.clear()
+        b._ipc_cmd_queue = queue.Queue()
+
+        seen = []
+
+        class DummyClient:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def call(self, method, params=None):
+                if method == "fail.rpc":
+                    raise ipc.IpcError(-32000, "ERR", "boom")
+                if method == "params.patch":
+                    raise ipc.IpcError(-32000, "ERR", "patch failed")
+                return {"ok": True, "method": method}
+
+        b._trim_target = 3.0
+        b._publish()
+        self.assertTrue(b.property("trimMicPending"))
+
+        with mock.patch.object(ipc, "IpcClient", DummyClient):
+            t = threading.Thread(target=b._ipc_cmd_loop, daemon=True)
+            t.start()
+            b._ipc_enqueue(
+                "ok.rpc",
+                {},
+                on_ok=lambda res: seen.append(("ok", threading.current_thread().ident, res)),
+            )
+            b._ipc_enqueue(
+                "fail.rpc",
+                {},
+                on_err=lambda exc: seen.append(("err", threading.current_thread().ident, str(exc))),
+            )
+            b._ipc_enqueue("params.patch", {"items": [["mic.trim", 3.0]]}, error_prefix="custom")
+            self.assertTrue(wait_until(lambda: len(seen) == 2 and not b.property("trimMicPending"), timeout=4))
+            b._ipc_stop.set()
+            b._ipc_cmd_queue.put(None)
+            t.join(timeout=2.0)
+
+        main_id = threading.main_thread().ident
+        self.assertEqual(seen[0][0], "ok")
+        self.assertEqual(seen[0][1], main_id)
+        self.assertEqual(seen[1][0], "err")
+        self.assertEqual(seen[1][1], main_id)
+        self.assertFalse(b.property("trimMicPending"))
+
+        # Verify session.hello inside _ipc_event_loop omits "topics".
+        calls = []
+
+        class HelloClient:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def call(self, method, params=None):
+                calls.append((method, params))
+                if method == "state.snapshot":
+                    b._ipc_stop.set()
+                return {}
+
+        b._ipc_stop.clear()
+        with mock.patch.object(ipc, "IpcClient", HelloClient), \
+                mock.patch.object(ipc, "EventStream", side_effect=ipc.IpcUnavailable("stop")):
+            b._ipc_event_loop()
+        hello_call = next(c for c in calls if c[0] == "session.hello")
+        self.assertIsNone(hello_call[1])
+
+    def test_write_history_local_and_daemon(self):
+        import tempfile
+        from pathlib import Path
+
+        from opensc3 import write as W
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "writes.jsonl"
+            core = FakeCore("write")
+            core._journal = jpath
+            core.journal_path = lambda: jpath
+            b = Backend(core, live_interval=0.2)
+            self.addCleanup(b.stop)
+            self.assertFalse(b.property("canUndo"))
+            self.assertEqual(b.property("undoSummary"), "")
+            self.assertEqual(b.property("writeHistory"), [])
+
+            # Write a real journal session.
+            j = W.Journal(jpath, what="window profile podcast")
+            j.open()
+            try:
+                w = W.Write(W.BY_KEY["mic.trim"], W.q12(3.0), before=W.q12(0.0))
+                j.intent("write", w)
+                j.add("write", w, True, W.q12(3.0))
+                j.end()
+            finally:
+                j.close()
+
+            b.refreshWriteHistory()
+            self.assertTrue(b.property("canUndo"))
+            self.assertIn("window profile podcast", b.property("undoSummary"))
+            self.assertEqual(len(b.property("writeHistory")), 1)
+
+        bd = Backend(FakeCore("normal"), use_daemon=True, socket_path=Path("/tmp/nonexistent-sc3d.sock"))
+        self.addCleanup(bd.stop)
+        bd._apply_ipc_write_history({
+            "sessions": [
+                {"session": "s3", "what": "undo s2", "undoes": "s2", "writes": 1, "rollbacks": 0, "ended": False, "count": 1},
+                {"session": "s2", "what": "failed", "undoes": None, "writes": 2, "rollbacks": 2, "ended": False, "count": 2},
+                {"session": "s1", "what": "daemon profile podcast", "undoes": None, "writes": 4, "rollbacks": 0, "ended": True, "count": 3},
+            ]
+        })
+        self.assertTrue(bd.property("canUndo"))
+        self.assertEqual(bd.property("undoSummary"), "daemon profile podcast (3)")
+        self.assertEqual(len(bd.property("writeHistory")), 3)
+        bd._apply_ipc_write_history({"sessions": []})
+        self.assertFalse(bd.property("canUndo"))
+        self.assertEqual(bd.property("undoSummary"), "")
+
+    def test_profile_voice_extended_crud_tier_errors_and_action_status(self):
+        from pathlib import Path
+
+        from opensc3.app.backend import Backend
+        from opensc3.app.fake import FakeCore
+
+        core, b = self.visible("write")
+        core.voice_errors_override = {"bad_voice.toml": "corrupt toml"}
+        self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.DSP_NODES), timeout=4))
+        b.requestSectionNodes("voice")
+        self.assertTrue(wait_until(lambda: all(n in b.state.sc3.nodes for n in R.SECTION_NODES["voice"]), timeout=4))
+
+        # saveProfile with explicit tier="dsp_full" and bogus tier rejection.
+        b.saveProfile("full_prof", "Full Profile", "dsp_full")
+        self.assertEqual(b.property("profileActionStatus"), "ok")
+        self.assertEqual(b.property("profileActionError"), "")
+        self.assertEqual(core.profile_store["full_prof"].tier, "dsp_full")
+        self.assertIn("voice/bad_voice.toml", b.property("profileErrors"))
+
+        b.saveProfile("bad_tier", "Bad Tier", "bogus")
+        self.assertEqual(b.property("profileActionStatus"), "error")
+        self.assertTrue(b.property("profileActionError"))
+
+        # renameProfile & updateProfileMeta.
+        self.assertEqual(b.renameProfile("full_prof", "renamed_prof", "Renamed"), "")
+        self.assertIn("renamed_prof", core.profile_store)
+        self.assertNotIn("full_prof", core.profile_store)
+        self.assertEqual(b.updateProfileMeta("renamed_prof", "Meta Title", "Desc", ["note 1"]), "")
+        prof = core.profile_store["renamed_prof"]
+        self.assertEqual((prof.title, prof.description, prof.notes), ("Meta Title", "Desc", ("note 1",)))
+
+        # saveVoice works even when writeTier == "off".
+        b.setWriteTier("off")
+        self.assertEqual(b.property("writeTier"), "off")
+        b.saveVoice("saved_off", "Saved Off")
+        self.assertEqual(b.property("profileActionStatus"), "ok")
+        self.assertIn("saved_off", core.voice_store)
+
+        # duplicateVoice, exportVoiceToml, importVoiceToml, renameVoice.
+        self.assertEqual(b.duplicateVoice("robot", "my_bot", "My Bot"), "")
+        toml_v = b.exportVoiceToml("my_bot")
+        self.assertIn('name = "my_bot"', toml_v)
+        self.assertTrue(b.importVoiceToml(toml_v.replace("my_bot", "robot"), ""))  # reserved voice rejected
+        self.assertEqual(b.importVoiceToml(toml_v.replace("my_bot", "bot_imp"), ""), "")
+        self.assertIn("bot_imp", core.voice_store)
+        self.assertEqual(b.renameVoice("bot_imp", "bot_ren", "Bot Renamed"), "")
+        self.assertIn("bot_ren", core.voice_store)
+        self.assertNotIn("bot_imp", core.voice_store)
+
+        # saveVoice when voice nodes aren't read yet queues section read.
+        _core2, b2 = self.make("write")
+        b2.saveVoice("no_nodes", "No Nodes")
+        self.assertEqual(b2.property("profileActionStatus"), "error")
+        self.assertIn("voice", b2.property("profileActionError"))
+
+        # Async daemon mode: status stays "pending" until RPC callback fires.
+        bd = Backend(FakeCore("normal"), use_daemon=True, socket_path=Path("/tmp/nonexistent-sc3d.sock"))
+        self.addCleanup(bd.stop)
+        queued = []
+        bd._ipc_enqueue = lambda m, p=None, **kw: queued.append((m, p, kw))
+        bd.saveProfile("async_p", "Async P", "dsp_full")
+        self.assertEqual(bd.property("profileActionStatus"), "pending")
+        self.assertEqual(queued[0][0], "profile.save")
+        self.assertEqual(queued[0][1]["tier"], "dsp_full")
+        queued[0][2]["on_ok"]({"name": "async_p"})
+        self.assertEqual(bd.property("profileActionStatus"), "ok")
+        self.assertEqual(queued[1][0], "profile.list")
+
+        bd.saveProfile("async_fail", "Async Fail")
+        self.assertEqual(bd.property("profileActionStatus"), "pending")
+        queued[2][2]["on_err"](RuntimeError("disk full"))
+        self.assertEqual(bd.property("profileActionStatus"), "error")
+        self.assertEqual(bd.property("profileActionError"), "disk full")
+
+    def test_tray_ab_disabled_during_write_and_profile_localization(self):
+        from opensc3.app.tray import Tray
+        from opensc3.model import Live
+
+        _core, b = self.make("write")
+        tray = Tray(b, show_window=lambda: None, toggle_window=lambda: None, quit_app=lambda: None, visible=False)
+        self.addCleanup(TrayMenu.drop_tray, tray)
+
+        # Disconnected: ab_act disabled.
+        self.assertFalse(tray.ab_act.isEnabled())
+
+        b.setWriteTier("dsp_safe")
+        b.set_window_visible(True)
+        b.start()
+        self.assertTrue(wait_until(lambda: b.property("polling") and b.property("connected"), timeout=4))
+        self.assertTrue(tray.ab_act.isEnabled())
+
+        # Active write disables ab_act.
+        b._progress = ("Подкаст", 1, 5)
+        b._publish()
+        self.assertFalse(tray.ab_act.isEnabled())
+        b._progress = ("", 0, 0)
+        b._publish()
+        self.assertTrue(tray.ab_act.isEnabled())
+
+        # status_act & tooltip refresh when profileChanged fires.
+        _core.live = Live.ON
+        b._state = b._state.__class__(
+            sc3=b._state.sc3,
+            audio=b._state.audio,
+            live=Live.ON,
+            live_since=time.time() - 5,
+            acp_note="",
+            profile="Стрим",
+        )
+        b._daemon_profile_label = "Стрим"
+        b.profileChanged.emit()
+        self.assertIn("ЭФИР", tray.status_act.text())
+        self.assertIn("Стрим", tray.status_act.text())
+        self.assertIn("Стрим", tray.icon.toolTip())
+        self.assertNotIn("ON AIR", tray.status_act.text())
+        b.setLanguage("en")
+        self.assertTrue(wait_until(lambda: b.property("lang") == "en"))
+        self.assertIn("ON AIR", tray.status_act.text())
 
 
 if __name__ == "__main__":

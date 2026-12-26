@@ -76,6 +76,14 @@ QtObject {
     property bool voiceCheckHasClip: false
     property string voiceCheckNote: ""
     readonly property string overlayUrl: "http://127.0.0.1:4466/"
+    // --- Milestone 3: drift, write history, profile action feedback
+    property bool drift: false
+    property string driftProfile: ""
+    property bool canUndo: false
+    property string undoSummary: ""
+    property var writeHistory: []
+    property string profileActionStatus: ""
+    property string profileActionError: ""
 
     function refresh() {}
     function toggleMicMute() {}
@@ -86,15 +94,21 @@ QtObject {
     function tr(k) { return k; }
     function patchParams(c) {}
     function applyProfile(s) {}
-    function saveProfile(s, t) {}
+    function saveProfile(s, t, tier) {}
     function deleteProfile(s) {}
     function profileDiff(s) { return []; }
     function duplicateProfile(src, sl, t) {}
+    function renameProfile(oldSlug, newSlug, newTitle) { return ""; }
+    function updateProfileMeta(slug, title, description, notes) { return ""; }
     function exportProfileToml(s) { return ""; }
     function importProfileToml(txt, hint) { return ""; }
     function saveVoice(sl, t) {}
     function applyVoice(sl) {}
     function deleteVoice(sl) {}
+    function duplicateVoice(srcSlug, newSlug, newTitle) { return ""; }
+    function renameVoice(oldSlug, newSlug, newTitle) { return ""; }
+    function exportVoiceToml(slug) { return ""; }
+    function importVoiceToml(txt, hint) { return ""; }
     function abToggle() {}
     function captureFactory() {}
     function setWriteTier(t) {}
@@ -102,6 +116,8 @@ QtObject {
     function setLanguage(l) {}
     function requestSectionNodes(s) {}
     function clearNote() {}
+    function dismissDrift() { drift = false; driftProfile = ""; }
+    function refreshWriteHistory() {}
     function setRtaEnabled(on) { rtaEnabled = !!on; }
     function startVoiceCheck() {}
     function playVoiceCheck() {}

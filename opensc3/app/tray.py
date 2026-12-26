@@ -64,7 +64,7 @@ class Tray(QObject):
         self._open_settings = open_settings
         self._is_window_visible = is_window_visible
         self._icons: dict[tuple[str, str], QIcon] = {}
-        self._shown: tuple[str, str, str] | None = None
+        self._shown: tuple[str, str, str, str, str] | None = None
 
         self.menu = QMenu()
         self.status_act = self.menu.addAction("")
@@ -108,7 +108,7 @@ class Tray(QObject):
         self.menu.aboutToShow.connect(self._sync_show_label)
         backend.appStateChanged.connect(self.update)
         if hasattr(backend, "profileChanged"):
-            backend.profileChanged.connect(self._sync_profiles)
+            backend.profileChanged.connect(self._on_profile_changed)
         if hasattr(backend, "settingsChanged"):
             backend.settingsChanged.connect(self._sync_labels)
         if hasattr(backend, "writeChanged"):
@@ -160,7 +160,14 @@ class Tray(QObject):
         self.stop_write_act.setVisible(wt != "")
         tier = str(self._backend.property("writeTier") or "off")
         st = self._backend.state
-        self.ab_act.setEnabled(tier != "off" and st.sc3.link.value == "connected" and st.live.value == "off")
+        self.ab_act.setEnabled(
+            wt == "" and tier != "off" and st.sc3.link.value == "connected" and st.live.value == "off"
+        )
+
+    def _on_profile_changed(self) -> None:
+        self._sync_profiles()
+        self._shown = None
+        self.update(self._backend.state)
 
     def _apply_profile_action(self, action_id: str) -> None:
         apply_fn = getattr(self._backend, "applyProfile", None)
@@ -229,17 +236,19 @@ class Tray(QObject):
     def update(self, st: AppState) -> None:
         # Опрос SC3 обновляет состояние дважды в секунду: значок и подсказку трогаем, только когда они меняются.
         lang = str(self._backend.property("lang") or "ru")
+        tier = str(self._backend.property("writeTier") or "off")
+        prof = str(self._backend.property("profile") or st.profile or "")
         tip = view.tray_tooltip(st, time.time(), lang=lang)
-        shown = (view.tray_icon(st), tip, panel_theme())
+        if prof and prof not in tip.splitlines():
+            tip = f"{tip}\n{prof}"
+        shown = (view.tray_icon(st), tip, panel_theme(), prof, tier)
         if shown != self._shown:
             self._shown = shown
             self.icon.setIcon(self._icon(shown[0]))
             self.icon.setToolTip(shown[1])
-            tier = str(self._backend.property("writeTier") or "off")
-            prof = str(self._backend.property("profile") or "")
             parts = [tip.splitlines()[0]]
             if st.live.value == "on":
-                parts.append("ON AIR")
+                parts.append(self._tr("header.on_air", "ЭФИР"))
             if prof:
                 parts.append(prof)
             parts.append(tier)

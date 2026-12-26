@@ -20,6 +20,9 @@ BACKEND_ONLY = {
     # RTA, тест голоса (5 с в RAM) и URL OBS-оверлея
     "rtaEnabled", "rtaBins", "voiceCheckState", "voiceCheckProgress",
     "voiceCheckHasClip", "voiceCheckNote", "overlayUrl",
+    # Milestone 3: дрейф, история записи, обратная связь по операциям с профилями
+    "drift", "driftProfile", "canUndo", "undoSummary", "writeHistory",
+    "profileActionStatus", "profileActionError",
 }
 
 
@@ -149,6 +152,8 @@ class Tray(unittest.TestCase):
         self.assertIn("on air", tip_en)
         self.assertIn("PipeWire", tip)
         self.assertIn("в эфире", tip)
+        st_prof = AppState(sc3=reader_like(), profile="Подкаст")
+        self.assertIn("Подкаст", view.tray_tooltip(st_prof, 0.0))
 
 
 def _make_eq(on: int = 1, pregain_raw: int = 512, band0=(1, 0, 1000, 1024, -512)) -> tuple[int, ...]:
@@ -182,8 +187,10 @@ class DspBuilders(unittest.TestCase):
         self.assertEqual(len(d["bands"]), 1)
         self.assertEqual(d["bands"][0]["f"], 1000)
         off = view.eq_data(_make_eq(on=0, pregain_raw=256))
+        self.assertFalse(off["on"])
         self.assertEqual(off["pregainDb"], 1.0)
-        self.assertEqual(off["bands"], [])
+        self.assertEqual(len(off["bands"]), 1)
+        self.assertEqual(off["bands"][0]["f"], 1000)
         short = view.eq_data((1, 0, 0))
         self.assertEqual(short, {"on": False, "pregainDb": 0.0, "bands": [], "slots": []})
 
@@ -217,7 +224,13 @@ class DspBuilders(unittest.TestCase):
         self.assertEqual(d["release"], [120, 150, 200])
         self.assertEqual(d["pregain"], [0.0, None])
         self.assertEqual(d["raw"]["pregain"], [4096, 0])
+        self.assertEqual(d["rows"][7]["value"], "−∞ дБ")
+        self.assertTrue(0 <= d["fc"] <= 20000)
         self.assertEqual(len(d["rows"]), 8)
+        d0 = view.drc_data(_make_drc(on=1, fc=0, mode=0, p1=0, p2=0))
+        self.assertEqual(d0["pregain"], [None, None])
+        self.assertEqual(d0["rows"][6]["value"], "−∞ дБ")
+        self.assertEqual(d0["rows"][7]["value"], "−∞ дБ")
         self.assertEqual(view.drc_data((1, 2, 3)), {})
 
     def test_hw_input_data_valid_and_short(self):

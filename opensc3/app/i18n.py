@@ -208,6 +208,33 @@ STRINGS: dict[str, dict[str, str]] = {
     "eq.type.highpass": {"ru": "ФВЧ", "en": "high-pass"},
     "eq.type.bandpass": {"ru": "полоса", "en": "band-pass"},
     "eq.type.notch": {"ru": "режекция", "en": "notch"},
+    "eq.clear_short": {"ru": "Сбр.", "en": "Clr"},
+    "eq.slot_hint": {
+        "ru": "Выберите слот для правки или дважды щёлкните по графику",
+        "en": "Select a slot to edit or double-click the plot to add",
+    },
+    "eq.enable_write_hint": {
+        "ru": "Включите запись в настройках для правки EQ",
+        "en": "Enable write tier in Settings to edit EQ",
+    },
+    "eq.mon_note": {
+        "ru": "EQ монитора влияет только на наушники.",
+        "en": "Monitor EQ affects headphones only.",
+    },
+    "eq.rec_note": {
+        "ru": "Post-EQ (0xA6): в V22 идёт только на внутренний DAC (не в USB-запись).",
+        "en": "Post-EQ (0xA6): V22 routes it to internal DAC only (not USB capture).",
+    },
+    "eq.music1_title": {"ru": "EQ музыки 1", "en": "Music EQ 1"},
+    "eq.music2_title": {"ru": "EQ музыки 2", "en": "Music EQ 2"},
+    "eq.music1_note": {
+        "ru": "EQ музыки 1 (0xA0): первый эквалайзер музыкальной шины.",
+        "en": "Music EQ 1 (0xA0): first equalizer on the music bus.",
+    },
+    "eq.music2_note": {
+        "ru": "EQ музыки 2 (0xA1): второй эквалайзер музыкальной шины.",
+        "en": "Music EQ 2 (0xA1): second equalizer on the music bus.",
+    },
     "eq.unit.hz": {"ru": "Гц", "en": "Hz"},
     "eq.unit.khz": {"ru": "кГц", "en": "kHz"},
     "eq.unit.db": {"ru": "дБ", "en": "dB"},
@@ -215,6 +242,7 @@ STRINGS: dict[str, dict[str, str]] = {
 
     # --- Шумодав / Гейт ---
     "gate.title": {"ru": "Шумодав / Гейт", "en": "Noise gate / Expander"},
+    "gate.title_short": {"ru": "Гейт", "en": "Noise gate"},
     "gate.music_title": {"ru": "Шумодав музыки", "en": "Music gate"},
     "gate.on": {"ru": "вкл", "en": "on"},
     "gate.off": {"ru": "выкл", "en": "off"},
@@ -223,9 +251,32 @@ STRINGS: dict[str, dict[str, str]] = {
     "gate.attack": {"ru": "Атака", "en": "Attack"},
     "gate.release": {"ru": "Спад", "en": "Release"},
     "gate.level": {"ru": "Вход", "en": "Input"},
+    "gate.scale_label": {"ru": "Порог на шкале −80…−20 дБ", "en": "Threshold scale −80…−20 dB"},
+    "gate.release_note": {
+        "ru": "Смена спада вызывает переинициализацию ~15 мс.",
+        "en": "Changing release triggers ~15 ms gate reinit.",
+    },
+    "mic.comp.reduction": {"ru": "Сжатие", "en": "Reduction"},
+    "mic.comp.monitor_only": {"ru": "нет на пути в ПК", "en": "monitor only"},
+    "mic.comp.pending_note": {
+        "ru": "V22: DRC 0x9F только на DAC (не USB); 0x9E — только в мониторе.",
+        "en": "V22: DRC 0x9F is DAC-only (not USB); 0x9E affects headphones only.",
+    },
+    "mic.comp.open_monitor": {"ru": "Вкладка «Монитор» →", "en": "Open Monitor →"},
+    "mic.comp.open_monitor_short": {"ru": "К монитору →", "en": "Monitor tab →"},
+    "mic.trim.clip_warning": {
+        "ru": "Внимание: после 0xAC идёт 0xB0 (+5 дБ) без лимитера.",
+        "en": "Warning: 0xB0 adds +5 dB after 0xAC with no limiter.",
+    },
+    "mic.head_only_badge": {"ru": "Только наушники", "en": "Headphones only"},
+    "mic.hw.adc_write_warning": {
+        "ru": "Блок 0x07 хранит аппаратную громкость ползунка — запись в него заблокирована для безопасности.",
+        "en": "Block 0x07 controls hardware fader volume and is blocked from writes for safety.",
+    },
 
     # --- Компрессор / DRC ---
     "drc.title": {"ru": "Компрессор (DRC)", "en": "Compressor (DRC)"},
+    "drc.title_short": {"ru": "DRC", "en": "DRC"},
     "drc.mon_title": {"ru": "DRC монитора", "en": "Monitor DRC"},
     "drc.rec_title": {"ru": "DRC записи", "en": "Record DRC"},
     "drc.music_title": {"ru": "DRC музыки", "en": "Music DRC"},
@@ -234,6 +285,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "drc.fc": {"ru": "Частота раздела", "en": "Crossover freq"},
     "drc.mode": {"ru": "Режим", "en": "Mode"},
     "drc.q": {"ru": "Q фильтров", "en": "Filter Q"},
+    "drc.q1": {"ru": "Q1 (фильтр 1)", "en": "Q1 (filter 1)"},
+    "drc.q2": {"ru": "Q2 (фильтр 2)", "en": "Q2 (filter 2)"},
     "drc.threshold": {"ru": "Порог", "en": "Threshold"},
     "drc.ratio": {"ru": "Степень сжатия", "en": "Ratio"},
     "drc.attack": {"ru": "Атака", "en": "Attack"},
@@ -241,6 +294,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "drc.pregain": {"ru": "Предусиление", "en": "Pregain"},
     "drc.pregain1": {"ru": "Подъём 1", "en": "Pregain 1"},
     "drc.pregain2": {"ru": "Подъём 2", "en": "Pregain 2"},
+    "drc.neg_inf": {"ru": "−∞", "en": "−∞"},
+    "drc.loading_node": {"ru": "Чтение узла {node}…", "en": "Reading node {node}…"},
     "drc.band_low": {"ru": "НЧ", "en": "Low"},
     "drc.band_mid": {"ru": "СЧ", "en": "Mid"},
     "drc.band_high": {"ru": "ВЧ", "en": "High"},
@@ -248,6 +303,14 @@ STRINGS: dict[str, dict[str, str]] = {
     "drc.mon_only_note": {
         "ru": "На пути микрофона в ПК отдельного компрессора нет — DRC микрофона работает только в мониторе.",
         "en": "There is no compressor on the PC mic path — mic DRC only affects headphone monitoring.",
+    },
+    "drc.music_note": {
+        "ru": "Динамическая обработка музыкальной шины (0x9D).",
+        "en": "Dynamic range control for the music bus (0x9D).",
+    },
+    "drc.rec_dac_note": {
+        "ru": "V22: DRC 0x9F стоит только на внутреннем DAC — на USB-запись в ПК он не влияет.",
+        "en": "V22: DRC 0x9F sits on the internal DAC path only — it does not affect USB capture.",
     },
 
     # --- Конструктор голоса (CHANGE VOICE) ---
@@ -317,6 +380,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "ru": "Автотюн нельзя включать одновременно со сдвигом высоты или изменением голоса.",
         "en": "AutoTune cannot be enabled together with pitch shifter or voice changer.",
     },
+    "voice.tab.spatial": {"ru": "Пространство", "en": "Spatial"},
+    "voice.tab.mod": {"ru": "Модуляция", "en": "Mod"},
+    "voice.unlock_hint": {
+        "ru": "Разблокировка: Настройки → Уровень «Полный DSP»",
+        "en": "Unlock in Settings → Write tier: Full DSP",
+    },
+    "voice.save_placeholder": {"ru": "Сохранить голос…", "en": "Save voice as…"},
+    "voice.save_ok": {"ru": "Голос сохранён", "en": "Voice saved"},
+    "voice.empty_custom": {"ru": "Своих голосов пока нет", "en": "No custom voices yet"},
+    "voice.duplicate": {"ru": "Дублировать голос", "en": "Duplicate voice"},
+    "voice.rename": {"ru": "Переименовать", "en": "Rename"},
+    "voice.rename_placeholder": {"ru": "Новое название…", "en": "New title…"},
+    "voice.rename_ok": {"ru": "Голос переименован", "en": "Voice renamed"},
+    "voice.cloned": {"ru": "Голос продублирован", "en": "Voice duplicated"},
+    "voice.export_copied": {"ru": "TOML голоса скопирован", "en": "Voice TOML copied"},
+    "voice.import_title": {"ru": "Импорт голоса (TOML)", "en": "Import voice (TOML)"},
+    "voice.import_placeholder": {"ru": "Вставьте TOML голоса…", "en": "Paste voice TOML…"},
+    "voice.import_ok": {"ru": "Голос импортирован", "en": "Voice imported"},
+    "voice.delete_confirm_q": {"ru": "Удалить?", "en": "Delete?"},
 
     # --- ELECTRIC / AutoTune ---
     "electric.title": {"ru": "ELECTRIC", "en": "ELECTRIC"},
@@ -355,6 +437,9 @@ STRINGS: dict[str, dict[str, str]] = {
     # --- Маршрутизация / Микс ---
     "routing.title": {"ru": "Микс и маршрутизация", "en": "Mix & routing"},
     "routing.subtitle": {"ru": "Шины USB, монитора и музыки", "en": "USB, monitor and music buses"},
+    "routing.tab.trims": {"ru": "Усиления и шины", "en": "Trims & buses"},
+    "routing.tab.music": {"ru": "Музыка DSP", "en": "Music DSP"},
+    "routing.tab.rec": {"ru": "Запись DAC", "en": "Rec DAC"},
     "routing.usb_path": {"ru": "Путь в USB (ПК)", "en": "USB path (PC)"},
     "routing.monitor_path": {"ru": "Путь в монитор (наушники)", "en": "Monitor path (headphones)"},
     "routing.line_in_path": {"ru": "Линейный вход (Line In)", "en": "Line In path"},
@@ -362,6 +447,36 @@ STRINGS: dict[str, dict[str, str]] = {
         "ru": "Путь Line In в USB требует аккуратной проверки уровня — избегайте перегруза.",
         "en": "Line In to USB routing needs careful level checks — avoid clipping.",
     },
+    "routing.line_in_low": {
+        "ru": "Ползунок Line In внизу. В стоке V22 узел 0xAE не влияет на USB.",
+        "en": "Line In fader is low. On V22, 0xAE does not affect USB capture.",
+    },
+    "routing.attenuate_btn": {
+        "ru": "Ослабить DAC-ветку Line In (0xAE → −20 дБ)",
+        "en": "Attenuate Line In DAC branch (0xAE → −20 dB)",
+    },
+    "routing.usb_master_note": {
+        "ru": "Мастер USB (0xB0) ограничен +6 дБ для защиты от клиппинга.",
+        "en": "USB master (0xB0) is capped at +6 dB to avoid clipping.",
+    },
+    "routing.mon_note": {
+        "ru": "Мониторные шины ограничены +6 дБ.",
+        "en": "Monitor trims are capped at +6 dB.",
+    },
+    "routing.companion_active": {
+        "ru": "Внешний фильтр: {node}",
+        "en": "Companion filter node: {node}",
+    },
+    "routing.companion_none": {
+        "ru": "Внешний фильтр PipeWire не задан (Настройки → PipeWire).",
+        "en": "No companion PipeWire filter configured (Settings → PipeWire).",
+    },
+    "routing.rec_dac_info_title": {"ru": "Тракт записи в V22", "en": "V22 record path"},
+    "routing.rec_dac_desc": {
+        "ru": "В стоковой прошивке V22 узел DRC 0x9F и Post-EQ 0xA6 находятся на ветке внутреннего DAC. Запись по USB в ПК идёт через шумодав 0x82, EQ голоса 0xA2, поправку MIC 0xAC и мастер USB 0xB0.",
+        "en": "In stock V22 firmware, DRC 0x9F and Post-EQ 0xA6 sit on the internal DAC branch. USB capture to the PC flows through gate 0x82, voice EQ 0xA2, MIC trim 0xAC, and USB master 0xB0.",
+    },
+    "routing.music_eq_selector": {"ru": "Эквалайзер музыки", "en": "Music EQ"},
     "routing.double_processing_warning": {
         "ru": "Обнаружена двойная обработка: внешний фильтр PipeWire активен вместе с DSP SC3.",
         "en": "Double processing detected: an external PipeWire filter is active alongside SC3 DSP.",

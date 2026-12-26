@@ -11,9 +11,20 @@ Item {
     property int selected: -1          // band being edited: filled handle (index in bands)
     property int selectedSlot: -1      // 1-based slot number highlight when interactive
     property bool editable: false
+    property bool eqEnabled: true      // keep bands dimly visible when master EQ is bypassed
     property var spectrum: []          // optional log-spaced RTA bins (0..1) behind the EQ curve
     property real fs: 44100
     property real range: 15
+    property string unitHz: "Гц"
+    property string unitKhz: "кГц"
+    property string unitDb: "дБ"
+    property bool useComma: true
+    property int hoveredSlot: -1
+    property int draggedSlot: -1
+    property real activeFreq: 0
+    property real activeGain: 0
+    property real activeQ: 0.7
+    property string activeKind: "pk"
     signal bandSelected(int slotN)
     signal bandEdited(int slotN, real freq, real gain, real q)
     signal bandCommitted(int slotN, real freq, real gain, real q)
@@ -36,6 +47,22 @@ Item {
         return Math.round(Math.max(-range, Math.min(range, db)) * 10) / 10;
     }
     function isShaped(kind) { return kind === "pk" || kind === "ls" || kind === "hs"; }
+    function fmtNum(v, digits) {
+        const s = Number(v || 0).toFixed(digits);
+        return eq.useComma ? s.replace(".", ",") : s;
+    }
+    function fmtReadout(f, g, q, kind) {
+        const hz = Math.round(Number(f || 0));
+        const fTxt = hz >= 1000
+            ? eq.fmtNum(hz / 1000, hz % 1000 ? 1 : 0) + " " + eq.unitKhz
+            : hz + " " + eq.unitHz;
+        const qTxt = "Q " + eq.fmtNum(q, 2);
+        if (!eq.isShaped(kind))
+            return fTxt + " · " + qTxt;
+        const gn = Number(g || 0);
+        const sign = gn > 0.05 ? "+" : gn < -0.05 ? "−" : "";
+        return fTxt + " · " + sign + eq.fmtNum(Math.abs(gn), 1) + " " + eq.unitDb + " · " + qTxt;
+    }
 
     // |H(e^jw)| in dB of one RBJ cookbook biquad.
     function bandDb(b, f) {
@@ -90,6 +117,28 @@ Item {
         for (let i = 0; i <= n; ++i) {
             const f = 20 * Math.pow(1000, i / n);
             const db = Math.max(-range - 3, totalDb(f));
+            pts.push(Qt.point(xOf(f), yOf(db)));
+        }
+        return pts;
+    }
+    readonly property var selectedBandObj: {
+        const arr = bands || [];
+        for (let i = 0; i < arr.length; ++i) {
+            const b = arr[i];
+            if (!b) continue;
+            const sn = b.n !== undefined ? b.n : i + 1;
+            if (selectedSlot >= 0 ? sn === selectedSlot : i === selected)
+                return b;
+        }
+        return null;
+    }
+    readonly property var selectedCurve: {
+        if (!selectedBandObj) return [];
+        const pts = [];
+        const n = 160;
+        for (let i = 0; i <= n; ++i) {
+            const f = 20 * Math.pow(1000, i / n);
+            const db = Math.max(-range - 3, Math.min(range + 3, bandDb(selectedBandObj, f)));
             pts.push(Qt.point(xOf(f), yOf(db)));
         }
         return pts;
@@ -187,7 +236,7 @@ Item {
                 height: eq.plotH * val
                 y: eq.plotH - height
                 radius: eq.theme.uiRadius === 0 ? 0 : 1
-                color: Qt.alpha(eq.theme.accent, 0.22 + 0.16 * val)
+                color: Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.14 + 0.22 * val)
             }
         }
     }
@@ -205,7 +254,7 @@ Item {
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
                 strokeColor: "transparent"
-                fillColor: eq.theme.graphFill
+                fillColor: eq.eqEnabled ? eq.theme.graphFill : Qt.alpha(eq.theme.accent, 0.05)
                 PathPolyline { path: eq.area }
             }
         }
@@ -215,11 +264,26 @@ Item {
             height: eq.plotH
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
-                strokeColor: eq.theme.graphCurve
+                strokeColor: eq.eqEnabled ? eq.theme.graphCurve : Qt.alpha(eq.theme.graphCurve, 0.34)
                 strokeWidth: 2
                 fillColor: "transparent"
                 joinStyle: ShapePath.RoundJoin
                 PathPolyline { path: eq.curve }
+            }
+        }
+        Shape {
+            objectName: "eqSelectedBandCurve"
+            visible: eq.selectedCurve.length > 1
+            x: -eq.padL
+            width: eq.width
+            height: eq.plotH
+            ShapePath {
+                strokeColor: Qt.alpha(eq.theme.accentLight, eq.eqEnabled ? 0.78 : 0.32)
+                strokeWidth: 1.5
+                strokeStyle: ShapePath.DashLine
+                dashPattern: [4, 4]
+                fillColor: "transparent"
+                PathPolyline { path: eq.selectedCurve }
             }
         }
     }
@@ -251,7 +315,7 @@ Item {
                 const idx = group[r];
                 const dx = m > 1 ? (r - (m - 1) / 2) * 18 : 0;
                 const cx = Math.max(padL + 9, Math.min(width - 9, base[idx].x + dx));
-                out[idx] = { x: cx, y: base[idx].y };
+                out[idx] = { x: cx, y: base[idx].y, dx: cx - base[idx].x };
             }
         }
         return out;
@@ -265,13 +329,14 @@ Item {
             required property int index
             readonly property var band: eq.bands[index]
             readonly property int slotN: band && band.n !== undefined ? band.n : index + 1
-            readonly property var pos: eq.handlePos[index] || { x: 0, y: 0 }
+            readonly property var pos: eq.handlePos[index] || { x: 0, y: 0, dx: 0 }
             readonly property bool sel: (eq.selectedSlot >= 0 ? slotN === eq.selectedSlot : index === eq.selected)
             width: sel ? 18 : 15
             height: width
             radius: width / 2
             x: pos.x - width / 2
             y: pos.y - height / 2
+            opacity: eq.eqEnabled ? 1.0 : 0.48
             color: sel ? eq.theme.accent : eq.theme.graphBg
             border.width: eq.editable && hArea.containsMouse ? 2 : 1.5
             border.color: sel || (eq.editable && hArea.containsMouse) ? eq.theme.accentLight : eq.theme.accent
@@ -287,6 +352,10 @@ Item {
                 id: hArea
                 property bool dragging: false
                 property bool moved: false
+                property bool dblHandled: false
+                property real dragOffsetX: 0
+                property real dragStartY: 0
+                property real dragStartGain: 0
                 property real lastFreq: 1000
                 property real lastGain: 0
                 property real lastQ: 0.7
@@ -298,6 +367,18 @@ Item {
                 preventStealing: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: eq.editable ? (dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.ArrowCursor
+                onEntered: {
+                    if (!handle.band || eq.draggedSlot >= 0) return;
+                    eq.hoveredSlot = handle.slotN;
+                    eq.activeFreq = handle.band.f || 1000;
+                    eq.activeGain = handle.band.g || 0;
+                    eq.activeQ = handle.band.q || 0.7;
+                    eq.activeKind = handle.band.kind || "pk";
+                }
+                onExited: {
+                    if (eq.hoveredSlot === handle.slotN && eq.draggedSlot < 0)
+                        eq.hoveredSlot = -1;
+                }
                 onPressed: mouse => {
                     if (!handle.band) return;
                     if (mouse.button === Qt.RightButton) {
@@ -305,32 +386,81 @@ Item {
                         mouse.accepted = true;
                         return;
                     }
+                    const p = hArea.mapToItem(eq, mouse.x, mouse.y);
+                    dblHandled = false;
                     dragging = true;
                     moved = false;
                     lastFreq = handle.band.f || 1000;
                     lastGain = handle.band.g || 0;
                     lastQ = handle.band.q || 0.7;
+                    dragOffsetX = p.x - eq.xOf(lastFreq);
+                    dragStartY = p.y;
+                    dragStartGain = lastGain;
+                    eq.draggedSlot = handle.slotN;
+                    eq.hoveredSlot = handle.slotN;
+                    eq.activeFreq = lastFreq;
+                    eq.activeGain = lastGain;
+                    eq.activeQ = lastQ;
+                    eq.activeKind = handle.band.kind || "pk";
                     eq.bandSelected(handle.slotN);
                 }
                 onPositionChanged: mouse => {
-                    if (!dragging || !handle.band) return;
+                    if (!dragging || dblHandled || !handle.band) return;
                     const p = hArea.mapToItem(eq, mouse.x, mouse.y);
-                    const nf = eq.freqOf(p.x);
-                    const ng = eq.isShaped(handle.band.kind) ? eq.dbOf(p.y) : (handle.band.g || 0);
+                    const nf = eq.freqOf(p.x - dragOffsetX);
+                    const deltaDb = -(p.y - dragStartY) / Math.max(1, eq.plotH) * (2 * eq.range);
+                    const ng = eq.isShaped(handle.band.kind)
+                        ? Math.round(Math.max(-eq.range, Math.min(eq.range, dragStartGain + deltaDb)) * 10) / 10
+                        : dragStartGain;
                     if (Math.abs(nf - lastFreq) >= 1 || Math.abs(ng - lastGain) >= 0.05) {
                         moved = true;
                         lastFreq = nf;
                         lastGain = ng;
+                        eq.activeFreq = nf;
+                        eq.activeGain = ng;
+                        eq.activeQ = lastQ;
                         eq.bandEdited(handle.slotN, nf, ng, lastQ);
                     }
                 }
+                onDoubleClicked: mouse => {
+                    if (!handle.band || mouse.button !== Qt.LeftButton) return;
+                    if (!eq.isShaped(handle.band.kind)) return;
+                    dblHandled = true;
+                    dragging = false;
+                    moved = false;
+                    const f0 = handle.band.f || 1000;
+                    const q0 = handle.band.q || 0.7;
+                    lastFreq = f0;
+                    lastGain = 0;
+                    lastQ = q0;
+                    eq.draggedSlot = -1;
+                    eq.activeFreq = f0;
+                    eq.activeGain = 0;
+                    eq.activeQ = q0;
+                    eq.bandEdited(handle.slotN, f0, 0, q0);
+                    eq.bandCommitted(handle.slotN, f0, 0, q0);
+                    mouse.accepted = true;
+                }
                 onReleased: mouse => {
+                    if (dblHandled) {
+                        dblHandled = false;
+                        dragging = false;
+                        if (eq.draggedSlot === handle.slotN) eq.draggedSlot = -1;
+                        return;
+                    }
                     if (!dragging) return;
                     dragging = false;
+                    if (eq.draggedSlot === handle.slotN) eq.draggedSlot = -1;
+                    if (!containsMouse && eq.hoveredSlot === handle.slotN) eq.hoveredSlot = -1;
                     if (moved)
                         eq.bandCommitted(handle.slotN, lastFreq, lastGain, lastQ);
                 }
-                onCanceled: dragging = false
+                onCanceled: {
+                    dblHandled = false;
+                    dragging = false;
+                    if (eq.draggedSlot === handle.slotN) eq.draggedSlot = -1;
+                    if (eq.hoveredSlot === handle.slotN) eq.hoveredSlot = -1;
+                }
                 onWheel: wheel => {
                     if (!handle.band) return;
                     wheelAccum += wheel.angleDelta.y;
@@ -342,6 +472,10 @@ Item {
                         const f0 = handle.band.f || 1000;
                         const g0 = handle.band.g || 0;
                         if (Math.abs(nq - curQ) >= 0.01) {
+                            eq.activeFreq = f0;
+                            eq.activeGain = g0;
+                            eq.activeQ = nq;
+                            eq.activeKind = handle.band.kind || "pk";
                             eq.bandEdited(handle.slotN, f0, g0, nq);
                             eq.bandCommitted(handle.slotN, f0, g0, nq);
                         }
@@ -349,6 +483,34 @@ Item {
                     wheel.accepted = true;
                 }
             }
+        }
+    }
+
+    // Hover / drag readout pill inside plot area
+    Rectangle {
+        id: readoutPill
+        objectName: "eqReadoutPill"
+        visible: eq.draggedSlot >= 0 || eq.hoveredSlot >= 0
+        z: 5
+        readonly property int slotShown: eq.draggedSlot >= 0 ? eq.draggedSlot : eq.hoveredSlot
+        readonly property bool alignRight: eq.xOf(eq.activeFreq) < eq.padL + eq.plotW * 0.45
+        x: alignRight ? (eq.width - width - 6) : (eq.padL + 6)
+        y: 6
+        width: readoutText.implicitWidth + 12
+        height: 20
+        radius: eq.theme.uiRadius === 0 ? 0 : 4
+        color: Qt.alpha(eq.theme.menuBg, 0.9)
+        border.width: 1
+        border.color: Qt.alpha(eq.theme.accent, 0.65)
+        Text {
+            id: readoutText
+            anchors.centerIn: parent
+            text: "#" + readoutPill.slotShown + " · " + eq.fmtReadout(eq.activeFreq, eq.activeGain, eq.activeQ, eq.activeKind)
+            color: eq.theme.accentLight
+            font.family: eq.theme.fontValue
+            font.pixelSize: 11
+            font.bold: true
+            font.features: { "tnum": 1 }
         }
     }
 }

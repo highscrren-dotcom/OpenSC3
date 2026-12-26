@@ -164,7 +164,8 @@ def _hz(f: int) -> str:
 
 def eq_data(values) -> dict:
     """Узел EQ (`0xA0`, `0xA1`, `0xA2`, `0xA5`, `0xA6`) → карточка: `on`, `pregainDb`, 10 слотов и `bands`
-    для кривой (весь EQ выключен — кривая ровная). Пустой слот — частота или Q равны 0."""
+    для кривой (при выключенном EQ `bands` сохраняются с `on: False`, чтобы редактор мог рисовать их тускло
+    и разрешать правку/включение). Пустой слот — частота или Q равны 0."""
     if not values or len(values) < 53:
         return {"on": False, "pregainDb": 0.0, "bands": [], "slots": []}
     on, slots, bands = bool(values[0]), [], []
@@ -180,7 +181,7 @@ def eq_data(values) -> dict:
         slots.append(slot)
         if slot["on"]:
             bands.append({"n": k + 1, "kind": slot["kind"], "f": f0, "q": q / 1024, "g": g / 256, "name": slot["name"]})
-    return {"on": on, "pregainDb": pregain_db, "bands": bands if on else [], "slots": slots}
+    return {"on": on, "pregainDb": pregain_db, "bands": bands, "slots": slots}
 
 
 def gate_data(values) -> dict:
@@ -555,6 +556,8 @@ def tray_tooltip(st: AppState, now: float, lang: str = "ru") -> str:
         lines.append(i18n.tr("tray.on_air_time", lang, time=t) if t else i18n.tr("tray.on_air", lang))
     elif st.live is Live.UNKNOWN:
         lines.append(i18n.tr("tray.unknown_live", lang))
+    if st.profile:
+        lines.append(st.profile)
     if st.acp_note:
         lines.append(st.acp_note)
     return "\n".join(lines)

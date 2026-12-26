@@ -1160,6 +1160,9 @@ class Backend(QObject):
     panelChanged = Signal()
     dspChanged = Signal()
     profileChanged = Signal()
+    profileActionChanged = Signal()
+    driftChanged = Signal()
+    writeHistoryChanged = Signal()
     writeChanged = Signal()
     settingsChanged = Signal()
     levelsChanged = Signal()
@@ -1187,6 +1190,7 @@ class Backend(QObject):
     _ipcEvent = Signal(str, object)
     _ipcConnected = Signal(bool)
     _ipcActionError = Signal(str)
+    _ipcCallback = Signal(object)
     _ipcProfiles = Signal(object)
     _ipcConfig = Signal(object)
     _ipcNote = Signal(str)
@@ -1243,6 +1247,13 @@ class Backend(QObject):
     factoryAvailable = _prop("factoryAvailable", bool, profileChanged)
     abActive = _prop("abActive", bool, profileChanged)
     profileHint = _prop("profileHint", str, profileChanged)    # почему пункты меню неактивны («» — активны)
+    profileActionStatus = _prop("profileActionStatus", str, profileActionChanged)
+    profileActionError = _prop("profileActionError", str, profileActionChanged)
+    drift = _prop("drift", bool, driftChanged)
+    driftProfile = _prop("driftProfile", str, driftChanged)
+    canUndo = _prop("canUndo", bool, writeHistoryChanged)
+    undoSummary = _prop("undoSummary", str, writeHistoryChanged)
+    writeHistory = _prop("writeHistory", "QVariantList", writeHistoryChanged)
     # идущая запись профиля/возврата: «Подкаст: 12 из 24» и «Стоп»
     writeTitle = _prop("writeTitle", str, writeChanged)      # «» — записи нет
     writeDone = _prop("writeDone", int, writeChanged)
@@ -1260,6 +1271,9 @@ class Backend(QObject):
     _PROFILE_KEYS = frozenset({
         "profile", "profiles", "profileHint", "factoryAvailable", "voices", "profileErrors", "abActive",
     })
+    _PROFILE_ACTION_KEYS = frozenset({"profileActionStatus", "profileActionError"})
+    _DRIFT_KEYS = frozenset({"drift", "driftProfile"})
+    _WRITE_HISTORY_KEYS = frozenset({"canUndo", "undoSummary", "writeHistory"})
     _WRITE_KEYS = frozenset({"writeTitle", "writeDone", "writeTotal"})
     _SETTINGS_KEYS = frozenset({"writeEnabled", "writeTier", "lang", "config", "overlayUrl"})
     _LEVEL_KEYS = frozenset({"levelIn", "levelOut"})
@@ -1324,6 +1338,15 @@ class Backend(QObject):
         self._pending_profile_slug = ""
         self._active_voice_slug = ""
         self._ab_active = False
+        self._drift = False
+        self._drift_profile = ""
+        self._daemon_drift = False
+        self._drift_dismissed = False
+        self._can_undo = False
+        self._undo_summary = ""
+        self._write_history: list[dict] = []
+        self._profile_action_status = ""
+        self._profile_action_error = ""
         # Кэш профилей, голосов, ошибок и заводского снимка (никакого дискового I/O на тиках опроса!)
         self._factory_profile: PR.Profile | None = None
         self._factory_available = False
@@ -1359,11 +1382,14 @@ class Backend(QObject):
         self._ipcHello.connect(self._on_ipc_hello)
         self._ipcEvent.connect(self._on_ipc_event)
         self._ipcConnected.connect(self._on_ipc_connected)
-        self._ipcActionError.connect(lambda msg: self._set_note(msg, live=False))
+        self._ipcActionError.connect(self._on_ipc_action_error)
+        self._ipcCallback.connect(self._run_ipc_callback, Qt.ConnectionType.QueuedConnection)
         self._ipcProfiles.connect(self._apply_ipc_profiles)
         self._ipcConfig.connect(self._apply_cfg_from_daemon)
         self._ipcNote.connect(lambda msg: self._set_note(msg, live=False))
 
+        if not self._use_daemon:
+            self._refresh_write_history_local(publish=False)
         self._props = self._compute()
         self._started = False
         self._control_thread: QThread | None = None
@@ -1630,14 +1656,18 @@ class Backend(QObject):
             self._user_profiles = {p.name: p for p in all_profs if not p.builtin and p.name not in PR.RESERVED_NAMES}
             all_voices = PR.list_profiles(kind="voice")
             self._user_voices = {v.name: v for v in all_voices if not v.builtin}
-            self._profile_errors = PR.list_profile_errors(kind="profile")
+            prof_errs = PR.list_profile_errors(kind="profile")
+            voice_errs = PR.list_profile_errors(kind="voice")
+            self._profile_errors = {**prof_errs, **{f"voice/{k}": v for k, v in voice_errs.items()}}
         else:
             baseline = self._load_baseline()
             self._factory_profile = F.factory_profile(baseline, tier=tier)
             self._factory_available = self._factory_profile is not None
             self._user_profiles = dict(self._profile_store("profile"))
             self._user_voices = dict(self._profile_store("voice"))
-            self._profile_errors = dict(getattr(self._core, "profile_errors_override", {}) or {})
+            prof_errs = dict(getattr(self._core, "profile_errors_override", {}) or {})
+            voice_errs = dict(getattr(self._core, "voice_errors_override", {}) or {})
+            self._profile_errors = {**prof_errs, **{f"voice/{k}": v for k, v in voice_errs.items()}}
 
     def _lookup_profile(self, slug: str) -> PR.Profile | None:
         if self._daemon_profiles is not None:
@@ -1660,6 +1690,22 @@ class Backend(QObject):
     ) -> None:
         self._ipc_cmd_queue.put((method, dict(params or {}), on_ok, on_err, error_prefix))
 
+    @Slot(object)
+    def _run_ipc_callback(self, fn: object) -> None:
+        if callable(fn):
+            fn()
+
+    def _clear_trim_target(self) -> None:
+        if self._trim_target is not None:
+            self._trim_target = None
+            self._publish()
+
+    @Slot(str)
+    def _on_ipc_action_error(self, msg: str) -> None:
+        if self._trim_target is not None and (msg.startswith(PATCH_TITLE) or "params.patch" in msg):
+            self._trim_target = None
+        self._set_note(msg, live=False)
+
     def _ipc_cmd_loop(self) -> None:
         with ipc.IpcClient(self._socket_path, timeout=2.0) as client:
             while not self._ipc_stop.is_set():
@@ -1674,12 +1720,14 @@ class Backend(QObject):
                     res = client.call(method, params)
                 except (ipc.IpcError, ipc.IpcUnavailable, OSError, TimeoutError) as exc:
                     msg = f"{err_prefix}: {exc}" if err_prefix else str(exc)
+                    if method == "params.patch":
+                        self._ipcCallback.emit(self._clear_trim_target)
                     if on_err is not None:
-                        on_err(exc)
+                        self._ipcCallback.emit(lambda fn=on_err, e=exc: fn(e))
                     self._ipcActionError.emit(msg)
                     continue
                 if on_ok is not None:
-                    on_ok(res)
+                    self._ipcCallback.emit(lambda fn=on_ok, r=res: fn(r))
 
     def _ipc_event_loop(self) -> None:
         while not self._ipc_stop.is_set():
@@ -1687,7 +1735,7 @@ class Backend(QObject):
             self._ipc_resub.clear()
             try:
                 with ipc.IpcClient(self._socket_path, timeout=2.0) as client:
-                    hello = client.call("session.hello", {"topics": topics})
+                    hello = client.call("session.hello")
                     profs = client.call("profile.list")
                     snap = client.call("state.snapshot")
                 self._ipcConnected.emit(True)
@@ -1719,7 +1767,9 @@ class Backend(QObject):
         if connected == self._daemon_connected:
             return
         self._daemon_connected = connected
-        if not connected:
+        if connected:
+            self.refreshWriteHistory()
+        else:
             self._polling = False
         self._publish()
 
@@ -1765,7 +1815,9 @@ class Backend(QObject):
             voices = [v for entry in resp["voices"] if (v := _parse_prof(entry)) is not None]
             self._user_voices = {v.name: v for v in voices if not v.builtin and v.name not in PR.VOICE_PRESETS}
         self._daemon_profiles = profs
-        self._profile_errors = dict(resp.get("errors") or {})
+        prof_errs = dict(resp.get("errors") or {})
+        voice_errs = dict(resp.get("voice_errors") or {})
+        self._profile_errors = {**prof_errs, **{f"voice/{k}": v for k, v in voice_errs.items()}}
         self._factory_available = bool(resp.get("has_factory", False))
         self._factory_profile = next((p for p in profs if p.name == FACTORY), None)
         self._user_profiles = {p.name: p for p in profs if not p.builtin and p.name not in PR.RESERVED_NAMES}
@@ -1798,10 +1850,32 @@ class Backend(QObject):
                 self._sync_rta()
         if st.live is Live.ON and self._vc_state != "idle":
             self._stop_voice_check(note=i18n.tr("mic.voice_check.live_blocked", self._lang))
+        prev_active = self._active_profile_slug
+        prev_label = self._daemon_profile_label
         self._daemon_double_processing = bool(data.get("double_processing", False))
         self._daemon_profile_label = str(data.get("profile_label", "") or "")
         if st.profile:
             self._active_profile_slug = st.profile
+        else:
+            self._active_profile_slug = ""
+        if "drift" in data:
+            raw_drift = bool(data.get("drift"))
+            if raw_drift:
+                if not self._daemon_drift:
+                    self._drift_dismissed = False
+                    self._drift_profile = prev_active or self._drift_profile or prev_label
+                self._daemon_drift = True
+                self._drift = not self._drift_dismissed
+            else:
+                self._daemon_drift = False
+                self._drift_dismissed = False
+                self._drift = False
+                self._drift_profile = ""
+        elif st.sc3.link is not Link.CONNECTED:
+            self._daemon_drift = False
+            self._drift_dismissed = False
+            self._drift = False
+            self._drift_profile = ""
         raw_blocks = data.get("section_blocks")
         if isinstance(raw_blocks, Mapping):
             new_blocks = dict(self._blocks)
@@ -1869,6 +1943,10 @@ class Backend(QObject):
             done_count = int(data.get("done_count", 0))
             if status == "ok":
                 self._sticky_note = ""
+                self._daemon_drift = False
+                self._drift_dismissed = False
+                self._drift = False
+                self._drift_profile = ""
                 if data.get("profile"):
                     self._active_profile_slug = str(data["profile"])
                 elif data.get("undoes"):
@@ -1887,12 +1965,23 @@ class Backend(QObject):
                 self._publish()
             else:
                 self._set_note(note, live=False)
+            self.refreshWriteHistory()
             if self._daemon_patch_buf and not self._daemon_patch_timer.isActive():
                 self._daemon_patch_timer.start()
         elif event_name == "config":
             self._apply_cfg_from_daemon(data)
         elif event_name == "notice":
             msg = str(data.get("message", ""))
+            if data.get("kind") == "drift":
+                prev_active = self._active_profile_slug
+                prev_label = self._daemon_profile_label
+                self._active_profile_slug = ""
+                self._daemon_drift = True
+                self._drift_dismissed = False
+                self._drift_profile = prev_active or self._drift_profile or prev_label
+                self._drift = True
+                if not msg:
+                    self._publish()
             if msg:
                 self._set_note(msg, live=False)
 
@@ -2180,34 +2269,134 @@ class Backend(QObject):
         """Совместимость: делегирует в applyProfile."""
         self.applyProfile(action)
 
+    def _set_profile_action_state(self, *, status: str = "", error: str = "", publish: bool = True) -> None:
+        if status != self._profile_action_status or error != self._profile_action_error:
+            self._profile_action_status = status
+            self._profile_action_error = error
+            if publish:
+                self._publish()
+
+    @Slot()
+    def dismissDrift(self) -> None:
+        """Скрыть уведомление о дрейфе профиля после нажатия кнопки на корпусе."""
+        self._drift_dismissed = True
+        if self._drift or self._drift_profile:
+            self._drift = False
+            self._drift_profile = ""
+            self._publish()
+
+    def _refresh_write_history_local(self, *, publish: bool = True) -> None:
+        path = self._core.journal_path()
+        if path is None:
+            sessions: list[dict] = []
+            can_undo = False
+            summary = ""
+        else:
+            try:
+                sessions = [dict(s) for s in W.list_sessions(path, limit=20)]
+            except (OSError, ValueError, TypeError) as exc:
+                log.info("история записи: %s", exc)
+                sessions = []
+            try:
+                prepared = W.prepare_undo(path)
+            except (OSError, ValueError, TypeError) as exc:
+                log.info("prepare_undo: %s", exc)
+                prepared = None
+            can_undo = prepared is not None
+            if prepared is not None:
+                sid, writes = prepared
+                match = next((s for s in sessions if s.get("session") == sid), None)
+                what = str(match.get("what", "") or "").strip() if match else ""
+                summary = f"{what} ({len(writes)})" if what else str(len(writes))
+            else:
+                summary = ""
+        self._write_history = sessions
+        self._can_undo = can_undo
+        self._undo_summary = summary
+        if publish:
+            self._publish()
+
+    def _apply_ipc_write_history(self, resp: object) -> None:
+        if not isinstance(resp, Mapping):
+            return
+        raw_sessions = resp.get("sessions")
+        if not isinstance(raw_sessions, list):
+            return
+        sessions = [dict(s) for s in raw_sessions if isinstance(s, Mapping)]
+        candidate = None
+        for s in sessions:
+            writes_n = int(s.get("writes", 0) or 0)
+            rollbacks_n = int(s.get("rollbacks", 0) or 0)
+            undoes = s.get("undoes")
+            ended = bool(s.get("ended", False))
+            if undoes and not ended:
+                continue
+            if not undoes and not ended and (writes_n == 0 or rollbacks_n >= writes_n):
+                continue
+            if writes_n > 0:
+                candidate = s
+                break
+        self._write_history = sessions
+        if candidate is not None:
+            self._can_undo = True
+            what = str(candidate.get("what", "") or "").strip()
+            cnt = int(candidate.get("count", 0) or candidate.get("writes", 0) or 0)
+            self._undo_summary = f"{what} ({cnt})" if what and cnt else (what or str(cnt))
+        else:
+            self._can_undo = False
+            self._undo_summary = ""
+        self._publish()
+
+    @Slot()
+    def refreshWriteHistory(self) -> None:
+        """Обновить историю последних сеансов записи и сводку отката."""
+        if self._use_daemon:
+            self._ipc_enqueue("write.history", {"limit": 20}, on_ok=self._apply_ipc_write_history)
+            return
+        self._refresh_write_history_local()
+
     @Slot(str, str)
-    def saveProfile(self, slug: str, title: str) -> None:
+    @Slot(str, str, str)
+    def saveProfile(self, slug: str, title: str, tier: str = "dsp_safe") -> None:
         """Сохранить текущие узлы DSP как пользовательский профиль (в памяти на FakeCore)."""
         try:
+            clean_tier = PR._check_tier(str(tier or "dsp_safe"))
             clean_slug = PR.validate_slug(slug, allow_reserved=False)
             clean_title = PR._check_clean_text(title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
             if not clean_title:
                 raise ValueError("поле 'title' не должно быть пустым")
         except (ValueError, TypeError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_save(_res) -> None:
-                self._ipcNote.emit(f"Профиль «{clean_title}» сохранён")
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Профиль «{clean_title}» сохранён", live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_save_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.save",
-                {"name": clean_slug, "title": clean_title},
+                {"name": clean_slug, "title": clean_title, "tier": clean_tier},
                 on_ok=_after_save,
+                on_err=_on_save_err,
                 error_prefix="Сохранение профиля",
             )
             return
         if not self._state.sc3.nodes:
-            self._set_note("Нет прочитанных узлов SC3 для сохранения профиля", live=False)
+            msg = "Нет прочитанных узлов SC3 для сохранения профиля"
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         try:
             nodes = {a: list(v) for a, v in self._state.sc3.nodes.items()}
-            prof = PR.snapshot_to_profile(clean_slug, clean_title, nodes, tier="dsp_safe")
+            prof = PR.snapshot_to_profile(clean_slug, clean_title, nodes, tier=clean_tier)
             if not prof.items:
                 raise ValueError("нет параметров для сохранения профиля")
             if self._is_real and not hasattr(self._core, "profile_store"):
@@ -2215,9 +2404,12 @@ class Backend(QObject):
             else:
                 self._profile_store("profile")[clean_slug] = prof
         except (OSError, ValueError, TypeError, W.WriteError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(f"Профиль «{clean_title}» сохранён", live=False)
 
     @Slot(str)
@@ -2226,18 +2418,28 @@ class Backend(QObject):
         try:
             clean_slug = PR.validate_slug(slug, allow_reserved=False)
         except ValueError as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_del(_res) -> None:
                 if self._active_profile_slug == clean_slug:
                     self._active_profile_slug = ""
-                self._ipcNote.emit(f"Профиль «{clean_slug}» удалён")
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Профиль «{clean_slug}» удалён", live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_del_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.delete",
                 {"name": clean_slug},
                 on_ok=_after_del,
+                on_err=_on_del_err,
                 error_prefix="Удаление профиля",
             )
             return
@@ -2250,11 +2452,14 @@ class Backend(QObject):
                     raise FileNotFoundError(f"профиль не найден: {clean_slug!r}")
                 del store[clean_slug]
         except (OSError, ValueError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._active_profile_slug == clean_slug:
             self._active_profile_slug = ""
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(f"Профиль «{clean_slug}» удалён", live=False)
 
     @Slot(str, result="QVariantList")
@@ -2278,22 +2483,34 @@ class Backend(QObject):
                 if raw_title else None
             )
         except (ValueError, TypeError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_dup(_res) -> None:
-                self._ipcNote.emit(i18n.tr("profile.cloned", self._lang))
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(i18n.tr("profile.cloned", self._lang), live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_dup_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.duplicate",
                 {"src": src_slug, "name": clean_slug, "title": clean_title},
                 on_ok=_after_dup,
+                on_err=_on_dup_err,
                 error_prefix="Дублирование профиля",
             )
             return
         base = self._lookup_profile(src_slug)
         if base is None:
-            self._set_note(f"Профиль не найден: {src_slug}", live=False)
+            msg = f"Профиль не найден: {src_slug}"
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         dup = PR.Profile(
             name=clean_slug,
@@ -2311,10 +2528,194 @@ class Backend(QObject):
             else:
                 self._profile_store("profile")[clean_slug] = dup
         except (OSError, ValueError, TypeError, W.WriteError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(i18n.tr("profile.cloned", self._lang), live=False)
+
+    @Slot(str, str, result=str)
+    @Slot(str, str, str, result=str)
+    def renameProfile(self, old_slug: str, new_slug: str, new_title: str = "") -> str:
+        """Переименовать пользовательский профиль. Возвращает '' при успехе/постановке в IPC или текст ошибки."""
+        try:
+            src_slug = PR.validate_slug(str(old_slug or "").strip(), allow_reserved=False)
+            dst_slug = PR.validate_slug(str(new_slug or "").strip(), allow_reserved=False)
+            if src_slug == dst_slug:
+                raise ValueError(f"новое имя совпадает с текущим: {dst_slug!r}")
+            raw_title = str(new_title or "").strip()
+            clean_title = (
+                PR._check_clean_text(raw_title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+                if raw_title else None
+            )
+        except (ValueError, TypeError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+            params: dict[str, object] = {"name": src_slug, "new_name": dst_slug, "kind": "profile"}
+            if clean_title is not None:
+                params["title"] = clean_title
+
+            def _after_ren(_res) -> None:
+                if self._active_profile_slug == src_slug:
+                    self._active_profile_slug = dst_slug
+                if self._drift_profile == src_slug:
+                    self._drift_profile = dst_slug
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Профиль переименован: «{dst_slug}»", live=False)
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_ren_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
+            self._ipc_enqueue(
+                "profile.rename",
+                params,
+                on_ok=_after_ren,
+                on_err=_on_ren_err,
+                error_prefix="Переименование профиля",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.rename_profile(src_slug, dst_slug, new_title=clean_title, kind="profile")
+            else:
+                store = self._profile_store("profile")
+                if src_slug not in store:
+                    raise FileNotFoundError(f"профиль не найден: {src_slug!r}")
+                if dst_slug in store:
+                    raise FileExistsError(f"профиль {dst_slug!r} уже существует")
+                existing = store[src_slug]
+                store[dst_slug] = PR.Profile(
+                    name=dst_slug,
+                    title=clean_title or existing.title,
+                    items=existing.items,
+                    notes=existing.notes,
+                    draft=existing.draft,
+                    description=existing.description,
+                    tier=existing.tier,
+                    builtin=False,
+                )
+                del store[src_slug]
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        cfg_patch: dict[str, str] = {}
+        if self._cfg.profiles.active == src_slug:
+            cfg_patch["profiles.active"] = dst_slug
+        if self._cfg.profiles.ab_slot_b == src_slug:
+            cfg_patch["profiles.ab_slot_b"] = dst_slug
+        if cfg_patch:
+            try:
+                new_cfg = C.update_config(self._cfg, cfg_patch)
+                self._save_cfg(new_cfg)
+                self._apply_new_config(new_cfg, sync_workers=False)
+            except (OSError, ValueError, TypeError) as exc:
+                log.warning("config.toml после переименования %s -> %s: %s", src_slug, dst_slug, exc)
+        if self._active_profile_slug == src_slug:
+            self._active_profile_slug = dst_slug
+        if self._drift_profile == src_slug:
+            self._drift_profile = dst_slug
+        self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
+        self._set_note(f"Профиль переименован: «{dst_slug}»", live=False)
+        return ""
+
+    @Slot(str, str, result=str)
+    @Slot(str, str, str, result=str)
+    @Slot(str, str, str, "QVariant", result=str)
+    def updateProfileMeta(self, slug: str, title: str, description: str = "", notes=None) -> str:
+        """Обновить метаданные пользовательского профиля. Возвращает '' при успехе/IPC или текст ошибки."""
+        try:
+            clean_slug = PR.validate_slug(str(slug or "").strip(), allow_reserved=False)
+            clean_title = PR._check_clean_text(str(title), field="title", max_len=PR.MAX_TITLE_LEN).strip()
+            if not clean_title:
+                raise ValueError("поле 'title' не должно быть пустым")
+            clean_desc = PR._check_clean_text(
+                str(description or ""), field="description", max_len=PR.MAX_DESCRIPTION_LEN
+            )
+            raw_notes = _unwrap_qt(notes)
+            if raw_notes is None:
+                clean_notes: list[str] | None = None
+            else:
+                if not isinstance(raw_notes, (list, tuple)):
+                    raise TypeError("поле 'notes' должно быть списком строк")
+                clean_notes = [
+                    PR._check_clean_text(str(n), field="notes", max_len=PR.MAX_DESCRIPTION_LEN)
+                    for n in raw_notes
+                ]
+        except (ValueError, TypeError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+            params: dict[str, object] = {
+                "name": clean_slug,
+                "kind": "profile",
+                "title": clean_title,
+                "description": clean_desc,
+            }
+            if clean_notes is not None:
+                params["notes"] = clean_notes
+
+            def _after_upd(_res) -> None:
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Профиль «{clean_title}» обновлён", live=False)
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_upd_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
+            self._ipc_enqueue(
+                "profile.update",
+                params,
+                on_ok=_after_upd,
+                on_err=_on_upd_err,
+                error_prefix="Обновление профиля",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "profile_store"):
+                PR.update_profile_metadata(
+                    clean_slug,
+                    title=clean_title,
+                    description=clean_desc,
+                    notes=clean_notes,
+                    kind="profile",
+                )
+            else:
+                store = self._profile_store("profile")
+                if clean_slug not in store:
+                    raise FileNotFoundError(f"профиль не найден: {clean_slug!r}")
+                existing = store[clean_slug]
+                store[clean_slug] = PR.Profile(
+                    name=existing.name,
+                    title=clean_title,
+                    items=existing.items,
+                    notes=existing.notes if clean_notes is None else tuple(clean_notes),
+                    draft=existing.draft,
+                    description=clean_desc,
+                    tier=existing.tier,
+                    builtin=False,
+                )
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
+        self._set_note(f"Профиль «{clean_title}» обновлён", live=False)
+        return ""
 
     @Slot(str, result=str)
     def exportProfileToml(self, slug: str) -> str:
@@ -2326,17 +2727,26 @@ class Backend(QObject):
 
     @Slot(str, str, result=str)
     def importProfileToml(self, toml_text: str, slug_hint: str = "") -> str:
-        """Импорт пользовательского профиля из TOML-текста. Возвращает '' при успехе или текст ошибки."""
-        hint = str(slug_hint or "").strip() or None
+        """Импорт пользовательского профиля из TOML-текста. Возвращает '' при успехе/IPC или текст ошибки."""
+        hint = str(slug_hint or "").strip()
         try:
             prof = PR.import_toml(str(toml_text or ""), slug_hint=hint)
             clean_slug = PR.validate_slug(prof.name, allow_reserved=False)
         except (OSError, ValueError, TypeError, W.WriteError) as exc:
-            return str(exc)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg)
+            return msg
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_imp(_res) -> None:
-                self._ipcNote.emit(i18n.tr("profile.import_ok", self._lang))
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(i18n.tr("profile.import_ok", self._lang), live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_imp_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.save",
                 {
@@ -2349,6 +2759,7 @@ class Backend(QObject):
                     "tier": prof.tier,
                 },
                 on_ok=_after_imp,
+                on_err=_on_imp_err,
                 error_prefix="Импорт профиля",
             )
             return ""
@@ -2358,51 +2769,66 @@ class Backend(QObject):
             else:
                 self._profile_store("profile")[clean_slug] = prof
         except (OSError, ValueError, TypeError, W.WriteError) as exc:
-            return str(exc)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg)
+            return msg
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(i18n.tr("profile.import_ok", self._lang), live=False)
         return ""
 
     @Slot(str, str)
     def saveVoice(self, slug: str, title: str) -> None:
-        """Сохранить текущие голосовые узлы DSP (0x83..0x8B) как пользовательский голос."""
+        """Сохранить текущие голосовые узлы DSP (0x83..0x8B) как пользовательский голос (не зависит от writeTier)."""
         try:
-            clean_slug = PR.validate_slug(slug, allow_reserved=False)
-            if clean_slug in PR.VOICE_PRESETS:
-                raise ValueError(f"имя голоса {clean_slug!r} зарезервировано")
+            clean_slug = PR.validate_slug(slug, allow_reserved=False, kind="voice")
             clean_title = PR._check_clean_text(title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
             if not clean_title:
                 raise ValueError("поле 'title' не должно быть пустым")
         except (ValueError, TypeError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_save(_res) -> None:
-                self._ipcNote.emit(f"Голос «{clean_title}» сохранён")
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Голос «{clean_title}» сохранён", live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_save_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.save",
                 {"name": clean_slug, "title": clean_title, "kind": "voice", "tier": "dsp_full"},
                 on_ok=_after_save,
+                on_err=_on_save_err,
                 error_prefix="Сохранение голоса",
             )
-            return
-        if not self._state.sc3.nodes:
-            self._set_note("Нет прочитанных узлов SC3 для сохранения голоса", live=False)
             return
         try:
             nodes = {a: list(v) for a, v in self._state.sc3.nodes.items()}
             prof = PR.snapshot_to_profile(clean_slug, clean_title, nodes, kind="voice", tier="dsp_full")
             if not prof.items:
-                raise ValueError("нет голосовых параметров для сохранения")
+                self.requestSectionNodes("voice")
+                raise ValueError(
+                    "голосовые узлы SC3 ещё не прочитаны; чтение секции voice поставлено в очередь — "
+                    "повторите через пару секунд"
+                )
             if self._is_real and not hasattr(self._core, "voice_store"):
                 PR.save_profile(prof, kind="voice", validate=True)
             else:
                 self._profile_store("voice")[clean_slug] = prof
         except (OSError, ValueError, TypeError, W.WriteError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(f"Голос «{clean_title}» сохранён", live=False)
 
     @Slot(str)
@@ -2429,22 +2855,30 @@ class Backend(QObject):
     def deleteVoice(self, slug: str) -> None:
         """Удалить пользовательский голос (встроенные защищены)."""
         try:
-            clean_slug = PR.validate_slug(slug, allow_reserved=False)
-            if clean_slug in PR.VOICE_PRESETS:
-                raise ValueError(f"нельзя удалить встроенный голос {clean_slug!r}")
+            clean_slug = PR.validate_slug(slug, allow_reserved=False, kind="voice")
         except ValueError as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_del(_res) -> None:
                 if self._active_voice_slug == clean_slug:
                     self._active_voice_slug = ""
-                self._ipcNote.emit(f"Голос «{clean_slug}» удалён")
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Голос «{clean_slug}» удалён", live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_del_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "profile.delete",
                 {"name": clean_slug, "kind": "voice"},
                 on_ok=_after_del,
+                on_err=_on_del_err,
                 error_prefix="Удаление голоса",
             )
             return
@@ -2457,12 +2891,217 @@ class Backend(QObject):
                     raise FileNotFoundError(f"голос не найден: {clean_slug!r}")
                 del store[clean_slug]
         except (OSError, ValueError) as exc:
-            self._set_note(str(exc), live=False)
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         if self._active_voice_slug == clean_slug:
             self._active_voice_slug = ""
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note(f"Голос «{clean_slug}» удалён", live=False)
+
+    @Slot(str, str, result=str)
+    @Slot(str, str, str, result=str)
+    def duplicateVoice(self, src_slug: str, new_slug: str, new_title: str = "") -> str:
+        """Дублировать встроенный или пользовательский голос. Возвращает '' при успехе/IPC или текст ошибки."""
+        src = str(src_slug or "").strip()
+        try:
+            clean_slug = PR.validate_slug(str(new_slug or "").strip(), allow_reserved=False, kind="voice")
+            raw_title = str(new_title or "").strip()
+            clean_title = (
+                PR._check_clean_text(raw_title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+                if raw_title else None
+            )
+        except (ValueError, TypeError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
+            def _after_dup(_res) -> None:
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Голос «{clean_slug}» сохранён", live=False)
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_dup_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
+            self._ipc_enqueue(
+                "profile.duplicate",
+                {"src": src, "name": clean_slug, "title": clean_title, "kind": "voice"},
+                on_ok=_after_dup,
+                on_err=_on_dup_err,
+                error_prefix="Дублирование голоса",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "voice_store"):
+                PR.duplicate_profile(src, clean_slug, clean_title, kind="voice")
+            else:
+                base = PR.VOICE_PRESETS.get(src) or self._user_voices.get(src)
+                if base is None:
+                    raise FileNotFoundError(f"голос не найден: {src!r}")
+                self._profile_store("voice")[clean_slug] = PR.Profile(
+                    name=clean_slug,
+                    title=clean_title or f"{base.title} (копия)",
+                    items=base.items,
+                    notes=base.notes,
+                    draft=base.draft,
+                    description=base.description,
+                    tier=base.tier,
+                    builtin=False,
+                )
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
+        self._set_note(f"Голос «{clean_slug}» сохранён", live=False)
+        return ""
+
+    @Slot(str, result=str)
+    def exportVoiceToml(self, slug: str) -> str:
+        """Экспорт встроенного или пользовательского голоса в TOML-строку."""
+        name = str(slug or "").strip()
+        prof = PR.VOICE_PRESETS.get(name) or self._user_voices.get(name)
+        if prof is None:
+            return ""
+        return PR.export_toml(prof)
+
+    @Slot(str, result=str)
+    @Slot(str, str, result=str)
+    def importVoiceToml(self, text: str, slug_hint: str = "") -> str:
+        """Импорт пользовательского голоса из TOML-текста. Возвращает '' при успехе/IPC или текст ошибки."""
+        hint = str(slug_hint or "").strip()
+        try:
+            prof = PR.import_toml(str(text or ""), slug_hint=hint)
+            clean_slug = PR.validate_slug(prof.name, allow_reserved=False, kind="voice")
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg)
+            return msg
+        if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
+            def _after_imp(_res) -> None:
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Голос «{prof.title}» импортирован", live=False)
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_imp_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
+            self._ipc_enqueue(
+                "profile.save",
+                {
+                    "name": clean_slug,
+                    "title": prof.title,
+                    "kind": "voice",
+                    "items": [[k, v] for k, v in prof.items],
+                    "notes": list(prof.notes),
+                    "draft": prof.draft,
+                    "description": prof.description,
+                    "tier": prof.tier,
+                },
+                on_ok=_after_imp,
+                on_err=_on_imp_err,
+                error_prefix="Импорт голоса",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "voice_store"):
+                PR.save_profile(prof, kind="voice", validate=True)
+            else:
+                self._profile_store("voice")[clean_slug] = prof
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg)
+            return msg
+        self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
+        self._set_note(f"Голос «{prof.title}» импортирован", live=False)
+        return ""
+
+    @Slot(str, str, result=str)
+    @Slot(str, str, str, result=str)
+    def renameVoice(self, old_slug: str, new_slug: str, new_title: str = "") -> str:
+        """Переименовать пользовательский голос. Возвращает '' при успехе/IPC или текст ошибки."""
+        try:
+            src_slug = PR.validate_slug(str(old_slug or "").strip(), allow_reserved=False, kind="voice")
+            dst_slug = PR.validate_slug(str(new_slug or "").strip(), allow_reserved=False, kind="voice")
+            if src_slug == dst_slug:
+                raise ValueError(f"новое имя совпадает с текущим: {dst_slug!r}")
+            raw_title = str(new_title or "").strip()
+            clean_title = (
+                PR._check_clean_text(raw_title, field="title", max_len=PR.MAX_TITLE_LEN).strip()
+                if raw_title else None
+            )
+        except (ValueError, TypeError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+            params: dict[str, object] = {"name": src_slug, "new_name": dst_slug, "kind": "voice"}
+            if clean_title is not None:
+                params["title"] = clean_title
+
+            def _after_ren(_res) -> None:
+                if self._active_voice_slug == src_slug:
+                    self._active_voice_slug = dst_slug
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note(f"Голос переименован: «{dst_slug}»", live=False)
+                self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_ren_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
+            self._ipc_enqueue(
+                "profile.rename",
+                params,
+                on_ok=_after_ren,
+                on_err=_on_ren_err,
+                error_prefix="Переименование голоса",
+            )
+            return ""
+        try:
+            if self._is_real and not hasattr(self._core, "voice_store"):
+                PR.rename_profile(src_slug, dst_slug, new_title=clean_title, kind="voice")
+            else:
+                store = self._profile_store("voice")
+                if src_slug not in store:
+                    raise FileNotFoundError(f"голос не найден: {src_slug!r}")
+                if dst_slug in store:
+                    raise FileExistsError(f"голос {dst_slug!r} уже существует")
+                existing = store[src_slug]
+                store[dst_slug] = PR.Profile(
+                    name=dst_slug,
+                    title=clean_title or existing.title,
+                    items=existing.items,
+                    notes=existing.notes,
+                    draft=existing.draft,
+                    description=existing.description,
+                    tier=existing.tier,
+                    builtin=False,
+                )
+                del store[src_slug]
+        except (OSError, ValueError, TypeError, W.WriteError) as exc:
+            msg = str(exc)
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
+            return msg
+        if self._active_voice_slug == src_slug:
+            self._active_voice_slug = dst_slug
+        self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
+        self._set_note(f"Голос переименован: «{dst_slug}»", live=False)
+        return ""
 
     @Slot()
     def abToggle(self) -> None:
@@ -2481,8 +3120,11 @@ class Backend(QObject):
             return
         if self._use_daemon:
             prev_active = self._ab_active
+
             def _revert(_exc) -> None:
                 self._ab_active = prev_active
+                self._publish()
+
             self._ab_active = next_active
             self._ipc_enqueue("profile.ab_toggle", {}, on_err=_revert, error_prefix="A/B")
             self._publish()
@@ -2496,26 +3138,39 @@ class Backend(QObject):
     def captureFactory(self) -> None:
         """Сохранить локальный заводской снимок (только числовые адреса и int16; в памяти на FakeCore)."""
         if self._use_daemon:
+            self._set_profile_action_state(status="pending", error="")
+
             def _after_cap(_res) -> None:
-                self._ipcNote.emit("Заводской снимок сохранён")
+                self._set_profile_action_state(status="ok", error="", publish=False)
+                self._set_note("Заводской снимок сохранён", live=False)
                 self._ipc_enqueue("profile.list", on_ok=self._ipcProfiles.emit)
+
+            def _on_cap_err(exc) -> None:
+                self._set_profile_action_state(status="error", error=str(exc))
+
             self._ipc_enqueue(
                 "factory.capture",
                 {"source": "gui_capture"},
                 on_ok=_after_cap,
+                on_err=_on_cap_err,
                 error_prefix="Заводской снимок",
             )
             return
         st = self._state.sc3
         if st.link is not Link.CONNECTED or not st.nodes:
-            self._set_note("Нет прочитанных узлов SC3 для снимка", live=False)
+            msg = "Нет прочитанных узлов SC3 для снимка"
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         try:
             self._save_baseline(st.nodes)
         except (OSError, ValueError, TypeError) as exc:
-            self._set_note(f"Заводской снимок не сохранён: {exc}", live=False)
+            msg = f"Заводской снимок не сохранён: {exc}"
+            self._set_profile_action_state(status="error", error=msg, publish=False)
+            self._set_note(msg, live=False)
             return
         self._reload_profiles()
+        self._set_profile_action_state(status="ok", error="", publish=False)
         self._set_note("Заводской снимок сохранён", live=False)
 
     @Slot()
@@ -2555,6 +3210,10 @@ class Backend(QObject):
             return
         if ok:
             self._sticky_note = ""
+            self._drift = False
+            self._drift_profile = ""
+            self._drift_dismissed = False
+        self._refresh_write_history_local(publish=False)
         if note:
             self._set_note(note, live=False)
         else:
@@ -2695,8 +3354,14 @@ class Backend(QObject):
         if "written_sid" in update:
             self._written_sid = update["written_sid"]
         if update.get("preset_changed"):
+            prev_active = self._active_profile_slug
+            prev_label = self._state.profile or ""
             self._base_mode, self._base, self._base_new = poll.BASE_PRESET, None, {}
             self._active_profile_slug = ""
+            if prev_active or (prev_label and prev_label != "заводской"):
+                self._drift = True
+                self._drift_dismissed = False
+                self._drift_profile = prev_active or prev_label
         if "preset" in update and self._base_mode == poll.BASE_PRESET:
             self._base_new.update(update["preset"])
             if all(c in self._base_new for c in R.DSP_NODES):
@@ -2710,12 +3375,15 @@ class Backend(QObject):
                 self._base_mode, self._base = poll.BASE_KNOWN, dict(nodes)
 
     def _on_trim_done(self, want: float, got: float | None, note: str) -> None:
+        self._refresh_write_history_local(publish=False)
         if note:  # не записано: ручка — к прочитанному значению (если её не крутили дальше), причина — в шапке
             if self._trim_target == want:
                 self._trim_target = None
             self._set_note(note, live=False)
         elif self._trim_target == want:  # подтверждено чтением назад (новую просьбу ещё ждём — её не трогаем)
             self._trim_target = None
+            self._publish()
+        else:
             self._publish()
 
     # --- чтения SC3 -----------------------------------------------------------------------------------
@@ -2804,6 +3472,9 @@ class Backend(QObject):
             self._trim_target = None
             self._sticky_note = ""
             self._active_profile_slug = ""
+            self._drift = False
+            self._drift_profile = ""
+            self._drift_dismissed = False
             self._blocks = {}
             self._dsp_load_pct = -1
             self._dsp_ram_pct = -1
@@ -3097,6 +3768,13 @@ class Backend(QObject):
         props["profiles"] = self._profile_rows(label)
         props["voices"] = self._voice_rows()
         props["profileHint"] = "" if self._progress[0] else self._write_refusal()
+        props["profileActionStatus"] = self._profile_action_status
+        props["profileActionError"] = self._profile_action_error
+        props["drift"] = self._drift
+        props["driftProfile"] = self._drift_profile
+        props["canUndo"] = self._can_undo
+        props["undoSummary"] = self._undo_summary
+        props["writeHistory"] = list(self._write_history)
         props["writeTitle"], props["writeDone"], props["writeTotal"] = self._progress
         props["rtaEnabled"] = self._rta_enabled
         props["rtaBins"] = list(self._rta_bins)
@@ -3121,6 +3799,12 @@ class Backend(QObject):
                 self.dspChanged.emit()
             if changed & self._PROFILE_KEYS:
                 self.profileChanged.emit()
+            if changed & self._PROFILE_ACTION_KEYS:
+                self.profileActionChanged.emit()
+            if changed & self._DRIFT_KEYS:
+                self.driftChanged.emit()
+            if changed & self._WRITE_HISTORY_KEYS:
+                self.writeHistoryChanged.emit()
             if changed & self._WRITE_KEYS:
                 self.writeChanged.emit()
             if changed & self._SETTINGS_KEYS:

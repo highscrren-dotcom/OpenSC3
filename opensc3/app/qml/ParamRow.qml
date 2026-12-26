@@ -18,12 +18,32 @@ Item {
     property real maxVal: 1
     property real step: 0.01
     property real rawValue: 0
+    property var dblClickValue: undefined
+    property var valueFormatter: null
     readonly property bool dragging: dragArea.pressed
+    property bool holdDraft: false
+    property bool dblHandled: false
     property real draftVal: rawValue
+    readonly property bool showingDraft: interactive && (dragArea.pressed || holdDraft)
     signal valueEdited(real val)
     signal valueCommitted(real val)
 
-    onRawValueChanged: if (!dragArea.pressed) draftVal = rawValue
+    Timer {
+        id: draftHoldTimer
+        interval: 1200
+        repeat: false
+        onTriggered: param.holdDraft = false
+    }
+
+    onRawValueChanged: {
+        if (!dragArea.pressed) {
+            if (param.holdDraft) {
+                draftHoldTimer.stop();
+                param.holdDraft = false;
+            }
+            draftVal = rawValue;
+        }
+    }
 
     function clampSnap(v) {
         const span = maxVal - minVal;
@@ -39,7 +59,7 @@ Item {
     }
 
     readonly property real shownFraction: {
-        if (interactive && dragArea.pressed && maxVal > minVal)
+        if (param.showingDraft && maxVal > minVal)
             return Math.max(0, Math.min(1, (draftVal - minVal) / (maxVal - minVal)));
         return Math.max(0, Math.min(1, fraction));
     }
@@ -68,6 +88,8 @@ Item {
         else
             return;
         param.draftVal = next;
+        param.holdDraft = true;
+        draftHoldTimer.restart();
         param.valueEdited(next);
         param.valueCommitted(next);
         event.accepted = true;
@@ -91,8 +113,10 @@ Item {
     }
     Text {
         anchors.right: parent.right
-        text: param.value
-        color: param.active || param.dragging ? param.theme.accent : param.theme.drawerText
+        text: (param.showingDraft && param.valueFormatter)
+              ? param.valueFormatter(param.draftVal)
+              : param.value
+        color: param.active || param.showingDraft ? param.theme.accent : param.theme.drawerText
         font.family: param.theme.fontValue
         font.pixelSize: param.theme.uiTextSize
         font.bold: true
@@ -112,7 +136,7 @@ Item {
         width: Math.max(2, track.width * (param.hi - param.lo))
         height: track.height
         radius: track.radius
-        color: param.active || param.dragging || (param.interactive && dragArea.containsMouse)
+        color: param.active || param.showingDraft || (param.interactive && dragArea.containsMouse)
                ? param.theme.accent : param.theme.barFill
     }
     Rectangle {   // zero mark of a bipolar bar
@@ -147,22 +171,50 @@ Item {
         cursorShape: param.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
         onPressed: mouse => {
             param.forceActiveFocus();
+            param.dblHandled = false;
             const v = param.valAtX(mouse.x);
             param.draftVal = v;
             param.valueEdited(v);
         }
         onPositionChanged: mouse => {
-            if (!pressed) return;
+            if (!pressed || param.dblHandled) return;
             const v = param.valAtX(mouse.x);
             if (Math.abs(v - param.draftVal) >= 1e-6) {
                 param.draftVal = v;
                 param.valueEdited(v);
             }
         }
+        onDoubleClicked: mouse => {
+            if (param.dblClickValue === undefined || param.dblClickValue === null)
+                return;
+            const num = Number(param.dblClickValue);
+            if (!isFinite(num))
+                return;
+            const v = param.clampSnap(num);
+            param.dblHandled = true;
+            param.draftVal = v;
+            param.holdDraft = true;
+            draftHoldTimer.restart();
+            param.valueEdited(v);
+            param.valueCommitted(v);
+            mouse.accepted = true;
+        }
         onReleased: mouse => {
+            if (param.dblHandled) {
+                param.dblHandled = false;
+                return;
+            }
             const v = param.valAtX(mouse.x);
             param.draftVal = v;
+            param.holdDraft = true;
+            draftHoldTimer.restart();
             param.valueCommitted(v);
+        }
+        onCanceled: {
+            param.dblHandled = false;
+            draftHoldTimer.stop();
+            param.holdDraft = false;
+            param.draftVal = param.rawValue;
         }
         onWheel: wheel => {
             wheelAccum += wheel.angleDelta.y;
@@ -173,6 +225,8 @@ Item {
                 const v = param.clampSnap(param.rawValue + notches * s);
                 if (Math.abs(v - param.rawValue) >= 1e-6) {
                     param.draftVal = v;
+                    param.holdDraft = true;
+                    draftHoldTimer.restart();
                     param.valueEdited(v);
                     param.valueCommitted(v);
                 }
