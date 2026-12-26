@@ -411,10 +411,12 @@
   /* Container query overrides fallback cleanly with matching specificity */
   @supports (container-type: inline-size) {
     @media (max-width: 340px) {
-      .overlay-host:not(.compact) .meta,
+      .overlay-host:not(.compact) .meta {
+        display: flex;
+      }
       .overlay-host:not(.compact) .db-label,
       .overlay-host:not(.compact) .meter-tag {
-        display: flex;
+        display: block;
       }
     }
     @container overlay (max-width: 340px) {
@@ -506,6 +508,14 @@
       liveUnknown: "ЭФИР ?",
       reconnecting: "Переподключение к sc3d…",
       dbUnit: "дБ",
+      profiles: {
+        podcast: "Подкаст",
+        stream: "Стрим",
+        radio: "Радио",
+        studio: "Студия",
+        clean: "Без обработки",
+        factory: "Как с завода",
+      },
       voices: {
         clear: "Обычный",
         male: "Мужской",
@@ -531,6 +541,14 @@
       liveUnknown: "LIVE ?",
       reconnecting: "Reconnecting to sc3d…",
       dbUnit: "dB",
+      profiles: {
+        podcast: "Podcast",
+        stream: "Stream",
+        radio: "Radio",
+        studio: "Studio",
+        clean: "Clean",
+        factory: "Factory snapshot",
+      },
       voices: {
         clear: "Clear",
         male: "Male",
@@ -573,8 +591,13 @@
   const dspChip = document.getElementById("dspChip");
   const connNote = document.getElementById("connNote");
 
+  const dbInLabel = document.getElementById("dbInLabel");
+  const dbOutLabel = document.getElementById("dbOutLabel");
+
   micText.textContent = T.connecting;
   connDot.title = T.reconnecting;
+  dbInLabel.textContent = `— ${T.dbUnit}`;
+  dbOutLabel.textContent = `— ${T.dbUnit}`;
 
   const LOCAL_WS_RE = /^ws:\/\/(127\.0\.0\.1|localhost):\d{1,5}(\/.*)?$/;
   function resolveWsUrl() {
@@ -723,7 +746,13 @@
     liveSince = typeof msg.live_since === "number" ? msg.live_since : null;
     updateLivePill();
 
-    const profText = showProfile ? (msg.profile_title || msg.profile || "") : "";
+    const profSlug = typeof msg.profile_slug === "string" && msg.profile_slug.trim()
+      ? msg.profile_slug.trim()
+      : (typeof msg.profile === "string" ? msg.profile.trim() : "");
+    const profLocalized = profSlug && Object.prototype.hasOwnProperty.call(T.profiles, profSlug)
+      ? T.profiles[profSlug]
+      : "";
+    const profText = showProfile ? (profLocalized || msg.profile_title || profSlug || "") : "";
     setChip(profileChip, profText, false);
 
     const vKey = typeof msg.voice === "string" ? msg.voice.trim() : "";

@@ -13,6 +13,7 @@ Rectangle {
     signal refreshClicked()
     signal settingsClicked()
     signal openProfileManager()
+    signal openSaveProfile()
     signal openSettingsDialog()
 
     function t(k, fallback) {
@@ -35,7 +36,8 @@ Rectangle {
             return t("header.write_progress_unknown", "{title}: {done}")
                 .replace("{title}", sc3.writeTitle)
                 .replace("{done}", sc3.writeDone);
-        return sc3.writeTitle + (sc3.lang === "en" ? " — waiting" : " — ждёт слота");
+        return t("header.write_waiting", "{title} — ждёт слота")
+            .replace("{title}", sc3.writeTitle);
     }
 
     function linkWord(link) {
@@ -51,19 +53,20 @@ Rectangle {
 
     readonly property string statusText: {
         const s = header.sc3;
-        const en = s.lang === "en";
-        if (s.link === "disconnected") return en ? "no mic audio on air" : "голоса в эфире нет";
-        if (s.link === "no_access") return en ? "no USB permission · sc3 doctor" : "нет прав на USB-узел · проверка: sc3 doctor";
-        if (s.link === "foreign") return en ? "non-V22 firmware · read skipped" : "сборка не V22 · SC3 не читаем";
-        if (s.link === "error") return s.acpNote !== "" ? s.acpNote : (en ? "ACP reads failing" : "чтения ACP не проходят");
-        const when = s.lastPoll !== "" ? (en ? "at " + s.lastPoll : "данные на " + s.lastPoll) : (en ? "no data yet" : "данных ещё нет");
-        if (s.frozen) return (en ? "SC3 polling paused · " : "опрос SC3 на паузе · ") + when;
+        if (s.link === "disconnected") return t("header.status_disconnected", "голоса в эфире нет");
+        if (s.link === "no_access") return t("header.status_no_access", "нет прав на USB-узел · проверка: sc3 doctor");
+        if (s.link === "foreign") return t("header.status_foreign", "сборка не V22 · SC3 не читаем");
+        if (s.link === "error") return s.acpNote !== "" ? s.acpNote : t("header.status_error", "чтения ACP не проходят");
+        const when = s.lastPoll !== ""
+            ? t("header.status_at", "данные на {time}").replace("{time}", s.lastPoll)
+            : t("header.status_no_data", "данных ещё нет");
+        if (s.frozen) return t("header.status_paused", "опрос SC3 на паузе · {when}").replace("{when}", when);
         if (s.acpNote !== "") return when + " · " + s.acpNote;
         const fw = s.firmware !== "" ? s.firmware : "?";
         const fwLabel = t("header.firmware", "Прошивка {fw}").replace("{fw}", fw);
         return "USB · " + fwLabel + " · "
-             + (s.polling ? (en ? "live" : "в реальном времени") : when)
-             + (s.audioPresent ? "" : (en ? " · missing in PipeWire" : " · нет в PipeWire"));
+             + (s.polling ? t("header.status_live", "в реальном времени") : when)
+             + (s.audioPresent ? "" : t("header.status_no_pw", " · нет в PipeWire"));
     }
 
     implicitHeight: theme.headerHeight
@@ -132,13 +135,25 @@ Rectangle {
             height: 22
             anchors.verticalCenter: parent.verticalCenter
             opacity: header.sc3.busy ? 0.35 : 1
+            activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: header.t("header.refresh", "Обновить состояние SC3")
+            Keys.onReturnPressed: event => { header.refreshClicked(); event.accepted = true; }
+            Keys.onSpacePressed: event => { header.refreshClicked(); event.accepted = true; }
+            Rectangle {
+                visible: refresh.activeFocus
+                anchors.fill: parent
+                anchors.margins: -3
+                radius: 4
+                color: "transparent"
+                border.width: 1
+                border.color: header.theme.accent
+            }
             Glyph {
                 anchors.centerIn: parent
                 size: 16
                 stroke: 2.1
-                color: refreshArea.containsMouse ? header.theme.headerText : header.theme.headerDim
+                color: refreshArea.containsMouse || refresh.activeFocus ? header.theme.headerText : header.theme.headerDim
                 strokePath: Icons.refresh
             }
             MouseArea {
@@ -173,9 +188,12 @@ Rectangle {
             radius: header.theme.uiRadius
             color: header.profileOpen ? Qt.lighter(header.theme.headerChip, 1.25) : header.theme.headerChip
             border.width: 1
-            border.color: header.profileOpen ? header.theme.accent : header.theme.headerChipBorder
+            border.color: header.profileOpen || chip.activeFocus ? header.theme.accent : header.theme.headerChipBorder
+            activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: header.t("profile.menu_title", "Профили звука")
+            Keys.onReturnPressed: event => { header.profileClicked(); event.accepted = true; }
+            Keys.onSpacePressed: event => { header.profileClicked(); event.accepted = true; }
             ProfileMenu {
                 visible: header.profileOpen
                 theme: header.theme
@@ -184,6 +202,7 @@ Rectangle {
                 y: chip.height + 6
                 onPicked: header.profileClicked()
                 onOpenManager: header.openProfileManager()
+                onOpenSaveProfile: header.openSaveProfile()
             }
             Row {
                 id: chipRow
@@ -242,9 +261,12 @@ Rectangle {
             radius: header.theme.uiRadius
             color: stopArea.containsMouse ? Qt.alpha(header.theme.warn, 0.22) : Qt.alpha(header.theme.warn, 0.12)
             border.width: 1
-            border.color: Qt.alpha(header.theme.warn, 0.7)
+            border.color: stopButton.activeFocus ? header.theme.accent : Qt.alpha(header.theme.warn, 0.7)
+            activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: header.t("common.stop", "Стоп")
+            Keys.onReturnPressed: event => { if (header.sc3 && header.sc3.stopWrite) header.sc3.stopWrite(); event.accepted = true; }
+            Keys.onSpacePressed: event => { if (header.sc3 && header.sc3.stopWrite) header.sc3.stopWrite(); event.accepted = true; }
             Ui {
                 id: stopText
                 anchors.centerIn: parent
@@ -282,10 +304,10 @@ Rectangle {
             }
             Ui {
                 text: header.compact
-                      ? (header.sc3.pipewireMute ? "Mute (PW)" : "Mute")
+                      ? (header.sc3.pipewireMute ? header.t("header.mute_pw_short", "Mute (PW)") : header.t("header.mute_hw_short", "Mute"))
                       : (header.sc3.pipewireMute
-                         ? (header.sc3.lang === "en" ? "Mic muted (PipeWire)" : "Микрофон заглушён (PipeWire)")
-                         : (header.sc3.lang === "en" ? "Mic muted" : "Микрофон заглушён"))
+                         ? header.t("header.mute_pw", "Микрофон заглушён (PipeWire)")
+                         : header.t("header.mute_hw", "Микрофон заглушён"))
             }
         }
 
@@ -299,7 +321,7 @@ Rectangle {
                 border.color: header.theme.headerDim
             }
             Ui {
-                text: header.sc3.lang === "en" ? "Off air" : "Не в эфире"
+                text: header.t("header.off_air", "Не в эфире")
                 color: header.theme.headerDim
             }
         }
@@ -356,13 +378,25 @@ Rectangle {
             width: 22
             height: 22
             anchors.verticalCenter: parent.verticalCenter
+            activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: header.t("header.settings", "Настройки")
+            Keys.onReturnPressed: event => { header.settingsClicked(); event.accepted = true; }
+            Keys.onSpacePressed: event => { header.settingsClicked(); event.accepted = true; }
+            Rectangle {
+                visible: gear.activeFocus
+                anchors.fill: parent
+                anchors.margins: -3
+                radius: 4
+                color: "transparent"
+                border.width: 1
+                border.color: header.theme.accent
+            }
             Glyph {
                 anchors.centerIn: parent
                 size: 18
                 stroke: 1.8
-                color: gearArea.containsMouse || header.settingsOpen ? header.theme.headerText : header.theme.headerDim
+                color: gearArea.containsMouse || header.settingsOpen || gear.activeFocus ? header.theme.headerText : header.theme.headerDim
                 strokePath: Icons.gear
             }
             MouseArea {

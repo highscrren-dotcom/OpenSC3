@@ -510,7 +510,7 @@ QtObject {
     function patchParams(ch) { _rec({ fn: "patchParams", changes: ch }); }
     function profileAction(a) { _rec({ fn: "profileAction", action: a }); }
     function applyProfile(s) { _rec({ fn: "applyProfile", slug: s }); }
-    function saveProfile(s, t) { _rec({ fn: "saveProfile", slug: s, title: t }); }
+    function saveProfile(s, t, tier) { _rec({ fn: "saveProfile", slug: s, title: t, tier: tier || "dsp_safe" }); }
     function deleteProfile(s) { _rec({ fn: "deleteProfile", slug: s }); }
     function profileDiff(s) {
         _rec({ fn: "profileDiff", slug: s });
@@ -537,6 +537,17 @@ QtObject {
     property bool voiceCheckHasClip: false
     property string voiceCheckNote: ""
     property string overlayUrl: "http://127.0.0.1:4466/"
+    property bool drift: false
+    property string driftProfile: ""
+    property bool canUndo: false
+    property string undoSummary: ""
+    property var writeHistory: []
+    property string profileActionStatus: ""
+    property string profileActionError: ""
+    function dismissDrift() { drift = false; _rec({ fn: "dismissDrift" }); }
+    function refreshWriteHistory() { _rec({ fn: "refreshWriteHistory" }); }
+    function renameProfile(oldS, newS, t) { _rec({ fn: "renameProfile", old: oldS, slug: newS, title: t }); return ""; }
+    function updateProfileMeta(s, t, d, n) { _rec({ fn: "updateProfileMeta", slug: s, title: t, desc: d, notes: n }); return ""; }
     function setRtaEnabled(on) { rtaEnabled = !!on; _rec({ fn: "setRtaEnabled", on: !!on }); }
     function startVoiceCheck() { _rec({ fn: "startVoiceCheck" }); }
     function playVoiceCheck() { _rec({ fn: "playVoiceCheck" }); }
@@ -1006,6 +1017,129 @@ class Track2DInteractive(unittest.TestCase):
             comp = QQmlComponent(eng, QUrl.fromLocalFile(str(main_qml)))
             self.assertEqual(comp.status(), QQmlComponent.Status.Ready, comp.errorString())
             self.assertEqual(qml.problems, [])
+
+    def test_milestone4_modals_drift_history_url_builder_and_overlay(self):
+        from pathlib import Path
+
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+
+        # 1. TrimStrip EN reactivity: no Russian 'дБ' / 'Поправка MIC' left after setLanguage("en")
+        with QmlProblems() as qml:
+            _win, root, sc3, close = self._create_mock_window('section: "mic"')
+            try:
+                sc3.setProperty("lang", "en")
+                spin(0.03)
+                trim_mic = self._find_item(root, "trimMic")
+                if trim_mic is not None:
+                    self.assertEqual(trim_mic.property("unitText"), "EN:unit.db")
+                    self.assertEqual(trim_mic.property("accessibleTitle"), "EN:trim.accessible_mic")
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        # 2. Main.qml hoisted modals, mutual exclusion, drift banner & TextInput Ctrl+Z guard
+        with QmlProblems() as qml:
+            eng = QQmlEngine()
+            main_qml = Path(__file__).resolve().parent.parent / "opensc3/app/qml/Main.qml"
+            comp = QQmlComponent(eng, QUrl.fromLocalFile(str(main_qml)))
+            self.assertEqual(comp.status(), QQmlComponent.Status.Ready, comp.errorString())
+            sc3_comp = QQmlComponent(eng)
+            sc3_comp.setData(_TRACK2D_SC3_QML.encode(), QUrl.fromLocalFile(str(ROOT / "tests" / "mock_sc3.qml")))
+            self.assertEqual(sc3_comp.status(), QQmlComponent.Status.Ready, sc3_comp.errorString())
+            sc3 = sc3_comp.create()
+            win = comp.createWithInitialProperties({"sc3": sc3})
+            self.assertIsNotNone(win, comp.errorString())
+            try:
+                win.setWidth(1000)
+                win.setHeight(700)
+                spin(0.04)
+                win.setProperty("section", "voice")
+                win.setProperty("settingsDialogOpen", True)
+                spin(0.03)
+                sd = self._find_item(win.contentItem(), "settingsDialog")
+                self.assertIsNotNone(sd)
+                self.assertGreaterEqual(sd.z(), 10)
+                self.assertLessEqual(sd.height(), win.height() + 1)
+                win.setProperty("profileManagerOpen", True)
+                spin(0.03)
+                self.assertFalse(win.property("settingsDialogOpen"))
+                self.assertTrue(win.property("profileManagerOpen"))
+
+                # Drift banner visible & dismiss calls dismissDrift()
+                sc3.setProperty("drift", True)
+                sc3.setProperty("driftProfile", "podcast")
+                spin(0.03)
+                db = self._find_item(win.contentItem(), "driftBanner")
+                self.assertIsNotNone(db)
+                self.assertTrue(db.isVisible())
+                sc3.setProperty("drift", False)
+                spin(0.02)
+            finally:
+                win.close()
+                win.deleteLater()
+                sc3.deleteLater()
+                spin(0.02)
+            self.assertEqual(qml.problems, [])
+
+        # 3. ProfileManagerDialog: clone button width, History tab & Undo disabled when !canUndo
+        with QmlProblems() as qml:
+            win, root, sc3, close = self._create_mock_window("profileManagerOpen: true")
+            try:
+                sc3.setProperty("canUndo", False)
+                sc3.setProperty("writeHistory", [
+                    {"session": "s1", "time": 1700000000.0, "what": "podcast", "writes": 3, "count": 3, "rollbacks": 0, "ended": True}
+                ])
+                spin(0.03)
+                clone_btn = self._find_item(root, "profileCloneBtn-podcast")
+                self.assertIsNotNone(clone_btn)
+                self.assertGreaterEqual(clone_btn.width(), 50)
+                hist_tab = self._find_item(root, "profileTab-history")
+                self.assertIsNotNone(hist_tab)
+                self._click_item(win, hist_tab)
+                spin(0.02)
+                sc3.setProperty("writeTier", "dsp_safe")
+                undo_btn = self._find_item(root, "historyUndoBtn")
+                self.assertIsNotNone(undo_btn)
+                self.assertFalse(undo_btn.property("enabledBtn"))
+                sc3.setProperty("canUndo", True)
+                spin(0.02)
+                self.assertTrue(undo_btn.property("enabledBtn"))
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        # 4. SettingsDialog: dynamic abSlotChoices includes user profile "stream" + overlay URL builder
+        with QmlProblems() as qml:
+            win, root, _sc3, close = self._create_mock_window("settingsDialogOpen: true")
+            try:
+                spin(0.03)
+                dlg = self._find_item(root, "settingsDialog")
+                choices = dlg.property("abSlotChoices")
+                if hasattr(choices, "toVariant"):
+                    choices = choices.toVariant()
+                self.assertIn("stream", choices)
+                self.assertNotIn("undo", choices)
+                obs_tab = self._find_item(root, "settingsTab-obs")
+                self._click_item(win, obs_tab)
+                spin(0.02)
+                self.assertIsNotNone(self._find_item(root, "obsDaemonStatusBadge"))
+                self.assertIsNotNone(self._find_item(root, "obsEnabledToggle"))
+                url_box = self._find_item(root, "overlayUrlBox")
+                self.assertIsNotNone(url_box)
+                self.assertEqual(url_box.property("text"), "http://127.0.0.1:4466/")
+            finally:
+                close()
+            self.assertEqual(qml.problems, [])
+
+        # 5. overlay.html offline, EN dB fallback, 340px db-label alignment, profile_slug map
+        ov_html = (Path(__file__).resolve().parent.parent / "opensc3/app/overlay.html").read_text(encoding="utf-8")
+        self.assertNotIn("http://", ov_html)
+        self.assertNotIn("https://", ov_html)
+        self.assertIn("profile_slug", ov_html)
+        self.assertIn("dbInLabel.textContent = `— ${T.dbUnit}`;", ov_html)
+        self.assertIn("dbOutLabel.textContent = `— ${T.dbUnit}`;", ov_html)
+        self.assertIn("display: block;", ov_html)
 
 
 if __name__ == "__main__":

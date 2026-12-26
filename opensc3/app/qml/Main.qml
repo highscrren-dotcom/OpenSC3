@@ -18,9 +18,21 @@ Window {
     property alias profileOpen: content.profileOpen    // --screenshot --tip profiles
     property alias profileManagerOpen: content.profileManagerOpen
     property alias settingsDialogOpen: content.settingsDialogOpen
+    property alias focusSaveProfile: content.focusSaveProfile
     readonly property real designWidth: content.width
     readonly property real zoom: width / content.width
-    readonly property real fullHeight: header.height + content.height * zoom
+    readonly property real fullHeight: header.height + (driftBanner.visible ? driftBanner.height : 0) + content.height * zoom
+
+    function t(k, fb) {
+        void(win.sc3.lang);
+        const s = win.sc3 && win.sc3.tr ? win.sc3.tr(k) : k;
+        return (!s || s === k) && fb !== undefined ? fb : s;
+    }
+
+    function _textInputFocused() {
+        var it = activeFocusItem;
+        return !!(it && (it instanceof TextInput || it instanceof TextEdit));
+    }
 
     title: "OpenSC3"
     color: "#101010"
@@ -51,7 +63,7 @@ Window {
 
     Flickable {
         id: flick
-        anchors.top: header.bottom
+        anchors.top: driftBanner.visible ? driftBanner.bottom : header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -65,8 +77,115 @@ Window {
             id: content
             sc3: win.sc3
             showHeader: false
+            hoistDialogs: true
             transformOrigin: Item.TopLeft
             scale: win.zoom
+        }
+    }
+
+    // Dismissible drift banner pinned right below Header.
+    Rectangle {
+        id: driftBanner
+        objectName: "driftBanner"
+        z: 4
+        y: header.height
+        width: win.width
+        height: 40
+        visible: win.sc3.drift === true
+        color: Qt.alpha(content.theme.accent, 0.16)
+        readonly property string driftProf: String(win.sc3.driftProfile || "")
+        readonly property bool canRestore: driftProf !== "" && win.sc3.connected && !win.sc3.frozen && (win.sc3.writeTier || "off") !== "off"
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Qt.alpha(content.theme.accent, 0.55)
+        }
+        Text {
+            x: 24
+            anchors.verticalCenter: parent.verticalCenter
+            text: win.t("drift.banner", "Кнопка корпуса изменила DSP")
+                + (driftBanner.driftProf !== "" ? " (" + driftBanner.driftProf + ")" : "")
+            color: content.theme.headerText
+            font.family: content.theme.fontUi
+            font.pixelSize: content.theme.uiTextSize
+            font.bold: true
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 24
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+            Rectangle {
+                id: driftRestoreBtn
+                objectName: "driftRestoreBtn"
+                visible: driftBanner.driftProf !== ""
+                width: driftRestoreTxt.implicitWidth + 20
+                height: 26
+                radius: content.theme.uiRadius === 0 ? 0 : 4
+                opacity: driftBanner.canRestore ? 1 : 0.45
+                color: Qt.alpha(content.theme.accent, driftRestoreArea.containsMouse && driftBanner.canRestore ? 0.32 : 0.2)
+                border.width: 1
+                border.color: content.theme.accent
+                activeFocusOnTab: visible && driftBanner.canRestore
+                Accessible.role: Accessible.Button
+                Accessible.name: driftRestoreTxt.text
+                Keys.onReturnPressed: event => {
+                    if (driftBanner.canRestore && win.sc3.applyProfile) win.sc3.applyProfile(driftBanner.driftProf);
+                    event.accepted = true;
+                }
+                Keys.onSpacePressed: event => {
+                    if (driftBanner.canRestore && win.sc3.applyProfile) win.sc3.applyProfile(driftBanner.driftProf);
+                    event.accepted = true;
+                }
+                Text {
+                    id: driftRestoreTxt
+                    anchors.centerIn: parent
+                    text: win.t("drift.restore", "Вернуть {profile}").replace("{profile}", driftBanner.driftProf)
+                    color: content.theme.accent
+                    font.family: content.theme.fontUi
+                    font.pixelSize: content.theme.uiTextSize - 1
+                    font.bold: true
+                }
+                MouseArea {
+                    id: driftRestoreArea
+                    anchors.fill: parent
+                    enabled: driftBanner.canRestore
+                    hoverEnabled: true
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: if (win.sc3.applyProfile) win.sc3.applyProfile(driftBanner.driftProf)
+                }
+            }
+            Rectangle {
+                id: driftDismissBtn
+                objectName: "driftDismissBtn"
+                width: driftDismissTxt.implicitWidth + 20
+                height: 26
+                radius: content.theme.uiRadius === 0 ? 0 : 4
+                color: driftDismissArea.containsMouse || driftDismissBtn.activeFocus ? content.theme.menuHover : content.theme.headerChip
+                border.width: 1
+                border.color: driftDismissBtn.activeFocus ? content.theme.accent : content.theme.menuBorder
+                activeFocusOnTab: visible
+                Accessible.role: Accessible.Button
+                Accessible.name: driftDismissTxt.text
+                Keys.onReturnPressed: event => { if (win.sc3.dismissDrift) win.sc3.dismissDrift(); event.accepted = true; }
+                Keys.onSpacePressed: event => { if (win.sc3.dismissDrift) win.sc3.dismissDrift(); event.accepted = true; }
+                Text {
+                    id: driftDismissTxt
+                    anchors.centerIn: parent
+                    text: win.t("drift.dismiss", "Скрыть")
+                    color: content.theme.headerText
+                    font.family: content.theme.fontUi
+                    font.pixelSize: content.theme.uiTextSize - 1
+                }
+                MouseArea {
+                    id: driftDismissArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: if (win.sc3.dismissDrift) win.sc3.dismissDrift()
+                }
+            }
         }
     }
 
@@ -103,14 +222,51 @@ Window {
         onOpenProfileManager: {
             content.profileOpen = false;
             content.settingsOpen = false;
+            content.settingsDialogOpen = false;
+            content.focusSaveProfile = false;
+            content.profileManagerOpen = true;
+        }
+        onOpenSaveProfile: {
+            content.profileOpen = false;
+            content.settingsOpen = false;
+            content.settingsDialogOpen = false;
+            content.focusSaveProfile = true;
             content.profileManagerOpen = true;
         }
         onOpenSettingsDialog: {
             content.profileOpen = false;
             content.settingsOpen = false;
+            content.profileManagerOpen = false;
             content.settingsDialogOpen = true;
         }
         onRefreshClicked: win.sc3.refresh()
+    }
+
+    // Modal dialogs hoisted to Window root (z: 10, unscaled, unclipped above Header and drawers).
+    ProfileManagerDialog {
+        id: profileManagerDialog
+        objectName: "profileManagerDialog"
+        z: 10
+        anchors.fill: parent
+        visible: content.profileManagerOpen
+        theme: content.theme
+        sc3: win.sc3
+        focusSaveProfile: content.focusSaveProfile
+        onCloseRequested: {
+            content.profileManagerOpen = false;
+            content.focusSaveProfile = false;
+        }
+    }
+
+    SettingsDialog {
+        id: settingsDialog
+        objectName: "settingsDialog"
+        z: 10
+        anchors.fill: parent
+        visible: content.settingsDialogOpen
+        theme: content.theme
+        sc3: win.sc3
+        onCloseRequested: content.settingsDialogOpen = false
     }
 
     // A drawer coming out pulls the view along so it is seen whole; a closing one gives the room back.
@@ -128,18 +284,22 @@ Window {
     }
     Shortcut {
         sequence: "Ctrl+R"
+        enabled: !win._textInputFocused()
         onActivated: win.sc3.refresh()
     }
     Shortcut {
         sequence: "Ctrl+M"
+        enabled: !win._textInputFocused()
         onActivated: if (win.sc3 && win.sc3.toggleMicMute) win.sc3.toggleMicMute()
     }
     Shortcut {
         sequence: "Ctrl+B"
+        enabled: !win._textInputFocused()
         onActivated: if (win.sc3 && win.sc3.abToggle) win.sc3.abToggle()
     }
     Shortcut {
         sequence: "Ctrl+Z"
+        enabled: !win._textInputFocused()
         onActivated: if (win.sc3 && win.sc3.applyProfile) win.sc3.applyProfile("undo")
     }
     Shortcut {
@@ -157,6 +317,7 @@ Window {
             content.profileOpen = false;
             content.settingsOpen = false;
             content.settingsDialogOpen = false;
+            content.focusSaveProfile = false;
             content.profileManagerOpen = !content.profileManagerOpen;
         }
     }

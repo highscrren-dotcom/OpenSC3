@@ -111,13 +111,30 @@ Item {
         }
     }
 
-    MouseArea {   // «Свернуть»
+    Item {   // «Свернуть»
+        id: collapseBtn
         x: rightRow.x + collapseRow.x - 6
         y: drawer.tuck + 8
         width: collapseRow.width + 12
         height: collapseRow.height + 14
-        cursorShape: Qt.PointingHandCursor
-        onClicked: drawer.collapse()
+        activeFocusOnTab: true
+        Accessible.role: Accessible.Button
+        Accessible.name: drawer.collapseText
+        Keys.onReturnPressed: event => { drawer.collapse(); event.accepted = true; }
+        Keys.onSpacePressed: event => { drawer.collapse(); event.accepted = true; }
+        Rectangle {
+            visible: collapseBtn.activeFocus
+            anchors.fill: parent
+            radius: 4
+            color: "transparent"
+            border.width: 1
+            border.color: drawer.theme.accent
+        }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: drawer.collapse()
+        }
     }
 
     Item {

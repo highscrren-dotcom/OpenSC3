@@ -7,6 +7,7 @@ Item {
     id: menu
     signal picked()
     signal openManager()
+    signal openSaveProfile()
     required property Tokens theme
     required property QtObject sc3
     property int forcedHover: -1
@@ -23,7 +24,7 @@ Item {
     readonly property string hint: sc3.profileHint || ""
     readonly property real ts: theme.uiTextSize
 
-    implicitWidth: 310
+    implicitWidth: 352
     implicitHeight: box.height
 
     Shadow {
@@ -92,7 +93,24 @@ Item {
                     height: 50
                     radius: menu.theme.uiRadius
                     opacity: allowed ? 1 : 0.45
-                    color: allowed && index === menu.hovered ? menu.theme.menuHover : "transparent"
+                    color: allowed && (index === menu.hovered || activeFocus) ? menu.theme.menuHover : "transparent"
+                    border.width: activeFocus ? 1 : 0
+                    border.color: menu.theme.accent
+                    activeFocusOnTab: clickable
+                    Accessible.role: Accessible.Button
+                    Accessible.name: item.displayName + (item.displayNote !== "" ? " — " + item.displayNote : "")
+                    function trigger() {
+                        if (!item.clickable) return;
+                        const action = item.modelData.action || "";
+                        const targetSlug = item.slug;
+                        menu.picked();
+                        if (action !== "" && menu.sc3.profileAction)
+                            menu.sc3.profileAction(action);
+                        else if (targetSlug !== "" && menu.sc3.applyProfile)
+                            menu.sc3.applyProfile(targetSlug);
+                    }
+                    Keys.onReturnPressed: event => { item.trigger(); event.accepted = true; }
+                    Keys.onSpacePressed: event => { item.trigger(); event.accepted = true; }
 
                     MouseArea {
                         anchors.fill: parent
@@ -100,16 +118,7 @@ Item {
                         cursorShape: item.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
                         onContainsMouseChanged: menu.mouseHover = containsMouse ? item.index
                                                 : menu.mouseHover === item.index ? -1 : menu.mouseHover
-                        onClicked: {
-                            if (!item.clickable) return;
-                            const action = item.modelData.action || "";
-                            const targetSlug = item.slug;
-                            menu.picked();
-                            if (action !== "" && menu.sc3.profileAction)
-                                menu.sc3.profileAction(action);
-                            else if (targetSlug !== "" && menu.sc3.applyProfile)
-                                menu.sc3.applyProfile(targetSlug);
-                        }
+                        onClicked: item.trigger()
                     }
                     Glyph {
                         visible: item.active
@@ -181,11 +190,23 @@ Item {
 
             // "Save current..."
             Rectangle {
+                id: saveRow
                 objectName: "saveProfileMenuItem"
                 width: list.width
                 height: 36
                 radius: menu.theme.uiRadius
-                color: saveRowArea.containsMouse ? menu.theme.menuHover : "transparent"
+                color: saveRowArea.containsMouse || saveRow.activeFocus ? menu.theme.menuHover : "transparent"
+                border.width: saveRow.activeFocus ? 1 : 0
+                border.color: menu.theme.accent
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: menu.t("profile.save_current", "Сохранить текущий…")
+                function trigger() {
+                    menu.picked();
+                    menu.openSaveProfile();
+                }
+                Keys.onReturnPressed: event => { saveRow.trigger(); event.accepted = true; }
+                Keys.onSpacePressed: event => { saveRow.trigger(); event.accepted = true; }
                 Glyph {
                     x: 10
                     anchors.verticalCenter: parent.verticalCenter
@@ -197,7 +218,7 @@ Item {
                 Text {
                     x: 34
                     anchors.verticalCenter: parent.verticalCenter
-                    text: menu.sc3.lang === "en" ? "Save current…" : "Сохранить текущий…"
+                    text: menu.t("profile.save_current", "Сохранить текущий…")
                     color: menu.theme.menuText
                     font.family: menu.theme.fontUi
                     font.pixelSize: menu.ts
@@ -207,20 +228,29 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        menu.picked();
-                        menu.openManager();
-                    }
+                    onClicked: saveRow.trigger()
                 }
             }
 
             // "Manage profiles..."
             Rectangle {
+                id: manageRow
                 objectName: "manageProfilesMenuItem"
                 width: list.width
                 height: 36
                 radius: menu.theme.uiRadius
-                color: manageRowArea.containsMouse ? menu.theme.menuHover : "transparent"
+                color: manageRowArea.containsMouse || manageRow.activeFocus ? menu.theme.menuHover : "transparent"
+                border.width: manageRow.activeFocus ? 1 : 0
+                border.color: menu.theme.accent
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: menu.t("profile.manage", "Управление профилями…")
+                function trigger() {
+                    menu.picked();
+                    menu.openManager();
+                }
+                Keys.onReturnPressed: event => { manageRow.trigger(); event.accepted = true; }
+                Keys.onSpacePressed: event => { manageRow.trigger(); event.accepted = true; }
                 Glyph {
                     x: 10
                     anchors.verticalCenter: parent.verticalCenter
@@ -243,10 +273,7 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        menu.picked();
-                        menu.openManager();
-                    }
+                    onClicked: manageRow.trigger()
                 }
             }
         }

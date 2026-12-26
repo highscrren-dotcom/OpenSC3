@@ -24,6 +24,11 @@ Rectangle {
     readonly property bool offline: !sc3.connected
     readonly property bool writable: (sc3.writeTier || "off") !== "off"
     readonly property int cpuPct: sc3.dspLoadPct !== undefined ? sc3.dspLoadPct : -1
+    readonly property int ramPct: sc3.dspRamPct !== undefined ? sc3.dspRamPct : -1
+    readonly property int cpuCeiling: (sc3.config && sc3.config.safety && sc3.config.safety.cpu_ceiling_pct !== undefined)
+        ? Number(sc3.config.safety.cpu_ceiling_pct) : 92
+    readonly property int ramCeiling: (sc3.config && sc3.config.safety && sc3.config.safety.ram_ceiling_pct !== undefined)
+        ? Number(sc3.config.safety.ram_ceiling_pct) : 88
     readonly property bool abOn: !!sc3.abActive
 
     function cx(f) { return f * panelW - panelX; }
@@ -46,7 +51,7 @@ Rectangle {
                                           ? "" : strip.t("trim.write_off", "запись выключена")
     Caption {
         x: strip.cx(0.062)
-        text: strip.sc3.lang === "en" ? "Fader trims" : "Поправка к ползункам"
+        text: strip.t("trim.caption", "Поправка к ползункам")
         anchors.verticalCenterOffset: strip.captionNote !== "" ? -7 : 0
     }
     Caption {
@@ -75,8 +80,8 @@ Rectangle {
             textSize: 13
             db: strip.sc3.trimMic
             known: strip.known("trimMic")
-            unitText: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("unit.db") : "dB"
-            accessibleTitle: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("trim.accessible_mic") : "MIC trim"
+            unitText: strip.t("unit.db", "дБ")
+            accessibleTitle: strip.t("trim.accessible_mic", "Поправка MIC")
             interactive: known && !strip.frozen && !strip.offline
             writable: strip.writable
             pending: strip.sc3.trimMicPending
@@ -110,8 +115,8 @@ Rectangle {
             textSize: 13
             db: strip.sc3.trimLineIn
             known: strip.known("trimLineIn")
-            unitText: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("unit.db") : "dB"
-            accessibleTitle: strip.sc3 && strip.sc3.tr ? strip.sc3.tr("trim.accessible_linein") : "LINE IN trim"
+            unitText: strip.t("unit.db", "дБ")
+            accessibleTitle: strip.t("trim.accessible_linein", "Поправка LINE IN")
             interactive: known && !strip.frozen && !strip.offline
             writable: strip.writable
             onChangeRequested: v => {
@@ -156,8 +161,8 @@ Rectangle {
         visible: strip.frozen
         x: strip.cx(0.515)
         text: strip.sc3.live === "on"
-              ? (strip.sc3.lang === "en" ? "On air — writes disabled" : "Идёт эфир — запись выключена")
-              : (strip.sc3.lang === "en" ? "Live unknown — writes disabled" : "Эфир не определён — запись выключена")
+              ? strip.t("trim.frozen_onair", "Идёт эфир — запись выключена")
+              : strip.t("trim.frozen_unknown", "Эфир не определён — запись выключена")
         color: strip.theme.headerText
     }
 
@@ -169,7 +174,7 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 6
 
-        // DSP XX% pill (amber > 85%, red > 92%; hidden when < 0)
+        // DSP XX% pill (amber near ceiling, red > config.safety.cpu_ceiling_pct; hidden when < 0)
         Rectangle {
             id: dspPill
             objectName: "dspLoadPill"
@@ -177,8 +182,8 @@ Rectangle {
             height: 24
             width: dspTxt.implicitWidth + 14
             radius: 12
-            readonly property bool hot: strip.cpuPct > 92
-            readonly property bool warm: strip.cpuPct > 85
+            readonly property bool hot: strip.cpuPct > strip.cpuCeiling
+            readonly property bool warm: strip.cpuPct > Math.max(50, strip.cpuCeiling - 7)
             color: hot ? Qt.alpha(strip.theme.warn, 0.18)
                  : warm ? Qt.alpha(strip.theme.accent, 0.18)
                  : strip.theme.headerChip
@@ -186,10 +191,12 @@ Rectangle {
             border.color: hot ? Qt.alpha(strip.theme.warn, 0.75)
                         : warm ? Qt.alpha(strip.theme.accent, 0.75)
                         : strip.theme.headerChipBorder
+            Accessible.role: Accessible.StaticText
+            Accessible.name: strip.t("trim.dsp_tip_title", "Нагрузка DSP") + " " + strip.cpuPct + "%"
             Text {
                 id: dspTxt
                 anchors.centerIn: parent
-                text: "DSP " + strip.cpuPct + "%"
+                text: strip.t("trim.dsp", "DSP") + " " + strip.cpuPct + "%"
                 color: dspPill.hot ? strip.theme.warn
                      : dspPill.warm ? strip.theme.accent
                      : strip.theme.stripText
@@ -197,6 +204,11 @@ Rectangle {
                 font.pixelSize: strip.theme.uiTextSize - 2
                 font.bold: dspPill.warm || dspPill.hot
                 font.features: { "tnum": 1 }
+            }
+            MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                onContainsMouseChanged: strip.hover(containsMouse, "dsp")
             }
         }
 
@@ -209,11 +221,22 @@ Rectangle {
             radius: strip.theme.uiRadius === 0 ? 0 : 4
             opacity: strip.offline || strip.frozen || !strip.writable ? 0.45 : 1
             color: strip.abOn ? Qt.alpha(strip.theme.accent, 0.2)
-                 : abArea.containsMouse ? strip.theme.menuHover : strip.theme.headerChip
+                 : abArea.containsMouse || abBtn.activeFocus ? strip.theme.menuHover : strip.theme.headerChip
             border.width: 1
-            border.color: strip.abOn ? strip.theme.accent : strip.theme.headerChipBorder
+            border.color: strip.abOn || abBtn.activeFocus ? strip.theme.accent : strip.theme.headerChipBorder
+            activeFocusOnTab: !strip.offline && !strip.frozen && strip.writable
             Accessible.role: Accessible.Button
             Accessible.name: strip.t("trim.ab", "A/B")
+            Keys.onReturnPressed: event => {
+                if (!strip.offline && !strip.frozen && strip.writable && strip.sc3 && strip.sc3.abToggle)
+                    strip.sc3.abToggle();
+                event.accepted = true;
+            }
+            Keys.onSpacePressed: event => {
+                if (!strip.offline && !strip.frozen && strip.writable && strip.sc3 && strip.sc3.abToggle)
+                    strip.sc3.abToggle();
+                event.accepted = true;
+            }
             Text {
                 id: abTxt
                 anchors.centerIn: parent
@@ -243,11 +266,14 @@ Rectangle {
             width: mixTxt.implicitWidth + 16
             radius: strip.theme.uiRadius === 0 ? 0 : 4
             color: strip.routingOpen ? Qt.alpha(strip.theme.accent, 0.2)
-                 : mixArea.containsMouse ? strip.theme.menuHover : strip.theme.headerChip
+                 : mixArea.containsMouse || mixBtn.activeFocus ? strip.theme.menuHover : strip.theme.headerChip
             border.width: 1
-            border.color: strip.routingOpen ? strip.theme.accent : strip.theme.headerChipBorder
+            border.color: strip.routingOpen || mixBtn.activeFocus ? strip.theme.accent : strip.theme.headerChipBorder
+            activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: strip.t("trim.mix", "Микс")
+            Keys.onReturnPressed: event => { strip.routingClicked(); event.accepted = true; }
+            Keys.onSpacePressed: event => { strip.routingClicked(); event.accepted = true; }
             Text {
                 id: mixTxt
                 anchors.centerIn: parent
@@ -289,24 +315,33 @@ Rectangle {
     }
     function tipInfo(id) {
         switch (id) {
+        case "dsp": return strip.cpuPct >= 0 ? {
+            cell: dspPill, lock: false, centerX: rightTools.x + dspPill.x + dspPill.width / 2,
+            title: strip.t("trim.dsp_tip_title", "Нагрузка DSP"),
+            text: strip.ramPct >= 0
+                ? strip.t("trim.dsp_tip_text", "CPU {cpu}% (лимит {cpu_max}%) · RAM {ram}% (лимит {ram_max}%)")
+                    .replace("{cpu}", strip.cpuPct)
+                    .replace("{cpu_max}", strip.cpuCeiling)
+                    .replace("{ram}", strip.ramPct)
+                    .replace("{ram_max}", strip.ramCeiling)
+                : strip.t("trim.dsp_tip_cpu_only", "CPU {cpu}% (лимит {cpu_max}%)")
+                    .replace("{cpu}", strip.cpuPct)
+                    .replace("{cpu_max}", strip.cpuCeiling)
+        } : null;
         case "trim-off": return {
             cell: micCell, lock: true,
-            title: strip.sc3.lang === "en" ? "SC3 writing is off — enable in Settings" : "Запись в SC3 выключена — включите в настройках",
-            text: strip.sc3.lang === "en" ? "gear icon in header → Write tier" : "шестерёнка в шапке → Уровень записи"
+            title: strip.t("trim.tip_off_title", "Запись в SC3 выключена — включите в настройках"),
+            text: strip.t("trim.tip_off_text", "шестерёнка в шапке → Уровень записи")
         };
         case "trim-mic": return strip.writable && micKnob.interactive ? {
             cell: micCell, lock: false,
-            title: strip.sc3.lang === "en" ? "MIC trim — to PC, after fader" : "Поправка MIC — в ПК, после ползунка",
-            text: strip.sc3.lang === "en"
-                  ? "drag up/down or scroll wheel, step 0.5 dB\ndouble click — 0 dB · not heard in headphones"
-                  : "тяните вверх-вниз или крутите колёсиком, шаг 0,5 дБ\nдвойной щелчок — 0 дБ · в наушниках не слышно"
+            title: strip.t("trim.tip_mic_title", "Поправка MIC — в ПК, после ползунка"),
+            text: strip.t("trim.tip_mic_text", "тяните вверх-вниз или крутите колёсиком, шаг 0,5 дБ\nдвойной щелчок — 0 дБ · в наушниках не слышно")
         } : null;
         case "trim-linein": return {
             cell: lineCell, lock: !strip.writable,
-            title: strip.sc3.lang === "en" ? "LINE IN trim (0xAE) — DAC only on V22" : "Поправка LINE IN (0xAE) — в V22 не в USB",
-            text: strip.sc3.lang === "en"
-                  ? "V22 routes 0xAE to internal DAC only, not USB capture · step 0.5 dB"
-                  : "в стоке V22 узел 0xAE не влияет на захват USB (только DAC) · шаг 0,5 дБ"
+            title: strip.t("trim.tip_linein_title", "Поправка LINE IN (0xAE) — в V22 не в USB"),
+            text: strip.t("trim.tip_linein_text", "в стоке V22 узел 0xAE не влияет на захват USB (только DAC) · шаг 0,5 дБ")
         };
         }
         return null;
@@ -316,13 +351,14 @@ Rectangle {
         objectName: "trimTip"
         readonly property var info: strip.tipInfo(strip.tipId)
         readonly property Item cell: info ? info.cell : micCell
+        readonly property real anchorX: info && info.centerX !== undefined ? info.centerX : (cell.x + 12)
         visible: info !== null
         theme: strip.theme
         arrow: "down"
         lock: info ? info.lock : false
         title: info ? info.title : ""
         text: info ? info.text : ""
-        x: cell.x + 12 - width / 2
+        x: Math.max(0, Math.min(strip.width - width, anchorX - width / 2))
         y: -height - 4
     }
 }

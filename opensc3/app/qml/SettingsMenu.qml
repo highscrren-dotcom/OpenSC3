@@ -58,10 +58,15 @@ Item {
                 width: list.width
                 height: 58
                 radius: menu.theme.uiRadius
-                color: menu.forcedHover || rowArea.containsMouse ? menu.theme.menuHover : "transparent"
+                color: menu.forcedHover || rowArea.containsMouse || row.activeFocus ? menu.theme.menuHover : "transparent"
+                border.width: row.activeFocus ? 1 : 0
+                border.color: menu.theme.accent
+                activeFocusOnTab: true
                 Accessible.role: Accessible.CheckBox
                 Accessible.name: menu.t("settings.safety.write_enable", "Разрешить запись в SC3")
                 Accessible.checked: menu.on
+                Keys.onReturnPressed: event => { menu.sc3.setWriteEnabled(!menu.on); event.accepted = true; }
+                Keys.onSpacePressed: event => { menu.sc3.setWriteEnabled(!menu.on); event.accepted = true; }
                 MouseArea {
                     id: rowArea
                     anchors.fill: parent
@@ -140,11 +145,12 @@ Item {
                     readonly property real bw: (width - 8) / 3
                     Repeater {
                         model: [
-                            { id: "off", label: menu.sc3.lang === "en" ? "Off" : "Выкл" },
-                            { id: "dsp_safe", label: menu.sc3.lang === "en" ? "MIC (safe)" : "MIC (безоп.)" },
-                            { id: "dsp_full", label: menu.sc3.lang === "en" ? "Full DSP" : "Полный DSP" }
+                            { id: "off", label: menu.t("settings.tier_short.off", "Выкл") },
+                            { id: "dsp_safe", label: menu.t("settings.tier_short.dsp_safe", "MIC (безоп.)") },
+                            { id: "dsp_full", label: menu.t("settings.tier_short.dsp_full", "Полный DSP") }
                         ]
                         delegate: Rectangle {
+                            id: tierBtn
                             required property var modelData
                             readonly property bool sel: menu.tier === modelData.id
                             objectName: "tierBtn-" + modelData.id
@@ -152,9 +158,20 @@ Item {
                             height: 28
                             radius: menu.theme.uiRadius === 0 ? 0 : 4
                             color: sel ? Qt.alpha(menu.theme.accent, 0.2)
-                                 : tArea.containsMouse ? menu.theme.menuHover : menu.theme.graphBg
+                                 : tArea.containsMouse || tierBtn.activeFocus ? menu.theme.menuHover : menu.theme.graphBg
                             border.width: 1
-                            border.color: sel ? menu.theme.accent : menu.theme.menuBorder
+                            border.color: sel || tierBtn.activeFocus ? menu.theme.accent : menu.theme.menuBorder
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: tierBtn.modelData.label
+                            Keys.onReturnPressed: event => {
+                                if (menu.sc3 && menu.sc3.setWriteTier) menu.sc3.setWriteTier(tierBtn.modelData.id);
+                                event.accepted = true;
+                            }
+                            Keys.onSpacePressed: event => {
+                                if (menu.sc3 && menu.sc3.setWriteTier) menu.sc3.setWriteTier(tierBtn.modelData.id);
+                                event.accepted = true;
+                            }
                             Text {
                                 anchors.centerIn: parent
                                 text: parent.modelData.label
@@ -200,6 +217,7 @@ Item {
                     Repeater {
                         model: ["ru", "en"]
                         delegate: Rectangle {
+                            id: langBtn
                             required property string modelData
                             readonly property bool sel: menu.lang === modelData
                             objectName: "langBtn-" + modelData
@@ -207,9 +225,20 @@ Item {
                             height: 24
                             radius: menu.theme.uiRadius === 0 ? 0 : 4
                             color: sel ? Qt.alpha(menu.theme.accent, 0.2)
-                                 : lArea.containsMouse ? menu.theme.menuHover : menu.theme.graphBg
+                                 : lArea.containsMouse || langBtn.activeFocus ? menu.theme.menuHover : menu.theme.graphBg
                             border.width: 1
-                            border.color: sel ? menu.theme.accent : menu.theme.menuBorder
+                            border.color: sel || langBtn.activeFocus ? menu.theme.accent : menu.theme.menuBorder
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: langBtn.modelData.toUpperCase()
+                            Keys.onReturnPressed: event => {
+                                if (menu.sc3 && menu.sc3.setLanguage) menu.sc3.setLanguage(langBtn.modelData);
+                                event.accepted = true;
+                            }
+                            Keys.onSpacePressed: event => {
+                                if (menu.sc3 && menu.sc3.setLanguage) menu.sc3.setLanguage(langBtn.modelData);
+                                event.accepted = true;
+                            }
                             Text {
                                 anchors.centerIn: parent
                                 text: parent.modelData.toUpperCase()
@@ -237,15 +266,23 @@ Item {
 
             // "All settings..." button
             Rectangle {
+                id: allSettingsBtn
                 objectName: "allSettingsBtn"
                 width: list.width
                 height: 36
                 radius: menu.theme.uiRadius
-                color: allArea.containsMouse ? menu.theme.menuHover : "transparent"
+                color: allArea.containsMouse || allSettingsBtn.activeFocus ? menu.theme.menuHover : "transparent"
+                border.width: allSettingsBtn.activeFocus ? 1 : 0
+                border.color: menu.theme.accent
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: menu.t("settings.all_settings", "Все настройки…")
+                Keys.onReturnPressed: event => { menu.openDialog(); event.accepted = true; }
+                Keys.onSpacePressed: event => { menu.openDialog(); event.accepted = true; }
                 Text {
                     x: 10
                     anchors.verticalCenter: parent.verticalCenter
-                    text: menu.sc3.lang === "en" ? "All settings…" : "Все настройки…"
+                    text: menu.t("settings.all_settings", "Все настройки…")
                     color: menu.theme.accent
                     font.family: menu.theme.fontUi
                     font.pixelSize: menu.ts

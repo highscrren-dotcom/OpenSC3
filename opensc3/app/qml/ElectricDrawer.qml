@@ -22,11 +22,13 @@ Drawer {
     // Physical chassis silkscreen labels kept English (BRIEF.md #10).
     readonly property var notes: ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
     readonly property var noteWriteCodes: ["C", "d", "D", "e", "E", "F", "g", "G", "a", "A", "b", "B"]
-    readonly property var noteNames: ["до", "ре-бемоль", "ре", "ми-бемоль", "ми", "фа",
-                                      "соль-бемоль", "соль", "ля-бемоль", "ля", "си-бемоль", "си"]
+    function noteName(idx) {
+        if (idx < 0 || idx >= notes.length) return "";
+        return t("electric.note_name." + idx, notes[idx]);
+    }
     readonly property var scales: ({
-        major: { steps: [0, 2, 4, 5, 7, 9, 11], name: t("electric.scale.major", "мажор"), of: "мажора" },
-        minor: { steps: [0, 2, 3, 5, 7, 8, 10], name: t("electric.scale.minor", "минор"), of: "минора" },
+        major: { steps: [0, 2, 4, 5, 7, 9, 11], name: t("electric.scale.major", "мажор"), of: t("electric.scale.major_of", "мажора") },
+        minor: { steps: [0, 2, 3, 5, 7, 8, 10], name: t("electric.scale.minor", "минор"), of: t("electric.scale.minor_of", "минора") },
         chromatic: { steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], name: t("electric.scale.chromatic", "все 12 нот"), of: "" }
     })
 
@@ -43,14 +45,23 @@ Drawer {
     readonly property string activeScale: autotune && scales[autotune.scale] ? autotune.scale : (chromaticOn ? "chromatic" : "major")
     readonly property string activeSnap: autotune && autotune.snap ? autotune.snap : "n"
     readonly property int activeAccuracy: autotune && autotune.accuracy !== undefined ? Number(autotune.accuracy) : 8
+    property bool _wasConnected: false
 
-    note: drawer.sc3.lang === "en"
-          ? "~93% DSP load · verify panel-vs-SDK note mapping off-air"
-          : "Нагрузка DSP ~93 % · сверка нот панели и SDK вне эфира"
+    note: drawer.t("electric.note", "Нагрузка DSP ~93 % · сверка нот панели и SDK вне эфира")
 
     Component.onCompleted: {
-        if (sc3 && sc3.requestSectionNodes && (!autotune || autotune.keyCode === undefined))
+        drawer._wasConnected = !!(sc3 && sc3.connected);
+        if (drawer._wasConnected && sc3 && sc3.requestSectionNodes && (!autotune || autotune.keyCode === undefined))
             sc3.requestSectionNodes("electric");
+    }
+    Connections {
+        target: drawer.sc3
+        function onConnectedChanged() {
+            const now = !!drawer.sc3.connected;
+            if (now && !drawer._wasConnected && drawer.sc3.requestSectionNodes)
+                drawer.sc3.requestSectionNodes("electric");
+            drawer._wasConnected = now;
+        }
     }
 
     function sendPatch(changes) {
@@ -64,24 +75,26 @@ Drawer {
         return keyIndex >= 0 && sc.steps.indexOf((i - keyIndex + 12) % 12) >= 0;
     }
     function keyLine() {
-        if (chromaticOn) return t("electric.scale.chromatic", "хроматический");
+        if (chromaticOn)
+            return t("electric.key_sdk_tag", "{label} · SDK {sdk}")
+                .replace("{label}", t("electric.scale.chromatic", "хроматический"))
+                .replace("{sdk}", "X");
         const sc = scaleOf();
         if (keyIndex < 0) return "";
-        return drawer.sc3.lang === "en" ? (notes[keyIndex] + " " + sc.name) : (noteNames[keyIndex] + " " + sc.name);
+        return t("electric.key_sdk_tag", "{label} · SDK {sdk}")
+            .replace("{label}", noteName(keyIndex) + " " + sc.name)
+            .replace("{sdk}", noteWriteCodes[keyIndex]);
     }
     function scaleLine() {
-        if (chromaticOn) {
-            return drawer.sc3.lang === "en"
-                   ? "Pulls pitch toward all 12 chromatic notes."
-                   : "Голос подтягивается к ближайшей из 12 нот.";
-        }
-        if (keyIndex < 0) {
+        if (chromaticOn)
+            return t("electric.scale_line_chromatic", "Голос подтягивается к ближайшей из 12 нот.");
+        if (keyIndex < 0)
             return keyOff ? t("electric.off", "ELECTRIC выключен") : t("electric.unknown", "Тональность неизвестна");
-        }
         const sc = scaleOf();
-        return drawer.sc3.lang === "en"
-               ? ("Pulling pitch to " + notes[keyIndex] + " " + sc.name)
-               : ("Голос подтягивается к нотам " + noteNames[keyIndex] + " " + sc.of + ".");
+        return t("electric.scale_line_note", "Голос подтягивается к нотам {key} {scale} (SDK {sdk}).")
+            .replace("{key}", noteName(keyIndex))
+            .replace("{scale}", sc.of || sc.name)
+            .replace("{sdk}", noteWriteCodes[keyIndex]);
     }
     readonly property string keyPending: !autotune ? t("common.later", "Загрузка…")
                                        : keyOff ? t("electric.off", "ELECTRIC выключен")
@@ -151,8 +164,20 @@ Drawer {
                                  : noteArea.containsMouse && drawer.isFull ? drawer.theme.menuHover
                                  : out ? drawer.theme.drawerCard : drawer.theme.graphBg
                             border.width: 1
-                            border.color: sel ? drawer.theme.accentLight
+                            border.color: note.activeFocus ? drawer.theme.accent
+                                        : sel ? drawer.theme.accentLight
                                         : inKey ? drawer.theme.drawerDim : drawer.theme.drawerCardEdge
+                            activeFocusOnTab: drawer.isFull
+                            Accessible.role: Accessible.Button
+                            Accessible.name: drawer.notes[note.index] + " (SDK " + drawer.noteWriteCodes[note.index] + ")"
+                            Keys.onReturnPressed: event => {
+                                if (drawer.isFull) drawer.sendPatch([["autotune.key", drawer.noteWriteCodes[note.index]], ["autotune.on", "on"]]);
+                                event.accepted = true;
+                            }
+                            Keys.onSpacePressed: event => {
+                                if (drawer.isFull) drawer.sendPatch([["autotune.key", drawer.noteWriteCodes[note.index]], ["autotune.on", "on"]]);
+                                event.accepted = true;
+                            }
                             Text {
                                 anchors.centerIn: parent
                                 text: drawer.notes[note.index]
@@ -206,8 +231,19 @@ Drawer {
                     radius: drawer.theme.uiRadius === 0 ? 0 : 5
                     color: drawer.chromaticOn ? Qt.alpha(drawer.theme.accent, 0.22)
                          : chromArea.containsMouse && drawer.isFull ? drawer.theme.menuHover : drawer.theme.graphBg
-                    border.width: drawer.chromaticOn ? 1.5 : 1
-                    border.color: drawer.chromaticOn ? drawer.theme.accent : Qt.alpha(drawer.theme.accent, 0.5)
+                    border.width: drawer.chromaticOn || activeFocus ? 1.5 : 1
+                    border.color: drawer.chromaticOn || activeFocus ? drawer.theme.accent : Qt.alpha(drawer.theme.accent, 0.5)
+                    activeFocusOnTab: drawer.isFull
+                    Accessible.role: Accessible.Button
+                    Accessible.name: drawer.t("electric.key.X", "X · Хроматический")
+                    Keys.onReturnPressed: event => {
+                        if (drawer.isFull) drawer.sendPatch([["autotune.key", "X"], ["autotune.on", "on"]]);
+                        event.accepted = true;
+                    }
+                    Keys.onSpacePressed: event => {
+                        if (drawer.isFull) drawer.sendPatch([["autotune.key", "X"], ["autotune.on", "on"]]);
+                        event.accepted = true;
+                    }
                     Text {
                         anchors.centerIn: parent
                         text: drawer.t("electric.key.X", "X · Хроматический")
@@ -244,20 +280,32 @@ Drawer {
                     height: 32
                     Repeater {
                         model: [
-                            { code: "n", label: drawer.sc3.lang === "en" ? "Nearest (n)" : "Ближ. (n)" },
-                            { code: "u", label: drawer.sc3.lang === "en" ? "Up (u)" : "Вверх (u)" },
-                            { code: "l", label: drawer.sc3.lang === "en" ? "Down (l)" : "Вниз (l)" }
+                            { code: "n", label: drawer.t("electric.snap_short.n", "Ближ. (n)") },
+                            { code: "u", label: drawer.t("electric.snap_short.u", "Вверх (u)") },
+                            { code: "l", label: drawer.t("electric.snap_short.l", "Вниз (l)") }
                         ]
                         delegate: Rectangle {
+                            id: snapBtn
                             required property var modelData
                             readonly property bool on: modelData.code === drawer.activeSnap
                             width: seg.width / 3
                             height: seg.height
                             color: on ? Qt.alpha(drawer.theme.accent, 0.16)
-                                 : snapArea.containsMouse && drawer.isFull ? drawer.theme.menuHover
+                                 : (snapArea.containsMouse || snapBtn.activeFocus) && drawer.isFull ? drawer.theme.menuHover
                                  : drawer.theme.graphBg
                             border.width: 1
-                            border.color: on ? drawer.theme.accent : drawer.theme.drawerCardEdge
+                            border.color: on || snapBtn.activeFocus ? drawer.theme.accent : drawer.theme.drawerCardEdge
+                            activeFocusOnTab: drawer.isFull
+                            Accessible.role: Accessible.Button
+                            Accessible.name: snapBtn.modelData.label
+                            Keys.onReturnPressed: event => {
+                                if (drawer.isFull) drawer.sendPatch([["autotune.snap", snapBtn.modelData.code]]);
+                                event.accepted = true;
+                            }
+                            Keys.onSpacePressed: event => {
+                                if (drawer.isFull) drawer.sendPatch([["autotune.snap", snapBtn.modelData.code]]);
+                                event.accepted = true;
+                            }
                             Text {
                                 anchors.centerIn: parent
                                 text: parent.modelData.label
@@ -359,9 +407,7 @@ Drawer {
                     y: 38
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: drawer.sc3.lang === "en"
-                          ? "Higher accuracy pulls harder toward target notes."
-                          : "Чем выше точность, тем жёстче привязка к нотам."
+                    text: drawer.t("electric.accuracy_desc", "Чем выше точность, тем жёстче привязка к нотам.")
                     font.pixelSize: drawer.ts - 2
                     lineHeight: 1.15
                 }
@@ -392,9 +438,7 @@ Drawer {
                     y: parent.height - implicitHeight
                     width: parent.width
                     wrapMode: Text.WordWrap
-                    text: drawer.sc3.lang === "en"
-                          ? "AutoTune uses ~93% DSP CPU and disables Pitch/VC."
-                          : "Автотюн занимает ~93 % CPU DSP и отключает Pitch/VC."
+                    text: drawer.t("electric.cpu_warning", "Автотюн занимает ~93 % CPU DSP и отключает Pitch/VC.")
                     color: drawer.theme.accent
                     opacity: 0.85
                     font.family: drawer.theme.fontUi
@@ -410,7 +454,7 @@ Drawer {
             theme: drawer.theme
             width: cards.inner * 0.34
             height: cards.height
-            title: drawer.sc3.lang === "en" ? "Response preview" : "Как это звучит"
+            title: drawer.t("electric.preview_title", "Как это звучит")
             ready: drawer.autotune !== null && (drawer.keyIndex >= 0 || drawer.chromaticOn)
             pendingText: drawer.keyPending
 
@@ -536,18 +580,18 @@ Drawer {
                         Row {
                             spacing: 5
                             Rectangle { width: 14; height: 2; y: 6; color: drawer.theme.drawerDim }
-                            Label { text: drawer.sc3.lang === "en" ? "sung" : "как спето"; font.pixelSize: 11 }
+                            Label { text: drawer.t("electric.legend_sung", "как спето"); font.pixelSize: 11 }
                         }
                         Row {
                             spacing: 5
                             Rectangle { width: 14; height: 2; y: 6; color: drawer.theme.graphCurve }
-                            Label { text: drawer.sc3.lang === "en" ? "corrected" : "после автотюна"; font.pixelSize: 11 }
+                            Label { text: drawer.t("electric.legend_corrected", "после автотюна"); font.pixelSize: 11 }
                         }
                     }
                     Label {
                         anchors.right: parent.right
                         y: plot.ph + 2
-                        text: drawer.sc3.lang === "en" ? "2 s" : "2 с"
+                        text: drawer.t("electric.legend_2s", "2 с")
                         font.pixelSize: 11
                     }
                 }

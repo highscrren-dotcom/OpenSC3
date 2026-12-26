@@ -16,9 +16,35 @@ Rectangle {
     property bool settingsOpen: false    // the header gear's menu (write fuse)
     property bool profileManagerOpen: false
     property bool settingsDialogOpen: false
+    property bool focusSaveProfile: false
+    property bool hoistDialogs: false    // true when Main.qml hoists modal dialogs above Header/zoom
     property int forcedProfileHover: -1  // mock-ups: profile menu row drawn as hovered
     property bool showHeader: true       // false when Main.qml pins Header outside Flickable
     readonly property Tokens theme: tokens
+
+    onProfileManagerOpenChanged: {
+        if (profileManagerOpen) {
+            profileOpen = false;
+            settingsOpen = false;
+            settingsDialogOpen = false;
+        } else {
+            focusSaveProfile = false;
+        }
+    }
+    onSettingsDialogOpenChanged: {
+        if (settingsDialogOpen) {
+            profileOpen = false;
+            settingsOpen = false;
+            profileManagerOpen = false;
+        }
+    }
+
+    readonly property bool driftShown: win.showHeader && win.sc3.drift === true
+    readonly property real driftOffset: driftShown ? 40 : 0
+    readonly property string noteText: String(win.sc3.acpNote || "")
+    readonly property bool stickyUndoNote: win.sc3.link === "connected"
+        && (noteText.indexOf("вернуть после эфира") >= 0
+            || noteText.toLowerCase().indexOf("sc3 undo") >= 0)
 
     // Section whose drawer is on screen: kept while the drawer slides back in.
     property string lastSection: ""
@@ -141,7 +167,7 @@ Rectangle {
         forcedTip: win.forcedTip
         forcedFocus: win.forcedFocus
         x: win.margin
-        y: (win.showHeader ? tokens.headerHeight : 0) + 28
+        y: (win.showHeader ? tokens.headerHeight : 0) + win.driftOffset + 28
         width: win.width - 2 * win.margin
         opacity: win.sc3.connected ? 1 : 0.4
         enabled: win.sc3.connected
@@ -176,15 +202,128 @@ Rectangle {
     })
     Notice {
         readonly property var info: win.notices[win.sc3.link]
-        visible: info !== undefined
+        readonly property bool isSticky: info === undefined && win.stickyUndoNote
+        readonly property bool writable: (win.sc3.writeTier || "off") !== "off"
+        visible: info !== undefined || isSticky
         theme: tokens
         width: 500
         x: panel.x + (panel.width - width) / 2
         y: panel.y + panel.height * 0.42 - height / 2
-        title: info ? info.title : ""
-        text: !info ? "" : win.sc3.link === "error" && win.sc3.acpNote !== ""
-              ? info.text + win.t("notice.reason", "\nПричина: {reason}").replace("{reason}", win.sc3.acpNote)
+        closable: isSticky
+        closeLabel: win.t("common.close", "Закрыть")
+        showAction: isSticky && !!win.sc3.canUndo
+        actionText: win.t("profile.undo", "Вернуть как было")
+        actionEnabled: win.sc3.connected && !win.sc3.frozen && writable
+        title: info ? info.title : (isSticky ? win.t("notice.sticky_undo.title", "Незавершённая запись") : "")
+        text: isSticky ? win.noteText
+            : !info ? "" : win.sc3.link === "error" && win.noteText !== ""
+              ? info.text + win.t("notice.reason", "\nПричина: {reason}").replace("{reason}", win.noteText)
               : info.text
+        onCloseClicked: if (win.sc3 && win.sc3.clearNote) win.sc3.clearNote()
+        onActionClicked: if (win.sc3 && win.sc3.applyProfile) win.sc3.applyProfile("undo")
+    }
+
+    // Dismissible drift banner for standalone Sc3Window (Main.qml pins its own under Header).
+    Rectangle {
+        id: standaloneDriftBanner
+        objectName: win.hoistDialogs ? "" : "driftBanner"
+        visible: win.driftShown
+        z: 4
+        x: 0
+        y: tokens.headerHeight
+        width: win.width
+        height: 40
+        color: Qt.alpha(tokens.accent, 0.16)
+        border.width: 0
+        readonly property string driftProf: String(win.sc3.driftProfile || "")
+        readonly property bool canRestore: driftProf !== "" && win.sc3.connected && !win.sc3.frozen && (win.sc3.writeTier || "off") !== "off"
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.alpha(tokens.accent, 0.55) }
+        Text {
+            x: 24
+            anchors.verticalCenter: parent.verticalCenter
+            text: win.t("drift.banner", "Кнопка корпуса изменила DSP")
+                + (standaloneDriftBanner.driftProf !== "" ? " (" + standaloneDriftBanner.driftProf + ")" : "")
+            color: tokens.headerText
+            font.family: tokens.fontUi
+            font.pixelSize: tokens.uiTextSize
+            font.bold: true
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 24
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+            Rectangle {
+                id: sdRestoreBtn
+                objectName: win.hoistDialogs ? "" : "driftRestoreBtn"
+                visible: standaloneDriftBanner.driftProf !== ""
+                width: sdRestoreTxt.implicitWidth + 20
+                height: 26
+                radius: tokens.uiRadius === 0 ? 0 : 4
+                opacity: standaloneDriftBanner.canRestore ? 1 : 0.45
+                color: Qt.alpha(tokens.accent, sdRestoreArea.containsMouse && standaloneDriftBanner.canRestore ? 0.32 : 0.2)
+                border.width: 1
+                border.color: tokens.accent
+                activeFocusOnTab: visible && standaloneDriftBanner.canRestore
+                Accessible.role: Accessible.Button
+                Accessible.name: sdRestoreTxt.text
+                Keys.onReturnPressed: event => {
+                    if (standaloneDriftBanner.canRestore && win.sc3.applyProfile) win.sc3.applyProfile(standaloneDriftBanner.driftProf);
+                    event.accepted = true;
+                }
+                Keys.onSpacePressed: event => {
+                    if (standaloneDriftBanner.canRestore && win.sc3.applyProfile) win.sc3.applyProfile(standaloneDriftBanner.driftProf);
+                    event.accepted = true;
+                }
+                Text {
+                    id: sdRestoreTxt
+                    anchors.centerIn: parent
+                    text: win.t("drift.restore", "Вернуть {profile}").replace("{profile}", standaloneDriftBanner.driftProf)
+                    color: tokens.accent
+                    font.family: tokens.fontUi
+                    font.pixelSize: tokens.uiTextSize - 1
+                    font.bold: true
+                }
+                MouseArea {
+                    id: sdRestoreArea
+                    anchors.fill: parent
+                    enabled: standaloneDriftBanner.canRestore
+                    hoverEnabled: true
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: if (win.sc3.applyProfile) win.sc3.applyProfile(standaloneDriftBanner.driftProf)
+                }
+            }
+            Rectangle {
+                id: sdDismissBtn
+                objectName: win.hoistDialogs ? "" : "driftDismissBtn"
+                width: sdDismissTxt.implicitWidth + 20
+                height: 26
+                radius: tokens.uiRadius === 0 ? 0 : 4
+                color: sdDismissArea.containsMouse || sdDismissBtn.activeFocus ? tokens.menuHover : tokens.headerChip
+                border.width: 1
+                border.color: sdDismissBtn.activeFocus ? tokens.accent : tokens.menuBorder
+                activeFocusOnTab: visible
+                Accessible.role: Accessible.Button
+                Accessible.name: sdDismissTxt.text
+                Keys.onReturnPressed: event => { if (win.sc3.dismissDrift) win.sc3.dismissDrift(); event.accepted = true; }
+                Keys.onSpacePressed: event => { if (win.sc3.dismissDrift) win.sc3.dismissDrift(); event.accepted = true; }
+                Text {
+                    id: sdDismissTxt
+                    anchors.centerIn: parent
+                    text: win.t("drift.dismiss", "Скрыть")
+                    color: tokens.headerText
+                    font.family: tokens.fontUi
+                    font.pixelSize: tokens.uiTextSize - 1
+                }
+                MouseArea {
+                    id: sdDismissArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: if (win.sc3.dismissDrift) win.sc3.dismissDrift()
+                }
+            }
+        }
     }
 
     Loader {
@@ -213,6 +352,14 @@ Rectangle {
                 win.profileOpen = false;
                 win.settingsOpen = false;
                 win.settingsDialogOpen = false;
+                win.focusSaveProfile = false;
+                win.profileManagerOpen = true;
+            }
+            onOpenSaveProfile: {
+                win.profileOpen = false;
+                win.settingsOpen = false;
+                win.settingsDialogOpen = false;
+                win.focusSaveProfile = true;
                 win.profileManagerOpen = true;
             }
             onOpenSettingsDialog: {
@@ -235,27 +382,37 @@ Rectangle {
         }
     }
 
-    // Modal dialogs inside Sc3Window (z: 10, blocking backdrop).
-    ProfileManagerDialog {
-        id: profileManagerDialog
-        objectName: "profileManagerDialog"
+    // Modal dialogs hosted inside Sc3Window when standalone (Main.qml hoists them above Header/zoom).
+    Loader {
         z: 10
         anchors.fill: parent
-        visible: win.profileManagerOpen
-        theme: tokens
-        sc3: win.sc3
-        onCloseRequested: win.profileManagerOpen = false
+        active: !win.hoistDialogs
+        sourceComponent: ProfileManagerDialog {
+            objectName: "profileManagerDialog"
+            anchors.fill: parent
+            visible: win.profileManagerOpen
+            theme: tokens
+            sc3: win.sc3
+            focusSaveProfile: win.focusSaveProfile
+            onCloseRequested: {
+                win.profileManagerOpen = false;
+                win.focusSaveProfile = false;
+            }
+        }
     }
 
-    SettingsDialog {
-        id: settingsDialog
-        objectName: "settingsDialog"
+    Loader {
         z: 10
         anchors.fill: parent
-        visible: win.settingsDialogOpen
-        theme: tokens
-        sc3: win.sc3
-        onCloseRequested: win.settingsDialogOpen = false
+        active: !win.hoistDialogs
+        sourceComponent: SettingsDialog {
+            objectName: "settingsDialog"
+            anchors.fill: parent
+            visible: win.settingsDialogOpen
+            theme: tokens
+            sc3: win.sc3
+            onCloseRequested: win.settingsDialogOpen = false
+        }
     }
 
     Keys.onEscapePressed: event => {

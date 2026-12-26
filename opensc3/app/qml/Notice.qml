@@ -8,6 +8,13 @@ Item {
     property string text: ""
     property string iconPath: Icons.usbPlug
     property color tone: theme.warn
+    property bool closable: false
+    property string closeLabel: "Закрыть"
+    property bool showAction: false
+    property string actionText: ""
+    property bool actionEnabled: true
+    signal closeClicked()
+    signal actionClicked()
     readonly property real ts: theme.uiTextSize
 
     implicitWidth: 460
@@ -46,6 +53,41 @@ Item {
             color: notice.tone
         }
 
+        Rectangle {
+            id: closeBtn
+            objectName: "noticeCloseBtn"
+            visible: notice.closable
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: 10
+            anchors.rightMargin: 10
+            width: 26
+            height: 26
+            radius: 4
+            color: closeArea.containsMouse || closeBtn.activeFocus ? notice.theme.menuHover : "transparent"
+            border.width: closeBtn.activeFocus ? 1 : 0
+            border.color: notice.theme.accent
+            activeFocusOnTab: notice.closable
+            Accessible.role: Accessible.Button
+            Accessible.name: notice.closeLabel
+            Keys.onReturnPressed: event => { notice.closeClicked(); event.accepted = true; }
+            Keys.onSpacePressed: event => { notice.closeClicked(); event.accepted = true; }
+            Text {
+                anchors.centerIn: parent
+                text: "×"
+                color: notice.theme.menuDim
+                font.family: notice.theme.fontUi
+                font.pixelSize: notice.ts + 3
+            }
+            MouseArea {
+                id: closeArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: notice.closeClicked()
+            }
+        }
+
         Row {
             id: content
             x: 26
@@ -66,7 +108,7 @@ Item {
             }
             Column {
                 spacing: 7
-                width: notice.width - 26 - 44 - 18 - 26
+                width: notice.width - 26 - 44 - 18 - (notice.closable ? 44 : 26)
                 Text {
                     width: parent.width
                     text: notice.title
@@ -84,6 +126,46 @@ Item {
                     color: notice.theme.menuDim
                     font.family: notice.theme.fontUi
                     font.pixelSize: notice.ts
+                }
+                Rectangle {
+                    id: actionBtn
+                    objectName: "noticeActionBtn"
+                    visible: notice.showAction && notice.actionText !== ""
+                    width: actionLbl.implicitWidth + 22
+                    height: 28
+                    radius: notice.theme.uiRadius === 0 ? 0 : 5
+                    opacity: notice.actionEnabled ? 1 : 0.45
+                    color: Qt.alpha(notice.theme.accent, actionArea.containsMouse && notice.actionEnabled ? 0.28 : 0.16)
+                    border.width: 1
+                    border.color: notice.theme.accent
+                    activeFocusOnTab: visible && notice.actionEnabled
+                    Accessible.role: Accessible.Button
+                    Accessible.name: notice.actionText
+                    Keys.onReturnPressed: event => {
+                        if (notice.actionEnabled) notice.actionClicked();
+                        event.accepted = true;
+                    }
+                    Keys.onSpacePressed: event => {
+                        if (notice.actionEnabled) notice.actionClicked();
+                        event.accepted = true;
+                    }
+                    Text {
+                        id: actionLbl
+                        anchors.centerIn: parent
+                        text: notice.actionText
+                        color: notice.theme.accent
+                        font.family: notice.theme.fontUi
+                        font.pixelSize: notice.ts - 1
+                        font.bold: true
+                    }
+                    MouseArea {
+                        id: actionArea
+                        anchors.fill: parent
+                        enabled: notice.actionEnabled
+                        hoverEnabled: true
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: notice.actionClicked()
+                    }
                 }
             }
         }
