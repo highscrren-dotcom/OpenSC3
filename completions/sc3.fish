@@ -15,8 +15,8 @@ set -l sc3_cfg_keys \
     pipewire.companion_filter_node pipewire.warn_double_processing \
     ui.language ui.close_to_tray
 
-set -l sc3_profile_actions list show diff apply save delete duplicate export import
-set -l sc3_voice_actions list show apply save delete duplicate
+set -l sc3_profile_actions list show diff apply save delete duplicate rename export import
+set -l sc3_voice_actions list show apply save delete duplicate rename export import
 set -l sc3_config_actions path get set reset
 set -l sc3_daemon_actions run status refresh cancel section
 set -l sc3_factory_actions status capture import
@@ -45,7 +45,9 @@ complete -c sc3 -n "not __fish_seen_subcommand_from $sc3_cmds" -a install -d 'У
 complete -c sc3 -n "not __fish_seen_subcommand_from $sc3_cmds" -a uninstall -d 'Удалить установленные файлы по манифесту'
 
 # Общие флаги
-complete -c sc3 -n "__fish_seen_subcommand_from status live params" -l json -d 'Вывод в JSON'
+complete -c sc3 -n "__fish_seen_subcommand_from doctor status live params" -l json -d 'Вывод в JSON'
+complete -c sc3 -n "__fish_seen_subcommand_from doctor" -l report -d 'Обезличенный пакет отчёта об ошибке'
+complete -c sc3 -n "__fish_seen_subcommand_from doctor" -s o -l output -rF -d 'Файл вывода отчёта'
 complete -c sc3 -n "__fish_seen_subcommand_from status state config set profile undo ab voice electric" -l direct -d 'В обход sc3d'
 complete -c sc3 -n "__fish_seen_subcommand_from set undo ab electric" -l dry-run -d 'Только план и кадры'
 complete -c sc3 -n "__fish_seen_subcommand_from set undo ab electric" -l write -d 'Отправить в SC3 (вне эфира)'
@@ -59,11 +61,11 @@ complete -c sc3 -n "__fish_seen_subcommand_from config" -l socket -rF -d 'Пут
 
 # profile
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and not __fish_seen_subcommand_from $sc3_profile_actions" -a "$sc3_profile_actions"
-complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from show diff apply delete duplicate export" -a "$sc3_profiles"
+complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from show diff apply delete duplicate rename export" -a "$sc3_profiles"
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from apply" -l dry-run -d 'Только план и кадры'
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from apply" -l write -d 'Отправить в SC3 (вне эфира)'
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from diff apply save" -l from -rF -d 'Дамп JSON'
-complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from duplicate" -l title -r -d 'Заголовок копии'
+complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from duplicate rename" -l title -r -d 'Новый заголовок'
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from import" -l slug -r -d 'Имя (slug) профиля'
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from export" -s o -l output -rF -d 'Файл вывода'
 complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcommand_from import" -F
@@ -71,6 +73,8 @@ complete -c sc3 -n "__fish_seen_subcommand_from profile; and __fish_seen_subcomm
 # set / undo / dump
 complete -c sc3 -n "__fish_seen_subcommand_from set" -l from -rF -d 'Дамп JSON для сухого прогона'
 complete -c sc3 -n "__fish_seen_subcommand_from undo" -l list -d 'Показать последние сеансы журнала'
+complete -c sc3 -n "__fish_seen_subcommand_from undo" -l limit -r -d 'Сколько последних сеансов показать'
+complete -c sc3 -n "__fish_seen_subcommand_from undo" -l json -d 'Вывести историю в JSON (с --list)'
 complete -c sc3 -n "__fish_seen_subcommand_from dump" -s o -l output -rF -d 'Файл вывода'
 
 # daemon
@@ -97,11 +101,14 @@ complete -c sc3 -n "__fish_seen_subcommand_from watch" -l socket -rF -d 'Пут�
 
 # voice
 complete -c sc3 -n "__fish_seen_subcommand_from voice; and not __fish_seen_subcommand_from $sc3_voice_actions" -a "$sc3_voice_actions"
-complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from show apply delete duplicate" -a "$sc3_voices"
+complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from show apply delete duplicate rename export" -a "$sc3_voices"
 complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from apply" -l dry-run -d 'Только план и кадры'
 complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from apply" -l write -d 'Отправить в SC3 (вне эфира)'
 complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from save" -l from -rF -d 'Дамп JSON'
-complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from duplicate" -l title -r -d 'Заголовок копии'
+complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from duplicate rename" -l title -r -d 'Новый заголовок'
+complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from import" -l slug -r -d 'Имя (slug) голоса'
+complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from export" -s o -l output -rF -d 'Файл вывода'
+complete -c sc3 -n "__fish_seen_subcommand_from voice; and __fish_seen_subcommand_from import" -F
 
 # electric
 complete -c sc3 -n "__fish_seen_subcommand_from electric" -a "$sc3_keys"

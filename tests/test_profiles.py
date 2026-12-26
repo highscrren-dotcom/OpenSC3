@@ -276,6 +276,229 @@ class SnapshotConversion(unittest.TestCase):
         voice_snap = PR.snapshot_to_profile("voice-1", "Voice", nodes, kind="voice")
         self.assertEqual(voice_snap.items, ())
 
+    def test_snapshot_tiers_and_drc_group_params(self):
+        nodes = _sample_nodes()
+        nodes[W.LINE_TRIM] = [1, 0, W.q12(-2.0)]
+        nodes[W.PITCH] = [1, -30]
+        nodes[W.DRC_MON] = [
+            1, 1000, 1,
+            717, 1024,          # q (offset 3, count 2)
+            -2000, -1850, -1200,  # threshold (offset 5, count 3)
+            2, 4, 8,            # ratio (offset 8, count 3)
+            5, 10, 20,          # attack (offset 11, count 3)
+            50, 100, 250,       # release (offset 14, count 3)
+            4096, W.q12(2.0),   # pregain (offset 17, count 2)
+        ]
+        safe_prof = PR.snapshot_to_profile("snap-safe", "Safe", nodes, tier="dsp_safe")
+        safe_keys = dict(safe_prof.items)
+        self.assertEqual(safe_keys["line.trim"], -2.0)
+        self.assertIn("mic.trim", safe_keys)
+        self.assertIn("eq.1.on", safe_keys)
+        self.assertIn("gate.on", safe_keys)
+        self.assertNotIn("pitch.on", safe_keys)
+        self.assertNotIn("drc_mon.q", safe_keys)
+
+        full_prof = PR.snapshot_to_profile("snap-full", "Full", nodes, tier="dsp_full")
+        full_keys = dict(full_prof.items)
+        self.assertEqual(full_keys["line.trim"], -2.0)
+        self.assertEqual(full_keys["pitch.on"], "on")
+        self.assertEqual(full_keys["pitch.semitones"], -3.0)
+        self.assertEqual(full_keys["drc_mon.q"], (717 / 1024, 1.0))
+        self.assertEqual(full_keys["drc_mon.threshold"], (-20.0, -18.5, -12.0))
+        self.assertEqual(full_keys["drc_mon.ratio"], (2, 4, 8))
+        self.assertEqual(full_keys["drc_mon.attack"], (5, 10, 20))
+        self.assertEqual(full_keys["drc_mon.release"], (50, 100, 250))
+        self.assertEqual(full_keys["drc_mon.pregain"], (0.0, 2.0))
+        self.assertTrue(all(r.same for r in PR.diff(full_prof, nodes)))
+
+        # Raw 0 in gain-unit GroupParam (drc_mon.pregain) cannot round-trip as finite dB and is skipped.
+        nodes_zero_gain = {W.DRC_MON: list(nodes[W.DRC_MON])}
+        nodes_zero_gain[W.DRC_MON][17] = 0
+        zero_prof = PR.snapshot_to_profile("snap-zero", "Zero", nodes_zero_gain, tier="dsp_full")
+        self.assertNotIn("drc_mon.pregain", dict(zero_prof.items))
+        self.assertIn("drc_mon.q", dict(zero_prof.items))
+
+
+class Milestone2ProfilesAndVoices(unittest.TestCase):
+    def test_group_param_toml_roundtrip_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "profiles"
+            prof = PR.Profile(
+                name="drc-custom",
+                title="DRC",
+                tier="dsp_full",
+                items=(
+                    ("drc_mon.q", [0.7, 1.0]),
+                    ("drc_mon.threshold", [-20, -18.5, -12]),
+                    ("drc_mon.ratio", (2, 4, 8)),
+                    ("drc_mon.attack", (5, 10, 20)),
+                    ("drc_mon.release", (50, 100, 250)),
+                    ("drc_mon.pregain", (0.0, 2.0)),
+                ),
+            )
+            text = PR.profile_to_toml(prof)
+            self.assertIn('"drc_mon.threshold" = [-20.0, -18.5, -12.0]', text)
+            self.assertIn('"drc_mon.ratio" = [2, 4, 8]', text)
+            PR.save_profile(prof, base_dir=base)
+            loaded = PR.load_profile("drc-custom", base_dir=base)
+            self.assertEqual(dict(loaded.items)["drc_mon.q"], (0.7, 1.0))
+            self.assertEqual(dict(loaded.items)["drc_mon.threshold"], (-20.0, -18.5, -12.0))
+            self.assertEqual(dict(loaded.items)["drc_mon.ratio"], (2, 4, 8))
+            self.assertTrue(PR.lines(loaded))
+            self.assertEqual(PR.diff(loaded, None)[0].now, "?")
+
+            for bad_items in (
+                (("drc_mon.q", []),),
+                (("drc_mon.q", [0.7]),),
+                (("drc_mon.q", [True, 1.0]),),
+                (("drc_mon.q", ["0.7", 1.0]),),
+                (("drc_mon.q", [float("nan"), 1.0]),),
+                (("drc_mon.q", 0.7),),
+                (("mic.trim", [1.0, 2.0]),),
+            ):
+                with self.subTest(bad_items=bad_items), self.assertRaises((ValueError, TypeError, W.WriteError)):
+                    PR.profile_to_toml(PR.Profile(name="bad", title="Bad", items=bad_items, tier="dsp_full"))
+
+    def test_voice_shadowing_rejected_and_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            voices = Path(tmp) / "voices"
+            voices.mkdir(mode=0o700)
+            shadow = voices / "robot.toml"
+            shadow.write_text(
+                'schema_version = 1\nname = "robot"\ntitle = "Shadow"\ntier = "dsp_full"\n[items]\n"vcpro.on" = "off"\n',
+                encoding="utf-8",
+            )
+            good = PR.Profile(name="my_robot", title="My", items=(("vcpro.on", "on"),), tier="dsp_full")
+            PR.save_profile(good, base_dir=voices, kind="voice")
+
+            with self.assertLogs("opensc3.profiles", level="WARNING"):
+                user_only = PR.list_profiles(base_dir=voices, kind="voice")
+            self.assertEqual([p.name for p in user_only], ["my_robot"])
+
+            with self.assertLogs("opensc3.profiles", level="WARNING"):
+                presets = PR.list_voice_presets(base_dir=voices)
+            robot_entries = [p for p in presets if p.name == "robot"]
+            self.assertEqual(robot_entries, [PR.VOICE_PRESETS["robot"]])
+
+            with self.assertLogs("opensc3.profiles", level="WARNING"):
+                errs = PR.list_profile_errors(base_dir=voices, kind="voice")
+            self.assertIn("robot.toml", errs)
+
+    def test_duplicate_clamps_long_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "profiles"
+            long_title = "А" * PR.MAX_TITLE_LEN
+            src = PR.Profile(name="long", title=long_title, items=(("mic.trim", 0),))
+            PR.save_profile(src, base_dir=base)
+            dup = PR.duplicate_profile("long", "long-copy", base_dir=base)
+            self.assertEqual(len(dup.title), PR.MAX_TITLE_LEN)
+            self.assertTrue(dup.title.endswith(" (копия)"))
+            self.assertEqual(dup.title, ("А" * (PR.MAX_TITLE_LEN - len(" (копия)"))) + " (копия)")
+
+            spaced = PR.Profile(name="spaced", title="Б" * 111 + "   В", items=(("mic.trim", 0),))
+            PR.save_profile(spaced, base_dir=base)
+            dup_s = PR.duplicate_profile("spaced", "spaced-copy", base_dir=base)
+            self.assertLessEqual(len(dup_s.title), PR.MAX_TITLE_LEN)
+            self.assertEqual(dup_s.title, "Б" * 111 + " (копия)")
+
+    def test_update_profile_metadata_and_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "profiles"
+            voices = Path(tmp) / "voices"
+            orig = PR.Profile(
+                name="alpha",
+                title="Альфа",
+                description="Исходное",
+                notes=("n1",),
+                items=(("mic.trim", 3.0),),
+                draft=True,
+                tier="dsp_safe",
+            )
+            PR.save_profile(orig, base_dir=base)
+
+            upd = PR.update_profile_metadata(
+                "alpha",
+                title="Альфа 2",
+                description="Новое описание",
+                notes=("a", "b"),
+                base_dir=base,
+            )
+            self.assertEqual(upd.title, "Альфа 2")
+            self.assertEqual(upd.description, "Новое описание")
+            self.assertEqual(upd.notes, ("a", "b"))
+            self.assertEqual(upd.items, orig.items)
+            self.assertTrue(upd.draft)
+            self.assertEqual(stat.S_IMODE((base / "alpha.toml").stat().st_mode), 0o600)
+            self.assertEqual(PR.load_profile("alpha", base_dir=base), upd)
+
+            partial = PR.update_profile_metadata("alpha", description="Только описание", base_dir=base)
+            self.assertEqual(partial.title, "Альфа 2")
+            self.assertEqual(partial.notes, ("a", "b"))
+            self.assertEqual(partial.description, "Только описание")
+
+            for bad_slug in ("podcast", "factory"):
+                with self.assertRaises(ValueError):
+                    PR.update_profile_metadata(bad_slug, title="X", base_dir=base)
+            with self.assertRaises(ValueError):
+                PR.update_profile_metadata("robot", title="X", base_dir=voices, kind="voice")
+            with self.assertRaises(ValueError):
+                PR.update_profile_metadata("alpha", title="   ", base_dir=base)
+            with self.assertRaises(ValueError):
+                PR.update_profile_metadata("alpha", title="x" * (PR.MAX_TITLE_LEN + 1), base_dir=base)
+            with self.assertRaises(TypeError):
+                PR.update_profile_metadata("alpha", notes="not-a-list", base_dir=base)
+            with self.assertRaises(FileNotFoundError):
+                PR.update_profile_metadata("missing", title="X", base_dir=base)
+
+            # Rename collisions & reserved rejections
+            other = PR.Profile(name="beta", title="Бета", items=(("mic.trim", 0),))
+            PR.save_profile(other, base_dir=base)
+            with self.assertRaises(FileExistsError):
+                PR.rename_profile("alpha", "beta", base_dir=base)
+            self.assertTrue((base / "alpha.toml").exists())
+            with self.assertRaises(ValueError):
+                PR.rename_profile("alpha", "alpha", base_dir=base)
+            with self.assertRaises(ValueError):
+                PR.rename_profile("podcast", "gamma", base_dir=base)
+            with self.assertRaises(ValueError):
+                PR.rename_profile("alpha", "clean", base_dir=base)
+            with self.assertRaises(ValueError):
+                PR.rename_profile("alpha", "gamma", new_title="   ", base_dir=base)
+            self.assertTrue((base / "alpha.toml").exists())
+            with self.assertRaises(FileNotFoundError):
+                PR.rename_profile("missing", "gamma", base_dir=base)
+
+            renamed = PR.rename_profile("alpha", "gamma", new_title="Гамма", base_dir=base)
+            self.assertEqual(renamed.name, "gamma")
+            self.assertEqual(renamed.title, "Гамма")
+            self.assertEqual(renamed.items, orig.items)
+            self.assertFalse((base / "alpha.toml").exists())
+            self.assertEqual(stat.S_IMODE((base / "gamma.toml").stat().st_mode), 0o600)
+            self.assertEqual(PR.load_profile("gamma", base_dir=base), renamed)
+
+            # Voice rename & reserved rejection
+            v = PR.Profile(name="v1", title="Голос 1", items=(("vcpro.on", "on"),), tier="dsp_full")
+            PR.save_profile(v, base_dir=voices, kind="voice")
+            with self.assertRaises(ValueError):
+                PR.rename_profile("robot", "v2", base_dir=voices, kind="voice")
+            with self.assertRaises(ValueError):
+                PR.rename_profile("v1", "robot", base_dir=voices, kind="voice")
+            v2 = PR.rename_profile("v1", "v2", base_dir=voices, kind="voice")
+            self.assertEqual(v2.name, "v2")
+            self.assertEqual(v2.title, "Голос 1")
+            self.assertFalse((voices / "v1.toml").exists())
+            self.assertTrue((voices / "v2.toml").exists())
+
+    def test_voice_presets_clear_spatial_fx(self):
+        for slug in ("clear", "male", "female", "robot", "monster", "baby", "elder"):
+            items = dict(PR.VOICE_PRESETS[slug].items)
+            with self.subTest(slug=slug):
+                self.assertEqual(items.get("reverb.on"), "off")
+                self.assertEqual(items.get("plate.on"), "off")
+                self.assertEqual(items.get("freqshift.on"), "off")
+        self.assertEqual(dict(PR.VOICE_PRESETS["hall"].items).get("plate.on"), "on")
+        self.assertEqual(dict(PR.VOICE_PRESETS["radio_fx"].items).get("freqshift.on"), "on")
+
 
 if __name__ == "__main__":
     unittest.main()

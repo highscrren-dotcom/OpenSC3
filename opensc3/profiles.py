@@ -29,7 +29,7 @@ MAX_DESCRIPTION_LEN = 500
 VALID_KINDS = ("profile", "voice")
 VALID_TIERS = ("dsp_safe", "dsp_full")
 VOICE_NODE_MIN, VOICE_NODE_MAX = 0x83, 0x8B
-_PROFILE_DEFAULT_ADDRS = (W.MIC_TRIM, W.VOICE_EQ, W.GATE)
+_PROFILE_DEFAULT_ADDRS = (W.MIC_TRIM, W.LINE_TRIM, W.VOICE_EQ, W.GATE)
 
 
 @dataclass(frozen=True)
@@ -193,6 +193,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Мужской",
             items=(
                 ("autotune.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("pitch.semitones", -3.0), ("pitch.on", "on"),
             ),
             draft=False,
@@ -205,6 +206,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Женский",
             items=(
                 ("autotune.on", "off"), ("vc.on", "off"), ("vcpro.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("pitch.semitones", 4.0), ("pitch.on", "on"),
             ),
             draft=False,
@@ -217,6 +219,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Робот",
             items=(
                 ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("vcpro.pitch", 100), ("vcpro.formant", 75), ("vcpro.on", "on"),
             ),
             draft=False,
@@ -229,6 +232,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Монстр",
             items=(
                 ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("vcpro.pitch", 70), ("vcpro.formant", 65), ("vcpro.on", "on"),
             ),
             draft=False,
@@ -241,6 +245,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Ребёнок",
             items=(
                 ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("vcpro.pitch", 145), ("vcpro.formant", 145), ("vcpro.on", "on"),
             ),
             draft=False,
@@ -253,6 +258,7 @@ VOICE_PRESETS: dict[str, Profile] = {
             title="Пожилой",
             items=(
                 ("autotune.on", "off"), ("pitch.on", "off"), ("vc.on", "off"), ("echo.on", "off"),
+                ("reverb.on", "off"), ("plate.on", "off"), ("freqshift.on", "off"),
                 ("vcpro.pitch", 88), ("vcpro.formant", 118), ("vcpro.on", "on"),
             ),
             draft=False,
@@ -382,10 +388,7 @@ def eq_enable_consistent(param: W.Param, raw: int, nodes: Mapping[int, Sequence[
     return W.EQ_FREQ[0] <= f0 <= W.EQ_FREQ[1] and W.EQ_Q[0] <= q <= W.EQ_Q[1]
 
 
-def raw_to_human_value(param: W.Param, raw: int) -> object | None:
-    """Сырое значение int16 → значение в человеческих единицах, принимаемое `write.target` без потери точности."""
-    if not isinstance(param, W.Param):
-        return None
+def _scalar_raw_to_human(param: W.AnyParam, raw: int) -> int | float | str | None:
     if isinstance(raw, bool) or not isinstance(raw, int):
         return None
     if not param.lo <= raw <= param.hi:
@@ -396,29 +399,55 @@ def raw_to_human_value(param: W.Param, raw: int) -> object | None:
         db = W.q12_db(raw)
         if not math.isfinite(db):
             return None
-        short = round(db, 1)
-        val: object = short if W.q12(short) == raw else round(db, 4)
-    elif param.unit == "eqgain":
-        val = raw / 256
-    elif param.unit == "cdb":
-        val = raw / 100
-    elif param.unit == "q":
-        val = raw / 1024
-    elif param.unit == "st10":
-        val = raw / 10
-    elif param.unit in ("hz", "ms", "xratio", "ratio", "pct", "int"):
-        val = raw
-    elif param.unit in ("atkey", "atsnap"):
+        short = float(round(db, 1))
+        return short if W.q12(short) == raw else float(round(db, 4))
+    if param.unit == "eqgain":
+        return raw / 256
+    if param.unit == "cdb":
+        return raw / 100
+    if param.unit == "q":
+        return raw / 1024
+    if param.unit == "st10":
+        return raw / 10
+    if param.unit in ("hz", "ms", "xratio", "ratio", "pct", "int"):
+        return raw
+    if param.unit in ("atkey", "atsnap"):
         if not 0 < raw < 128:
             return None
-        val = chr(raw)
-    elif param.unit == "on":
-        val = "on" if raw else "off"
-    elif param.unit == "eqtype":
+        return chr(raw)
+    if param.unit == "on":
+        return "on" if raw else "off"
+    if param.unit == "eqtype":
         if not 0 <= raw < len(EQ_TYPES):
             return None
-        val = EQ_TYPES[raw]
-    else:
+        return EQ_TYPES[raw]
+    return None
+
+
+def raw_to_human_value(param: W.AnyParam, raw: int | Sequence[int]) -> object | None:
+    """Сырое значение int16 (или кортеж для `GroupParam`) → человеческие единицы с точной обратимостью."""
+    if isinstance(param, W.GroupParam):
+        if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)) or len(raw) != param.count:
+            return None
+        converted: list[int | float] = []
+        for elem in raw:
+            hv = _scalar_raw_to_human(param, elem)
+            if isinstance(hv, bool) or not isinstance(hv, (int, float)):
+                return None
+            converted.append(hv)
+        if any(isinstance(x, float) for x in converted):
+            val: object = tuple(float(x) for x in converted)
+        else:
+            val = tuple(int(x) for x in converted)
+        try:
+            w = W.target(param.key, val)
+        except W.WriteError:
+            return None
+        return val if w.value == tuple(raw) else None
+    if not isinstance(param, W.Param):
+        return None
+    val = _scalar_raw_to_human(param, raw)
+    if val is None:
         return None
     try:
         w = W.target(param.key, val)
@@ -481,6 +510,20 @@ def _validate_items(items: Sequence[tuple[str, object]], *, validate: bool) -> l
             if validate:
                 W.target(key, value)
             norm_val = value
+        elif isinstance(value, (list, tuple)):
+            if not value:
+                raise ValueError(f"{key}: пустая последовательность недопустима")
+            for elem in value:
+                if isinstance(elem, bool) or not isinstance(elem, (int, float)):
+                    raise TypeError(f"{key}: элементы группы должны быть int или float, получено {type(elem).__name__}")
+                if isinstance(elem, float) and not math.isfinite(elem):
+                    raise ValueError(f"{key}: ожидалось конечное число")
+            if any(type(x) is float for x in value):
+                norm_val = tuple(float(x) for x in value)
+            else:
+                norm_val = tuple(int(x) for x in value)
+            if validate:
+                W.target(key, norm_val)
         else:
             raise TypeError(f"{key}: неподдерживаемый тип значения {type(value).__name__}")
         result.append((key, norm_val))
@@ -577,7 +620,7 @@ import_toml = profile_from_toml
 
 # -- CRUD -------------------------------------------------------------------------------------------------
 
-def _scan_user_dir(dir_path: Path) -> tuple[list[Profile], dict[str, str]]:
+def _scan_user_dir(dir_path: Path, *, kind: str = "profile") -> tuple[list[Profile], dict[str, str]]:
     found: list[Profile] = []
     errors: dict[str, str] = {}
     if not os.path.lexists(dir_path):
@@ -596,7 +639,7 @@ def _scan_user_dir(dir_path: Path) -> tuple[list[Profile], dict[str, str]]:
             errors[entry.name] = msg
             continue
         try:
-            slug = validate_slug(entry.stem, allow_reserved=False)
+            slug = validate_slug(entry.stem, allow_reserved=False, kind=kind)
             text = C._read_regular_text(entry, max_bytes=MAX_PROFILE_BYTES)
             prof = profile_from_toml(text, slug_hint=slug, validate=True)
             if prof.name != slug:
@@ -622,7 +665,7 @@ def list_profiles(
         out.extend(PROFILES.values())
     if factory_profile is not None:
         out.append(factory_profile)
-    user_profiles, _errors = _scan_user_dir(dir_path)
+    user_profiles, _errors = _scan_user_dir(dir_path, kind=kind)
     out.extend(user_profiles)
     return out
 
@@ -631,7 +674,7 @@ def list_voice_presets(base_dir: Path | None = None) -> list[Profile]:
     """Возвращает встроенные пресеты голосов (`VOICE_PRESETS`) и пользовательские TOML-голоса."""
     dir_path = _resolve_dir("voice", base_dir)
     out: list[Profile] = list(VOICE_PRESETS.values())
-    user_voices, _errors = _scan_user_dir(dir_path)
+    user_voices, _errors = _scan_user_dir(dir_path, kind="voice")
     out.extend(user_voices)
     return out
 
@@ -647,7 +690,7 @@ def load_voice_preset(slug: str, base_dir: Path | None = None) -> Profile:
 def list_profile_errors(base_dir: Path | None = None, *, kind: str = "profile") -> dict[str, str]:
     """Возвращает словарь `{имя_файла: причина}` для пропущенных повреждённых или небезопасных TOML."""
     dir_path = _resolve_dir(kind, base_dir)
-    _found, errors = _scan_user_dir(dir_path)
+    _found, errors = _scan_user_dir(dir_path, kind=kind)
     return errors
 
 
@@ -723,7 +766,11 @@ def duplicate_profile(
     else:
         src = load_profile(src_slug, base_dir=base_dir, kind=kind, factory_profile=factory_profile)
     dst_slug = validate_slug(new_slug, allow_reserved=False, kind=kind)
-    title = new_title if new_title is not None else f"{src.title} (копия)"
+    if new_title is not None:
+        title = new_title
+    else:
+        suffix = " (копия)"
+        title = f"{src.title[: MAX_TITLE_LEN - len(suffix)].rstrip()}{suffix}"
     copy = Profile(
         name=dst_slug,
         title=title,
@@ -736,6 +783,89 @@ def duplicate_profile(
     )
     save_profile(copy, base_dir=base_dir, kind=kind, validate=True)
     return copy
+
+
+def update_profile_metadata(
+    slug: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    notes: Sequence[str] | None = None,
+    base_dir: Path | None = None,
+    kind: str = "profile",
+) -> Profile:
+    """Обновляет заголовок, описание и/или заметки пользовательского профиля или голоса атомарно."""
+    dir_path = _resolve_dir(kind, base_dir)
+    valid_slug = validate_slug(slug, allow_reserved=False, kind=kind)
+    existing = load_profile(valid_slug, base_dir=dir_path, kind=kind)
+    if title is None:
+        new_title = existing.title
+    else:
+        new_title = _check_clean_text(title, field="title", max_len=MAX_TITLE_LEN)
+        if not new_title.strip():
+            raise ValueError("поле 'title' не должно быть пустым")
+    new_desc = existing.description if description is None else _check_clean_text(
+        description, field="description", max_len=MAX_DESCRIPTION_LEN
+    )
+    if notes is None:
+        new_notes = existing.notes
+    else:
+        if not isinstance(notes, Sequence) or isinstance(notes, (str, bytes, bytearray)):
+            raise TypeError("поле 'notes' должно быть списком строк")
+        new_notes = tuple(_check_clean_text(n, field="notes", max_len=MAX_DESCRIPTION_LEN) for n in notes)
+    updated = Profile(
+        name=existing.name,
+        title=new_title,
+        items=existing.items,
+        notes=new_notes,
+        draft=existing.draft,
+        description=new_desc,
+        tier=existing.tier,
+        builtin=False,
+    )
+    save_profile(updated, base_dir=dir_path, kind=kind, validate=True)
+    return updated
+
+
+def rename_profile(
+    old_slug: str,
+    new_slug: str,
+    *,
+    new_title: str | None = None,
+    base_dir: Path | None = None,
+    kind: str = "profile",
+) -> Profile:
+    """Переименовывает пользовательский профиль или голос: сначала атомарно пишет новый файл, затем удаляет старый."""
+    dir_path = _resolve_dir(kind, base_dir)
+    src_slug = validate_slug(old_slug, allow_reserved=False, kind=kind)
+    dst_slug = validate_slug(new_slug, allow_reserved=False, kind=kind)
+    if src_slug == dst_slug:
+        raise ValueError(f"новое имя совпадает с текущим: {dst_slug!r}")
+    if dir_path.is_symlink():
+        raise ValueError(f"отказ переименовывать в каталоге-симлинке: {dir_path}")
+    existing = load_profile(src_slug, base_dir=dir_path, kind=kind)
+    dst_path = _profile_path(dir_path, dst_slug)
+    if os.path.lexists(dst_path):
+        raise FileExistsError(f"профиль {dst_slug!r} уже существует")
+    if new_title is None:
+        title = existing.title
+    else:
+        title = _check_clean_text(new_title, field="title", max_len=MAX_TITLE_LEN)
+        if not title.strip():
+            raise ValueError("поле 'title' не должно быть пустым")
+    renamed = Profile(
+        name=dst_slug,
+        title=title,
+        items=existing.items,
+        notes=existing.notes,
+        draft=existing.draft,
+        description=existing.description,
+        tier=existing.tier,
+        builtin=False,
+    )
+    save_profile(renamed, base_dir=dir_path, kind=kind, validate=True)
+    delete_profile(src_slug, base_dir=dir_path, kind=kind)
+    return renamed
 
 
 def snapshot_to_profile(
@@ -760,28 +890,38 @@ def snapshot_to_profile(
     valid_notes = tuple(_check_clean_text(n, field="notes", max_len=MAX_DESCRIPTION_LEN) for n in notes)
 
     if keys is not None:
-        params: list[W.Param] = []
+        params: list[W.AnyParam] = []
         for k in keys:
             p = W.BY_KEY.get(k)
             if p is None:
                 raise W.WriteError(f"«{k}» писать нельзя: нет в белом списке (sc3 params)")
             params.append(p)
     elif kind == "profile":
-        params = [p for p in W.PARAMS if p.addr in _PROFILE_DEFAULT_ADDRS]
+        if valid_tier == "dsp_full":
+            params = [p for p in W.PARAMS if p.tier in VALID_TIERS]
+        else:
+            params = [p for p in W.PARAMS if p.addr in _PROFILE_DEFAULT_ADDRS]
     else:
         params = [p for p in W.PARAMS if VOICE_NODE_MIN <= p.addr <= VOICE_NODE_MAX]
 
     items: list[tuple[str, object]] = []
     for p in params:
-        if not isinstance(p, W.Param):
-            continue
         vals = nodes.get(p.addr)
-        if not isinstance(vals, Sequence) or isinstance(vals, (str, bytes, bytearray)) or len(vals) <= p.idx:
+        if not isinstance(vals, Sequence) or isinstance(vals, (str, bytes, bytearray)):
             continue
-        raw = vals[p.idx]
-        if not eq_enable_consistent(p, raw, nodes):
-            continue
-        human_val = raw_to_human_value(p, raw)
+        if isinstance(p, W.GroupParam):
+            end = p.offset + p.count
+            if len(vals) < end:
+                continue
+            raw_val: int | Sequence[int] = vals[p.offset:end]
+        else:
+            if len(vals) <= p.idx:
+                continue
+            raw = vals[p.idx]
+            if not eq_enable_consistent(p, raw, nodes):
+                continue
+            raw_val = raw
+        human_val = raw_to_human_value(p, raw_val)
         if human_val is not None:
             items.append((p.key, human_val))
 

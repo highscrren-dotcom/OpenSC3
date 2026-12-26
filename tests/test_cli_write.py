@@ -172,7 +172,7 @@ class CliWrite(unittest.TestCase):
         self.assertIn("прочитал", err)
 
     def test_live_starts_during_write(self):
-        live = iter([OFF] * 8 + [ON])  # CLI, apply, check_types, snapshot(3), кадр 1 (до и чтение), кадр 2 — эфир
+        live = iter([OFF] * 9 + [ON])  # CLI, apply, check_types, snapshot(3), budget(0x02), кадр 1 (до и чтение), кадр 2 — эфир
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("opensc3.obs.live_status", side_effect=lambda: next(live)), \
                 mock.patch("opensc3.guard.default_stamp", return_value=self.dir / "s"), \

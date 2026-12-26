@@ -52,6 +52,12 @@ _sc3() {
   (( CURRENT-- ))
 
   case "$cmd" in
+    doctor)
+      _arguments \
+        '--json[Вывод отчёта в JSON]' \
+        '--report[Обезличенный пакет отчёта об ошибке]' \
+        '(-o --output)'{-o,--output}'[Файл вывода]:file:_files'
+      ;;
     status)
       _arguments '--direct[В обход sc3d]' '--json[Вывод в JSON]'
       ;;
@@ -98,7 +104,7 @@ _sc3() {
       ;;
     profile)
       if (( CURRENT == 2 )); then
-        _values 'action' list show diff apply save delete duplicate export import
+        _values 'action' list show diff apply save delete duplicate rename export import
         return
       fi
       shift words
@@ -131,6 +137,9 @@ _sc3() {
         duplicate)
           _arguments "1:src:($profiles)" '2:dst:' '--title[Заголовок копии]:title:' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
           ;;
+        rename)
+          _arguments "1:src:($profiles)" '2:new_slug:' '--title[Новый заголовок]:title:' '--direct[В обход sc3d]'
+          ;;
         export)
           _arguments "1:profile:($profiles)" '(-o --output)'{-o,--output}'[Файл вывода]:file:_files' "--tier[Уровень допуска]:tier:($tiers)"
           ;;
@@ -142,6 +151,8 @@ _sc3() {
     undo)
       _arguments \
         '--list[Показать последние сеансы журнала]' \
+        '--limit[Число последних сеансов]:limit:' \
+        '--json[Вывести историю в JSON (с --list)]' \
         '--direct[В обход sc3d]' \
         "--tier[Уровень допуска]:tier:($tiers)" \
         '--dry-run[Только план]' \
@@ -207,7 +218,7 @@ _sc3() {
       ;;
     voice)
       if (( CURRENT == 2 )); then
-        _values 'action' list show apply save delete duplicate
+        _values 'action' list show apply save delete duplicate rename export import
         return
       fi
       shift words
@@ -235,6 +246,15 @@ _sc3() {
           ;;
         duplicate)
           _arguments "1:src:($voices)" '2:dst:' '--title[Заголовок копии]:title:' '--direct[В обход sc3d]' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        rename)
+          _arguments "1:src:($voices)" '2:new_slug:' '--title[Новый заголовок]:title:' '--direct[В обход sc3d]'
+          ;;
+        export)
+          _arguments "1:voice:($voices)" '(-o --output)'{-o,--output}'[Файл вывода]:file:_files' "--tier[Уровень допуска]:tier:($tiers)"
+          ;;
+        import)
+          _arguments '1:file:_files' '--slug[Имя (slug) голоса]:slug:'
           ;;
       esac
       ;;

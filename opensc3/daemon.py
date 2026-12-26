@@ -2076,6 +2076,77 @@ class Daemon:
                 raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
             return _profile_summary(prof)
 
+        if method == "profile.update":
+            name = params.get("name")
+            kind = params.get("kind", "profile")
+            title = params.get("title")
+            description = params.get("description")
+            notes = params.get("notes")
+            if not isinstance(name, str) or not name:
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "требуется строковое имя профиля name")
+            if not isinstance(kind, str) or kind not in PR.VALID_KINDS:
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", f"неизвестный тип kind: {kind!r}")
+            if title is not None and not isinstance(title, str):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "поле title должно быть строкой")
+            if description is not None and not isinstance(description, str):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "поле description должно быть строкой")
+            if notes is not None and (
+                not isinstance(notes, list) or not all(isinstance(n, str) for n in notes)
+            ):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "поле notes должно быть списком строк")
+            try:
+                prof = PR.update_profile_metadata(
+                    name,
+                    title=title,
+                    description=description,
+                    notes=notes,
+                    kind=kind,
+                )
+            except (FileNotFoundError, OSError, ValueError, TypeError, W.WriteError) as exc:
+                raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
+            return _profile_summary(prof)
+
+        if method == "profile.rename":
+            name = params.get("name")
+            new_name = params.get("new_name")
+            title = params.get("title")
+            kind = params.get("kind", "profile")
+            if not isinstance(name, str) or not name or not isinstance(new_name, str) or not new_name:
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "требуются строковые поля name и new_name")
+            if not isinstance(kind, str) or kind not in PR.VALID_KINDS:
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", f"неизвестный тип kind: {kind!r}")
+            if title is not None and not isinstance(title, str):
+                raise ipc.IpcError(ipc.ERR_BAD_PARAMS, "BAD_PARAMS", "поле title должно быть строкой")
+            try:
+                prof = PR.rename_profile(name, new_name, new_title=title, kind=kind)
+            except (FileNotFoundError, OSError, ValueError, TypeError, W.WriteError) as exc:
+                raise ipc.IpcError(ipc.ERR_INVALID_PARAM, "INVALID_PARAM", str(exc)) from None
+            if kind == "profile":
+                new_cfg: C.Config | None = None
+                with self._lock:
+                    patch: dict[str, str] = {}
+                    if self._cfg.profiles.active == name:
+                        patch["profiles.active"] = prof.name
+                    if self._cfg.profiles.ab_slot_b == name:
+                        patch["profiles.ab_slot_b"] = prof.name
+                    if patch:
+                        cand = C.update_config(self._cfg, patch)
+                        try:
+                            C.save_config(cand, self._config_path)
+                        except (OSError, ValueError, TypeError) as exc:
+                            log.warning(
+                                "не удалось сохранить config.toml после переименования %s -> %s: %s",
+                                name,
+                                prof.name,
+                                exc,
+                            )
+                        else:
+                            self._cfg = cand
+                            new_cfg = cand
+                if new_cfg is not None:
+                    self._emit("config", C.to_dict(new_cfg))
+            return _profile_summary(prof)
+
         if method == "profile.apply":
             idem_key, cached = self._check_idempotency(params)
             if cached is not None:

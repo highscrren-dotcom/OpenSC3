@@ -217,6 +217,52 @@ class FactoryProfile(unittest.TestCase):
         self.assertNotIn("line.trim", dict(safe_prof.items))
         self.assertIn("line.trim", dict(full_prof.items))
 
+    def test_factory_profile_full_tier_restores_drc_group_params(self):
+        drc_raw = [
+            1, 800, 2,
+            717, 1024,            # q
+            -2400, -1850, -1000,  # threshold
+            2, 4, 6,              # ratio
+            5, 10, 15,            # attack
+            60, 120, 240,         # release
+            4096, W.q12(1.5),     # pregain
+        ]
+        nodes = {
+            **_synth_nodes(),
+            W.DRC_MUSIC: list(drc_raw),
+            W.DRC_MON: list(drc_raw),
+            W.DRC_REC: list(drc_raw),
+        }
+        baseline = {"firmware": P.V22_VERSION.hex(), "source": "cold_boot", "nodes": nodes}
+        safe_prof = F.factory_profile(baseline, tier="dsp_safe")
+        full_prof = F.factory_profile(baseline, tier="dsp_full")
+        assert safe_prof is not None and full_prof is not None
+        safe_items = dict(safe_prof.items)
+        full_items = dict(full_prof.items)
+
+        for prefix in ("drc_music", "drc_mon", "drc_rec"):
+            for suffix in ("q", "threshold", "ratio", "attack", "release", "pregain"):
+                self.assertNotIn(f"{prefix}.{suffix}", safe_items)
+                self.assertIn(f"{prefix}.{suffix}", full_items)
+            self.assertEqual(full_items[f"{prefix}.q"], (717 / 1024, 1.0))
+            self.assertEqual(full_items[f"{prefix}.threshold"], (-24.0, -18.5, -10.0))
+            self.assertEqual(full_items[f"{prefix}.ratio"], (2, 4, 6))
+            self.assertEqual(full_items[f"{prefix}.attack"], (5, 10, 15))
+            self.assertEqual(full_items[f"{prefix}.release"], (60, 120, 240))
+            self.assertEqual(full_items[f"{prefix}.pregain"], (0.0, 1.5))
+        self.assertTrue(all(r.same for r in PR.diff(full_prof, nodes)))
+
+        # Zero gain in DRC pregain is safely skipped instead of producing -inf.
+        nodes_zero = dict(nodes)
+        nodes_zero[W.DRC_MON] = list(drc_raw)
+        nodes_zero[W.DRC_MON][18] = 0
+        prof_zero = F.factory_profile({"firmware": P.V22_VERSION.hex(), "nodes": nodes_zero}, tier="dsp_full")
+        assert prof_zero is not None
+        zero_items = dict(prof_zero.items)
+        self.assertNotIn("drc_mon.pregain", zero_items)
+        self.assertIn("drc_mon.q", zero_items)
+        self.assertIn("drc_music.pregain", zero_items)
+
 
 if __name__ == "__main__":
     unittest.main()

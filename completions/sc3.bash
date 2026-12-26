@@ -54,6 +54,9 @@ _sc3_completions() {
     esac
 
     case "$cmd" in
+        doctor)
+            COMPREPLY=( $(compgen -W "--json --report -o --output" -- "$cur") )
+            ;;
         status)
             COMPREPLY=( $(compgen -W "--direct --json" -- "$cur") )
             ;;
@@ -86,13 +89,14 @@ _sc3_completions() {
             ;;
         profile)
             if [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "list show diff apply save delete duplicate export import" -- "$cur") )
+                COMPREPLY=( $(compgen -W "list show diff apply save delete duplicate rename export import" -- "$cur") )
             elif [[ "$cur" == -* ]]; then
                 case "$sub" in
                     apply) COMPREPLY=( $(compgen -W "--from --direct --tier --dry-run --write" -- "$cur") ) ;;
                     diff) COMPREPLY=( $(compgen -W "--from --direct --tier" -- "$cur") ) ;;
                     save) COMPREPLY=( $(compgen -W "--from --direct --tier" -- "$cur") ) ;;
                     duplicate) COMPREPLY=( $(compgen -W "--title --direct --tier" -- "$cur") ) ;;
+                    rename) COMPREPLY=( $(compgen -W "--title --direct" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--direct" -- "$cur") ) ;;
                     export) COMPREPLY=( $(compgen -W "-o --output --tier" -- "$cur") ) ;;
                     import) COMPREPLY=( $(compgen -W "--slug" -- "$cur") ) ;;
@@ -100,12 +104,12 @@ _sc3_completions() {
                 esac
             elif [[ "$sub" == "import" ]]; then
                 COMPREPLY=( $(compgen -f -- "$cur") )
-            elif [[ "$prev" == "show" || "$prev" == "diff" || "$prev" == "apply" || "$prev" == "delete" || "$prev" == "duplicate" || "$prev" == "export" ]]; then
+            elif [[ "$prev" == "show" || "$prev" == "diff" || "$prev" == "apply" || "$prev" == "delete" || "$prev" == "duplicate" || "$prev" == "rename" || "$prev" == "export" ]]; then
                 COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
             fi
             ;;
         undo)
-            COMPREPLY=( $(compgen -W "--list --direct --tier --dry-run --write" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--list --limit --json --direct --tier --dry-run --write" -- "$cur") )
             ;;
         ab)
             COMPREPLY=( $(compgen -W "--direct --tier --dry-run --write" -- "$cur") )
@@ -140,16 +144,21 @@ _sc3_completions() {
             ;;
         voice)
             if [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "list show apply save delete duplicate" -- "$cur") )
+                COMPREPLY=( $(compgen -W "list show apply save delete duplicate rename export import" -- "$cur") )
             elif [[ "$cur" == -* ]]; then
                 case "$sub" in
                     apply) COMPREPLY=( $(compgen -W "--direct --tier --dry-run --write" -- "$cur") ) ;;
                     save) COMPREPLY=( $(compgen -W "--from --direct --tier" -- "$cur") ) ;;
                     duplicate) COMPREPLY=( $(compgen -W "--title --direct --tier" -- "$cur") ) ;;
+                    rename) COMPREPLY=( $(compgen -W "--title --direct" -- "$cur") ) ;;
                     delete) COMPREPLY=( $(compgen -W "--direct" -- "$cur") ) ;;
+                    export) COMPREPLY=( $(compgen -W "-o --output --tier" -- "$cur") ) ;;
+                    import) COMPREPLY=( $(compgen -W "--slug" -- "$cur") ) ;;
                     list|show) COMPREPLY=( $(compgen -W "--tier" -- "$cur") ) ;;
                 esac
-            elif [[ "$prev" == "show" || "$prev" == "apply" || "$prev" == "delete" || "$prev" == "duplicate" ]]; then
+            elif [[ "$sub" == "import" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            elif [[ "$prev" == "show" || "$prev" == "apply" || "$prev" == "delete" || "$prev" == "duplicate" || "$prev" == "rename" || "$prev" == "export" ]]; then
                 COMPREPLY=( $(compgen -W "$voices" -- "$cur") )
             fi
             ;;

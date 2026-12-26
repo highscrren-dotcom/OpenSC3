@@ -200,8 +200,6 @@ def factory_profile(baseline: dict[str, Any] | None, *, tier: str = "dsp_safe") 
 
     items: list[tuple[str, object]] = []
     for p in W.PARAMS:
-        if not isinstance(p, W.Param):
-            continue
         if W.BY_SLOT.get((p.addr, p.idx)) is not p:
             continue
         p_tier = getattr(p, "tier", "dsp_safe")
@@ -210,12 +208,21 @@ def factory_profile(baseline: dict[str, Any] | None, *, tier: str = "dsp_safe") 
         if p_tier not in PR.VALID_TIERS:
             continue
         vals = nodes.get(p.addr)
-        if vals is None or len(vals) <= p.idx:
+        if vals is None:
             continue
-        raw = vals[p.idx]
-        if not PR.eq_enable_consistent(p, raw, nodes):
-            continue
-        human_val = PR.raw_to_human_value(p, raw)
+        if isinstance(p, W.GroupParam):
+            end = p.offset + p.count
+            if len(vals) < end:
+                continue
+            raw_val: int | Sequence[int] = vals[p.offset:end]
+        else:
+            if len(vals) <= p.idx:
+                continue
+            raw = vals[p.idx]
+            if not PR.eq_enable_consistent(p, raw, nodes):
+                continue
+            raw_val = raw
+        human_val = PR.raw_to_human_value(p, raw_val)
         if human_val is not None:
             items.append((p.key, human_val))
     if not items:
