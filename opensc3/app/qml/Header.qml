@@ -195,10 +195,14 @@ Rectangle {
             Keys.onReturnPressed: event => { header.profileClicked(); event.accepted = true; }
             Keys.onSpacePressed: event => { header.profileClicked(); event.accepted = true; }
             ProfileMenu {
+                id: profileMenu
+                objectName: "profileMenu"
                 visible: header.profileOpen
                 theme: header.theme
                 sc3: header.sc3
                 forcedHover: header.profileHover
+                x: Math.max(14 - (profileRow.x + chip.x),
+                            Math.min(0, header.width - 14 - (profileRow.x + chip.x) - width))
                 y: chip.height + 6
                 onPicked: header.profileClicked()
                 onOpenManager: header.openProfileManager()

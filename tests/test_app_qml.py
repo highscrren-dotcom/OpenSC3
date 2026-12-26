@@ -1075,6 +1075,24 @@ class Track2DInteractive(unittest.TestCase):
                 self.assertTrue(db.isVisible())
                 sc3.setProperty("drift", False)
                 spin(0.02)
+
+                # ProfileMenu stays horizontally clamped inside the window at wide and narrow widths
+                from PySide6.QtCore import QPointF
+                win.setProperty("profileManagerOpen", False)
+                win.setProperty("settingsDialogOpen", False)
+                for w in (1200, 640):
+                    win.setWidth(w)
+                    win.setProperty("profileOpen", True)
+                    spin(0.03)
+                    pm = self._find_item(win.contentItem(), "profileMenu")
+                    self.assertIsNotNone(pm)
+                    self.assertTrue(pm.isVisible())
+                    left = pm.mapToScene(QPointF(0, 0)).x()
+                    right = pm.mapToScene(QPointF(pm.width(), 0)).x()
+                    self.assertGreaterEqual(left, 10, f"profileMenu left={left} clipped at width={w}")
+                    self.assertLessEqual(right, w - 10, f"profileMenu right={right} clipped at width={w}")
+                win.setProperty("profileOpen", False)
+                spin(0.02)
             finally:
                 win.close()
                 win.deleteLater()

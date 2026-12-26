@@ -24,7 +24,7 @@ Item {
     readonly property string hint: sc3.profileHint || ""
     readonly property real ts: theme.uiTextSize
 
-    implicitWidth: 352
+    implicitWidth: 376
     implicitHeight: box.height
 
     Shadow {
